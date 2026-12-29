@@ -15,6 +15,7 @@ mod error;
 mod leases;
 mod requirements;
 mod tasks;
+mod transfer;
 
 pub use error::rejection;
 
@@ -22,6 +23,7 @@ pub use error::rejection;
 pub struct Master {
     gateway: Gateway,
     verification: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
 }
 
 fn credential(metadata: &MetadataMap) -> Result<Credential, AccessError> {
@@ -53,6 +55,7 @@ impl Master {
         Self {
             gateway,
             verification: Arc::new(Semaphore::new(limit.get().into())),
+            uploads: Arc::new(Semaphore::new(64)),
         }
     }
 

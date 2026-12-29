@@ -27,14 +27,26 @@ struct Temporary {
     key: String,
     path: PathBuf,
     keep: bool,
+    cleanup: Option<tokio::runtime::Handle>,
 }
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        if !self.keep
-            && let Err(error) = fs::remove_file(&self.path)
-        {
-            tracing::warn!(%error,"temporary attachment cleanup deferred");
+        if self.keep {
+            return;
+        }
+        let path = std::mem::take(&mut self.path);
+        let remove = move || {
+            if let Err(error) = fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error,"temporary attachment cleanup deferred");
+            }
+        };
+        if let Some(runtime) = self.cleanup.take() {
+            runtime.spawn_blocking(remove);
+        } else {
+            remove();
         }
     }
 }
@@ -76,6 +88,7 @@ impl Upload {
                 key,
                 path,
                 keep: false,
+                cleanup: None,
             });
         }
         Ok(())
@@ -136,6 +149,14 @@ impl Upload {
 }
 
 impl PreparedUpload {
+    /// A duplicate or rejected upload may be dropped by the SQLite thread.
+    /// The async transport supplies its blocking pool for that final unlink.
+    pub(crate) fn defer_discard(&mut self, runtime: tokio::runtime::Handle) {
+        if let Some(scratch) = &mut self.scratch {
+            scratch.cleanup = Some(runtime);
+        }
+    }
+
     // Persist even a rejected complete request's header. The deferred key
     // ties it to a receipt created outside the operation's savepoint.
     fn bind_header(&self, db: &Connection, call: Call<'_>) -> Result<()> {
