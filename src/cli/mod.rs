@@ -1,3 +1,5 @@
+mod connect;
+mod task;
 mod token;
 
 use anyhow::Result;
@@ -13,6 +15,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Review and administer project tasks.
+    #[command(subcommand)]
+    Task(task::Command),
     /// Prepare bearer credentials for the Master's access list.
     #[command(subcommand)]
     Token(token::Command),
@@ -21,6 +26,7 @@ enum Command {
 pub fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Token(command) => command.run(),
+        Command::Task(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
     }
 }
 

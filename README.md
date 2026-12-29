@@ -51,7 +51,7 @@ Suppose the survey export leaves out which responses are cleared for quotation. 
 
 For temporary errors, the Master retries automatically. If those attempts run out, the task appears on the same list.
 
-A project administrator can open **Needs attention**, select `pick` and [reply and retry](DESIGN.md#42-human-intervention). The proposed CLI supports the same action.
+A project administrator can open **Needs attention**, select `pick` and [reply and retry](DESIGN.md#42-human-intervention). The CLI supports the same action. Set `SWARMIT_TOKEN_FILE` to the path of an enrolled administrator's token file or pass `--token-file PATH` to each command. The default Master URL is `http://127.0.0.1:7331`. Set `SWARMIT_MASTER` to the HTTPS URL for a remote Master.
 
 ```text
 $ swarmit task failures --project survey

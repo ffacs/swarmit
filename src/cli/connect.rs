@@ -1,0 +1,270 @@
+//! Shared CLI transport. The operator chooses the Master; only the
+//! transport adds a credential and the peer decides the caller's role.
+use std::{
+    borrow::Cow,
+    error::Error,
+    fs,
+    io::{self, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use clap::Args;
+use swarmit::service::{self, Client, DEFAULT_RESPONSE_BYTES, GrpcClient, ResponseLimit};
+use tonic::{
+    Request, Response, Status,
+    transport::{Certificate, ClientTlsConfig, Endpoint, Uri},
+};
+
+use super::token::TokenFile;
+
+#[derive(Args)]
+pub struct Connection {
+    /// Master gRPC URL. HTTP is loopback-only. Use [::1] for IPv6, localhost for IPv4.
+    #[arg(
+        long,
+        env = "SWARMIT_MASTER",
+        default_value = "http://127.0.0.1:7331",
+        hide_env_values = true
+    )]
+    master: String,
+    #[command(flatten)]
+    token: TokenFile,
+    /// PEM trust anchor for a private HTTPS Master, in place of public roots.
+    #[arg(long, env = "SWARMIT_CA_CERT", hide_env_values = true)]
+    ca_cert: Option<PathBuf>,
+    /// Maximum response bytes. A Slave must match or exceed the Master.
+    #[arg(
+        long,
+        env = "SWARMIT_RESPONSE_BYTES",
+        default_value_t = DEFAULT_RESPONSE_BYTES.get(),
+        value_parser = clap::value_parser!(u32).range(1024..),
+        hide_env_values = true
+    )]
+    response_bytes: u32,
+}
+
+impl Connection {
+    pub fn client(self) -> Result<Client> {
+        let uri = address(&self.master)?;
+        let mut endpoint = Endpoint::from(uri.clone()).connect_timeout(Duration::from_secs(10));
+        if uri.scheme_str() == Some("https") {
+            let tls = ClientTlsConfig::new();
+            let tls = match self.ca_cert {
+                Some(path) => tls.ca_certificate(Certificate::from_pem(
+                    fs::read(path).context("cannot read CA certificate")?,
+                )),
+                None => tls.with_webpki_roots(),
+            };
+            endpoint = endpoint
+                .tls_config(tls)
+                .context("invalid TLS configuration")?;
+        } else {
+            ensure!(self.ca_cert.is_none(), "--ca-cert requires an HTTPS Master");
+        }
+        let limit = ResponseLimit::new(self.response_bytes).context("invalid response limit")?;
+        let token = self.token.read()?;
+        Client::new(endpoint.connect_lazy(), limit, &token)
+            .map_err(|_| anyhow!("expected one valid bearer token in the file"))
+    }
+}
+
+fn address(value: &str) -> Result<Uri> {
+    let uri: Uri = value.parse().context("invalid Master URL")?;
+    let host = uri.host().context("expected a Master URL with a host")?;
+    let authority = uri.authority().context("missing Master address")?;
+    ensure!(
+        !host.is_empty()
+            && !authority.as_str().contains('@')
+            && uri.path() == "/"
+            && uri.query().is_none()
+            && !value.contains('#'),
+        "expected only scheme, host and optional port in --master"
+    );
+    let suffix = authority
+        .as_str()
+        .strip_prefix(host)
+        .context("invalid Master host")?;
+    if !suffix.is_empty() {
+        ensure!(
+            suffix
+                .strip_prefix(':')
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                && uri.port_u16().is_some_and(|n| n != 0),
+            "invalid Master port"
+        );
+    }
+    match uri.scheme_str() {
+        Some("https") => Ok(uri),
+        Some("http") => {
+            // Don't rely on DNS to keep a plaintext credential local.
+            let ip = if host.eq_ignore_ascii_case("localhost") {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else if let Some(v6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                IpAddr::V6(v6.parse().context("invalid Master IPv6 address")?)
+            } else {
+                IpAddr::V4(host.parse().context("use HTTPS for a remote Master")?)
+            };
+            ensure!(ip.is_loopback(), "use HTTPS for a remote Master");
+            let address = SocketAddr::new(ip, uri.port_u16().unwrap_or(80));
+            Ok(format!("http://{address}").parse()?)
+        }
+        _ => bail!("use HTTPS for a remote Master or HTTP on loopback"),
+    }
+}
+
+#[derive(Args)]
+pub struct Project {
+    /// Project identifier.
+    #[arg(long, env = "SWARMIT_PROJECT", hide_env_values = true)]
+    pub project: String,
+    /// Reuse this ID only to replay the same request.
+    #[arg(long)]
+    pub request_id: Option<String>,
+    /// Print a machine-readable JSON response.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    connection: Connection,
+}
+
+impl Project {
+    pub fn open(self) -> Result<Session> {
+        let request_id = self
+            .request_id
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        ensure!(
+            !request_id.trim().is_empty() && !self.project.trim().is_empty(),
+            "project and request ID must not be blank"
+        );
+        Ok(Session {
+            client: self.connection.client()?,
+            project: self.project,
+            request_id,
+            json: self.json,
+        })
+    }
+}
+
+pub struct Session {
+    client: Client,
+    pub project: String,
+    pub request_id: String,
+    json: bool,
+}
+
+impl Session {
+    /// Include the replay key even if writing a committed reply fails.
+    pub async fn invoke<I: Clone, O, F: Future<Output = Result<Response<O>, Status>>>(
+        &self,
+        body: &I,
+        method: impl FnMut(GrpcClient, Request<I>) -> F,
+        render: impl FnOnce(&mut dyn Write, O, bool) -> Result<()>,
+    ) -> Result<()> {
+        let result = async {
+            let reply = self.client.unary(body, method).await.map_err(diagnostic)?;
+            let mut out = io::stdout().lock();
+            render(&mut out, reply.body, self.json)?;
+            out.flush()?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        result.with_context(|| format!("request {:?}", self.request_id))
+    }
+}
+
+// Preserve punctuation and non-ASCII text without letting a remote line
+// break or terminal control sequence alter other fields.
+pub fn text(value: &str) -> Cow<'_, str> {
+    let control =
+        |c: char| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    if !value.chars().any(control) {
+        return Cow::Borrowed(value);
+    }
+    let mut line = String::with_capacity(value.len());
+    for c in value.chars() {
+        if control(c) {
+            line.extend(c.escape_debug());
+        } else {
+            line.push(c);
+        }
+    }
+    Cow::Owned(line)
+}
+
+fn diagnostic(status: Status) -> anyhow::Error {
+    if let Some(detail) = service::rejection(&status) {
+        return anyhow!("{}  {}", text(&detail.code), text(status.message()));
+    }
+    let mut diagnostic = format!("{:?}  {}", status.code(), text(status.message()));
+    // Tonic often reports only "transport error" in the message. Keep
+    // the underlying TLS or I/O diagnostic, without dumping metadata.
+    let mut cause = status.source();
+    while let Some(error) = cause {
+        let message = error.to_string();
+        let message = text(&message);
+        if !diagnostic.ends_with(message.as_ref()) {
+            diagnostic.push_str("  ");
+            diagnostic.push_str(&message);
+        }
+        cause = error.source();
+    }
+    anyhow!(diagnostic)
+}
+
+pub fn json(out: &mut dyn Write, value: impl serde::Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *out, &value)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_output_preserves_quotes_and_escapes_controls() {
+        let label = r#"C:\survey\'approved' "第 2 页""#;
+        assert_eq!(text(label), label);
+        assert_eq!(
+            text(&format!("{label}\n\x1b[32m")),
+            format!("{label}\\n\\u{{1b}}[32m")
+        );
+    }
+
+    #[test]
+    fn credentials_need_a_trusted_transport_and_a_bare_origin() {
+        for url in [
+            "http://127.0.0.1:7331",
+            "http://[::1]:8080/",
+            "https://example.org",
+        ] {
+            address(url).unwrap();
+        }
+        assert_eq!(
+            address("http://localhost:8080").unwrap().host(),
+            Some("127.0.0.1")
+        );
+        for url in [
+            "http://example.org",
+            "http://127.0.0.1.example.org",
+            "http://192.0.2.1",
+            "http://[::]",
+            "http://[::1]typo:7331",
+            "http://[::1]:",
+            "http://[::1]:0",
+            "https://[::1]extra:443",
+            "ftp://localhost",
+            "https://user@example.org",
+            "https://example.org/app",
+            "https://example.org?p=1",
+            "https://example.org#frag",
+            "https://localhost:99999",
+            "https://localhost:ab",
+        ] {
+            assert!(address(url).is_err(), "{url}");
+        }
+    }
+}
