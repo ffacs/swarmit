@@ -189,6 +189,7 @@ impl Store {
         if let Some(next) = publication {
             *schedule = next;
         }
+        self.try_cleanup_uploads(project);
         Ok(result)
     }
 }

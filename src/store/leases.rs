@@ -31,6 +31,7 @@ pub struct Assignment {
     pub artifacts: Vec<PinnedArtifact>,
     pub payload: Vec<u8>,
     pub inputs: BTreeMap<String, Vec<u8>>,
+    pub input_attachments: BTreeMap<String, Vec<Attachment>>,
     pub scope: Vec<Grant>,
     pub last_failure: Option<Failure>,
     pub guidance: Option<String>,
@@ -108,11 +109,13 @@ impl Store {
         for update in expired {
             update.publish(project, schedule);
         }
+        self.try_cleanup_uploads(project);
         Ok(now)
     }
 
     pub fn claim_task(&mut self, call: Call<'_>) -> Result<Claim> {
         let policy = self.policy;
+        let storage_ready = self.storage.is_some();
         let result = self.write(call, Role::Slave, "ClaimTask", &(), |db, schedule, now| {
             let expired = expire(db, call.project, now)?;
             let existing = db
@@ -138,6 +141,19 @@ impl Store {
             } else {
                 empty_queue(db, call.project)?
             };
+            // A restart may have opened SQLite before verifying the file
+            // store. Roll back a new assignment, attempt and receipt together.
+            if !storage_ready
+                && let Claim::Assigned(binding) = &reply
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM current_input_files
+                     WHERE project_id=?1 AND consumer_id=?2)",
+                    [call.project, &binding.task_id],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(Error::StorageUnavailable);
+            }
             Ok((reply, move |schedule: &mut Schedule| {
                 for update in expired {
                     update.publish(call.project, schedule);
@@ -176,12 +192,17 @@ impl Store {
         )?;
         let (snapshot_id, artifacts) =
             artifacts::pinned(&self.db, call.project, &binding.lease_id)?;
+        let input_attachments = attachments::inputs(&self.db, call.project, &binding.task_id)?;
+        if !input_attachments.is_empty() && self.storage.is_none() {
+            return Err(Error::StorageUnavailable);
+        }
         Ok(Assignment {
             snapshot_id,
             artifacts,
             last_failure: failures::last_failure(&self.db, call.project, &binding.task_id)?,
             guidance: failures::guidance(&self.db, call.project, &binding.task_id)?,
             inputs: delivery::current_inputs(&self.db, call.project, &binding.task_id)?,
+            input_attachments,
             binding,
             expires_at,
             payload,

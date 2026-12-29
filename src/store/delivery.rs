@@ -37,6 +37,8 @@ pub struct DeliveryExtras {
     pub snapshot_id: Option<String>,
     #[serde(default)]
     pub artifacts: Vec<ArtifactChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
 }
 
 // Preserve the exact fingerprint of existing two-field submissions.
@@ -51,6 +53,13 @@ enum Publication {
     Success,
     Release(failures::Release),
     Replace(Schedule),
+}
+
+struct Submission<'a> {
+    binding: &'a Binding,
+    outcome: &'a Outcome,
+    extras: &'a DeliveryExtras,
+    files: Result<()>,
 }
 
 impl Store {
@@ -75,14 +84,24 @@ impl Store {
         } else {
             Request::Extended(binding, outcome, extras)
         };
+        let files = if matches!(outcome, Outcome::Success { .. }) {
+            self.inspect_uploads(call, binding, &extras.attachment_ids)
+        } else {
+            Ok(())
+        };
+        let submission = Submission {
+            binding,
+            outcome,
+            extras,
+            files,
+        };
         let receipt = self.write(
             call,
             Role::Slave,
             "DeliverTask",
             &request,
             |db, schedule, now| {
-                let (receipt, publication) =
-                    stage(db, schedule, call, binding, outcome, extras, now)?;
+                let (receipt, publication) = stage(db, schedule, call, submission, now)?;
                 Ok((receipt, move |schedule: &mut Schedule| match publication {
                     Publication::Success => {
                         schedule
@@ -109,14 +128,20 @@ fn stage(
     db: &Connection,
     schedule: Option<&Schedule>,
     call: Call<'_>,
-    binding: &Binding,
-    outcome: &Outcome,
-    extras: &DeliveryExtras,
+    submission: Submission<'_>,
     now: i64,
 ) -> Result<(Delivered, Publication)> {
+    let Submission {
+        binding,
+        outcome,
+        extras,
+        files,
+    } = submission;
     let project = call.project;
     leases::live_expiry(db, call, binding, now)?;
-    if !matches!(outcome, Outcome::Success { .. }) && !extras.artifacts.is_empty() {
+    if !matches!(outcome, Outcome::Success { .. })
+        && (!extras.artifacts.is_empty() || !extras.attachment_ids.is_empty())
+    {
         return Err(Rejection::InvalidDelivery.into());
     }
     // Splits publish no artifacts. Unscoped attempts also retain a snapshot
@@ -138,6 +163,8 @@ fn stage(
             if !tasks::valid_json(outputs) {
                 return Err(Rejection::InvalidOutputs.into());
             }
+            attachments::check_selection(db, call, binding, &extras.attachment_ids)?;
+            files?;
             match integration::integrate(db, project, binding, &pins, extras)? {
                 integration::Integration::Conflict(reason) => {
                     let update = failures::report(db, project, binding, now, &reason, None)?;
@@ -196,6 +223,7 @@ fn stage(
     )?;
     if let Some(snapshot) = &integrated_revision {
         integration::record(db, project, &delivery_id, snapshot, &extras.artifacts)?;
+        attachments::bind(db, project, &delivery_id, &extras.attachment_ids)?;
     }
     Ok((
         Delivered {

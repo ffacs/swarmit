@@ -71,6 +71,7 @@ fn publish(
         &DeliveryExtras {
             snapshot_id: Some(a.snapshot_id.clone()),
             artifacts: changes.to_vec(),
+            ..Default::default()
         },
     )
 }
@@ -350,6 +351,7 @@ fn invalid_updates_preserve_the_lease_and_cannot_escape_path_grants() {
             &DeliveryExtras {
                 snapshot_id: Some(a.snapshot_id.clone()),
                 artifacts: vec![valid.clone()],
+                ..Default::default()
             }
         ),
         Err(Error::Rejected(Rejection::InvalidDelivery))

@@ -1,0 +1,264 @@
+use std::collections::{BTreeMap, HashSet};
+
+use super::*;
+
+pub(in crate::store) fn check_selection(
+    db: &Connection,
+    call: Call<'_>,
+    binding: &Binding,
+    ids: &[String],
+) -> Result<Vec<(String, u64)>> {
+    let mut selected = Vec::new();
+    if ids.is_empty() {
+        return Ok(selected);
+    }
+    let mut names = HashSet::new();
+    let mut lookup = db.prepare_cached(
+        "SELECT name,storage_key,size_bytes FROM attachments f
+         WHERE f.project_id=?1 AND f.attachment_id=?2 AND f.task_id=?3
+           AND f.lease_id=?4 AND f.holder=?5 AND NOT EXISTS(
+            SELECT 1 FROM delivery_attachments d
+            WHERE d.project_id=f.project_id AND d.attachment_id=f.attachment_id)",
+    )?;
+    for id in ids {
+        let (name, key, size) = lookup
+            .query_row(
+                [
+                    call.project,
+                    id,
+                    &binding.task_id,
+                    &binding.lease_id,
+                    call.caller,
+                ],
+                |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or(Rejection::UnavailableAttachment)?;
+        // Each ID has one immutable name, so this catches repeated IDs too.
+        if !names.insert(name) {
+            return Err(Rejection::UnavailableAttachment.into());
+        }
+        selected.push((key, size));
+    }
+    Ok(selected)
+}
+
+pub(in crate::store) fn bind(
+    db: &Connection,
+    project: &str,
+    delivery: &str,
+    ids: &[String],
+) -> Result<()> {
+    for (position, id) in ids.iter().enumerate() {
+        db.execute(
+            "INSERT INTO delivery_attachments(project_id,delivery_id,position,attachment_id)
+             VALUES (?1,?2,?3,?4)",
+            params![project, delivery, position, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn descriptor(row: &rusqlite::Row<'_>) -> rusqlite::Result<Attachment> {
+    Ok(Attachment {
+        attachment_id: row.get(0)?,
+        name: row.get(1)?,
+        size_bytes: row.get(2)?,
+        sha256: row.get(3)?,
+    })
+}
+
+pub(in crate::store) fn inputs(
+    db: &Connection,
+    project: &str,
+    consumer: &str,
+) -> Result<BTreeMap<String, Vec<Attachment>>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT attachment_id,name,size_bytes,sha256,producer_id FROM current_input_files
+         WHERE project_id=?1 AND consumer_id=?2 ORDER BY producer_id,position",
+    )?;
+    let mut out = BTreeMap::<String, Vec<Attachment>>::new();
+    let mut rows = stmt.query([project, consumer])?;
+    while let Some(row) = rows.next()? {
+        out.entry(row.get(4)?).or_default().push(descriptor(row)?);
+    }
+    Ok(out)
+}
+
+/// Returned to the transport, which opens and streams the file off the
+/// writer thread and calls check_transfer while the download is active.
+pub struct Download {
+    storage: Arc<Storage>,
+    key: String,
+    descriptor: Attachment,
+}
+
+impl Download {
+    pub fn descriptor(&self) -> &Attachment {
+        &self.descriptor
+    }
+
+    pub fn open(self) -> Result<File> {
+        let path = self
+            .storage
+            .checked_path(&self.key, self.descriptor.size_bytes)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path).map_err(file_error)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() != self.descriptor.size_bytes {
+            return Err(Error::InconsistentStorage);
+        }
+        Ok(file)
+    }
+}
+
+impl Storage {
+    fn checked_path(&self, key: &str, size: u64) -> Result<PathBuf> {
+        let path = self.path(key)?;
+        let meta = fs::symlink_metadata(&path).map_err(file_error)?;
+        if !meta.is_file() || meta.len() != size {
+            return Err(Error::InconsistentStorage);
+        }
+        Ok(path)
+    }
+}
+
+fn file_error(error: std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return Error::InconsistentStorage;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return Error::InconsistentStorage;
+    }
+    Error::Io(error)
+}
+
+fn authorized_file(
+    db: &Connection,
+    call: Call<'_>,
+    binding: &Binding,
+    id: &str,
+    now: i64,
+) -> Result<(Attachment, String)> {
+    leases::live_expiry(db, call, binding, now)?;
+    db.query_row(
+        "SELECT attachment_id,name,size_bytes,sha256,storage_key FROM current_input_files
+         WHERE project_id=?1 AND consumer_id=?2 AND attachment_id=?3",
+        [call.project, &binding.task_id, id],
+        |row| Ok((descriptor(row)?, row.get(4)?)),
+    )
+    .optional()?
+    .ok_or_else(|| Rejection::UnavailableAttachment.into())
+}
+
+impl Store {
+    /// The writer is serialized, but performs filesystem checks before the
+    /// transaction. The caller defers this result until after lease and
+    /// selection checks so deterministic rejections still get receipts.
+    pub(in crate::store) fn inspect_uploads(
+        &self,
+        call: Call<'_>,
+        binding: &Binding,
+        ids: &[String],
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        call.authorize(Role::Slave)?;
+        let replay: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM receipts WHERE project_id=?1 AND caller_id=?2
+             AND method='DeliverTask' AND request_id=?3)",
+            [call.project, call.caller, call.request_id],
+            |r| r.get(0),
+        )?;
+        if replay {
+            return Ok(());
+        }
+        let storage = self.storage.as_ref().ok_or(Error::StorageUnavailable)?;
+        for (key, size) in check_selection(&self.db, call, binding, ids)? {
+            storage.checked_path(&key, size)?;
+        }
+        Ok(())
+    }
+
+    pub fn download_attachment(
+        &mut self,
+        call: Call<'_>,
+        binding: &Binding,
+        id: &str,
+    ) -> Result<Download> {
+        call.authorize(Role::Slave)?;
+        let storage = self.storage.clone().ok_or(Error::StorageUnavailable)?;
+        let reference = self.write(
+            call,
+            Role::Slave,
+            "DownloadAttachment",
+            &(binding, id),
+            |db, _, now| {
+                let (file, _) = authorized_file(db, call, binding, id, now)?;
+                Ok((file.attachment_id, |_: &mut Schedule| {}))
+            },
+        )?;
+        // A successful receipt is a reference, never a reusable grant.
+        let (descriptor, key) =
+            authorized_file(&self.db, call, binding, &reference, self.observed_at)?;
+        Ok(Download {
+            storage,
+            key,
+            descriptor,
+        })
+    }
+
+    pub(in crate::store) fn try_cleanup_uploads(&mut self, project: &str) {
+        let Some(storage) = self.storage.as_ref() else {
+            return;
+        };
+        if let Err(error) = discard_staging(&mut self.db, project, storage) {
+            tracing::warn!(project_id=project,%error,"unused attachment cleanup deferred");
+        }
+    }
+}
+
+fn discard_staging(db: &mut Connection, project: &str, storage: &Storage) -> Result<()> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attachment_cleanup WHERE project_id=?1)",
+        [project],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    let keys = tx
+        .prepare(
+            "DELETE FROM attachments AS f WHERE project_id=?1
+         AND lease_id IN (SELECT lease_id FROM attachment_cleanup WHERE project_id=?1)
+         AND NOT EXISTS(SELECT 1 FROM delivery_attachments d
+             WHERE d.project_id=f.project_id AND d.attachment_id=f.attachment_id)
+         RETURNING storage_key",
+        )?
+        .query_map([project], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    tx.execute(
+        "DELETE FROM attachment_cleanup WHERE project_id=?1",
+        [project],
+    )?;
+    tx.commit()?;
+    // No file I/O inside the write transaction. A crash or unlink failure
+    // here leaves only an orphan that startup recovery can remove safely.
+    for key in keys {
+        if let Err(error) = storage
+            .path(&key)
+            .and_then(|path| fs::remove_file(path).map_err(Error::Io))
+        {
+            tracing::warn!(project_id=project,%error,"orphaned attachment cleanup deferred");
+        }
+    }
+    Ok(())
+}

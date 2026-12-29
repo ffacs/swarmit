@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use super::*;
 
+mod transfer;
 mod upload;
+pub use transfer::Download;
+pub(super) use transfer::{bind, check_selection, inputs};
 pub use upload::{PreparedUpload, Upload, UploadHeader};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +96,7 @@ impl Storage {
              )",
             [],
         )?;
+        db.execute("DELETE FROM attachment_cleanup", [])?;
         for path in orphaned {
             fs::remove_file(path)?;
         }

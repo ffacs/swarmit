@@ -28,7 +28,7 @@ mod status;
 mod tasks;
 pub use adoption::{ArtifactView, GraphView, Plan, TaskView};
 pub use artifacts::{Artifact, ArtifactKind, PinnedArtifact};
-pub use attachments::{Attachment, PreparedUpload, Upload, UploadHeader};
+pub use attachments::{Attachment, Download, PreparedUpload, Upload, UploadHeader};
 pub use conflicts::{Conflict, ConflictReport};
 pub use delivery::{Delivered, DeliveryExtras, Outcome};
 pub use failures::{FailedTask, Failure, TaskRetried};
@@ -113,6 +113,8 @@ pub enum Rejection {
     InvalidDelivery,
     #[error("invalid attachment name, size or digest")]
     InvalidAttachment,
+    #[error("unknown, unassigned or duplicate attachment")]
+    UnavailableAttachment,
     #[error("attachment exceeds the configured size limit")]
     AttachmentTooLarge,
     #[error("the replacement must contain at least one task")]
@@ -318,7 +320,8 @@ impl Store {
                 return Err(Rejection::RequestConflict.into());
             }
             let replay = serde_json::from_slice::<std::result::Result<R, Rejection>>(&result)?;
-            // Assignment and renewal replays also test the live deadline.
+            // Replays of assignments, renewals and transfers recheck the
+            // live deadline even if no timer or fresh claim has run.
             if required == Role::Slave && replay.is_ok() {
                 let now = observe_time(&tx, (self.clock)())?;
                 tx.commit()?;
@@ -355,6 +358,7 @@ impl Store {
         if let Some(publish) = publish {
             publish(self.schedules.entry(call.project.to_owned()).or_default());
         }
+        self.try_cleanup_uploads(call.project);
         outcome.map_err(Error::from)
     }
 }

@@ -298,6 +298,35 @@ CREATE TABLE IF NOT EXISTS delivery_attachments (
     FOREIGN KEY (project_id,attachment_id) REFERENCES attachments(project_id,attachment_id)
 ) STRICT;
 
+-- Retained input references from previous assignments grant no access.
+CREATE VIEW IF NOT EXISTS current_input_files AS
+    SELECT i.project_id,i.consumer_id,i.producer_id,d.position,
+           f.attachment_id,f.name,f.size_bytes,f.sha256,f.storage_key
+    FROM input_refs i
+    JOIN current_edges e ON e.project_id=i.project_id
+        AND e.task_id=i.consumer_id AND e.depends_on=i.producer_id
+    JOIN delivery_attachments d ON d.project_id=i.project_id AND d.delivery_id=i.delivery_id
+    -- Visit a consumer's bindings before the file lookup. Otherwise SQLite
+    -- can choose to scan every attachment in the project on each claim.
+    CROSS JOIN attachments f ON f.project_id=d.project_id AND f.attachment_id=d.attachment_id
+        AND f.task_id=i.producer_id;
+
+CREATE TABLE IF NOT EXISTS attachment_cleanup (
+    project_id TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    PRIMARY KEY(project_id,lease_id),
+    FOREIGN KEY(project_id,lease_id) REFERENCES attempts(project_id,lease_id)
+) STRICT;
+-- Staged files can be selected later in this same transaction. Defer the
+-- decision about which files to remove until after its commit.
+CREATE TRIGGER IF NOT EXISTS lease_cleanup AFTER UPDATE OF ended_at ON attempts
+WHEN OLD.ended_at IS NULL AND NEW.ended_at IS NOT NULL AND EXISTS (
+    SELECT 1 FROM attachments f WHERE f.project_id=NEW.project_id AND f.lease_id=NEW.lease_id
+)
+BEGIN
+    INSERT INTO attachment_cleanup(project_id,lease_id) VALUES (NEW.project_id,NEW.lease_id);
+END;
+
 CREATE TABLE IF NOT EXISTS input_refs (
     project_id TEXT NOT NULL,
     consumer_id TEXT NOT NULL,
