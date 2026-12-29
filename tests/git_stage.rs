@@ -339,3 +339,56 @@ fn even_authorized_blobs_stay_local_when_any_file_is_outside_scope() {
     token.cancel();
     assert!(matches!(stage(), Err(Error::Cancelled)));
 }
+
+#[test]
+fn a_blind_case_variant_preserves_the_hidden_blob_and_never_merges_on_checkout() {
+    let (_root, shared, pin) = backend(ObjectFormat::Sha1);
+    let attempt = tempfile::tempdir().unwrap();
+    let token = CancellationToken::new();
+    let scope = [grant(Write, &["api"])];
+    let work = shared
+        .checkout_git("library", &pin, &scope, attempt.path(), &token)
+        .unwrap();
+    fs::create_dir(work.path().join("api")).unwrap();
+    fs::write(work.path().join("api/Books.yaml"), b"new").unwrap();
+    let aliases = work.path().join("api/books.yaml").exists();
+    let change = shared
+        .stage_git("library", &pin, &scope, work.path(), &token)
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.paths, ["api/Books.yaml"]);
+    let repo = bare(&change.uri);
+    let tree = repo
+        .find_commit(git2::Oid::from_str(&change.result_revision).unwrap())
+        .unwrap()
+        .tree()
+        .unwrap();
+    for (name, bytes) in [
+        ("api/Books.yaml", b"new".as_slice()),
+        ("api/books.yaml", b"query: title\n".as_slice()),
+    ] {
+        let oid = tree.get_path(std::path::Path::new(name)).unwrap().id();
+        assert_eq!(repo.find_blob(oid).unwrap().content(), bytes);
+    }
+    let full = shared.checkout_git(
+        "library",
+        &updated(&pin, &change),
+        &[grant(Read, &[])],
+        attempt.path(),
+        &token,
+    );
+    if aliases {
+        assert!(matches!(full, Err(Error::InvalidTree)));
+        assert_eq!(fs::read_dir(attempt.path()).unwrap().count(), 1);
+    } else {
+        let full = full.unwrap();
+        assert_eq!(
+            fs::read(full.path().join("api/Books.yaml")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            fs::read(full.path().join("api/books.yaml")).unwrap(),
+            b"query: title\n"
+        );
+    }
+}

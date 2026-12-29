@@ -11,6 +11,7 @@ mod download;
 mod heartbeat;
 mod leases;
 mod prepare;
+mod stage;
 mod transfer;
 mod upload;
 mod workspace;
@@ -35,7 +36,7 @@ pub enum Error {
     InvalidDelivery(&'static str),
     #[error("attempt workspace has been moved or replaced")]
     WorkspaceChanged,
-    #[error("expected a relative path to a private regular output file")]
+    #[error("missing or invalid output in the attempt workspace")]
     InvalidOutput,
     #[error("attachment download failed size or digest verification")]
     CorruptInput,

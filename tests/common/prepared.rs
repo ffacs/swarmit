@@ -108,12 +108,30 @@ impl Assigned {
                 grant("backend", Access::Write, &["api/examples"]),
                 grant("frontend", Access::Write, &["src"]),
             ];
-            s.add_task(
+            let consumer = s.add_task(
                 admin("consumer"),
                 &NewTask {
                     depends_on: vec![producer],
                     payload: br#"{"name":"unassigned"}"#.to_vec(),
                     scope,
+                },
+            )?;
+            s.add_task(
+                admin("inspect"),
+                &NewTask {
+                    depends_on: vec![consumer.task_id],
+                    payload: b"null".to_vec(),
+                    scope: [
+                        "responses",
+                        "edit",
+                        "blind",
+                        "../counts",
+                        "backend",
+                        "frontend",
+                    ]
+                    .into_iter()
+                    .map(|id| grant(id, Access::Read, &[]))
+                    .collect(),
                 },
             )?;
             Ok(s)

@@ -65,6 +65,25 @@ impl Workspace {
         platform::output(self.path(), &self.parts().1, relative)
     }
 
+    /// Git checkouts are generated immediate children of this directory.
+    pub(super) fn check_checkout(&self, name: &str) -> Result<()> {
+        if !store::valid_component(name) {
+            return Err(Error::InvalidOutput);
+        }
+        self.check()?;
+        let path = self.path().join(name);
+        if !std::fs::symlink_metadata(&path)
+            .map_err(|e| path_error(e, Error::InvalidOutput))?
+            .is_dir()
+        {
+            return Err(Error::InvalidOutput);
+        }
+        // Reject directory reparse points as well as symbolic links.
+        #[cfg(windows)]
+        platform::directory(&path)?;
+        Ok(())
+    }
+
     pub fn close(mut self) -> Result<()> {
         self.cleanup()
     }

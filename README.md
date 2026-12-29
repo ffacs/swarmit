@@ -100,6 +100,12 @@ The counting Worker can also [attach a chart](DESIGN.md#output-attachments). Its
 
 The Master [keeps each task's inputs](DESIGN.md#input-lifetime) through execution and retries. Only after the writer reaches `DONE` can the Master release the writer's input references. Other direct successors can still read the original outputs and attachments.
 
+### Shared files and Git repositories
+
+The Slave gives each Worker private copies of the revisions pinned at claim time. A write-only file starts absent. A Git working directory contains just the files the task can read. The Worker returns the IDs it wants to publish. The Slave stages the actual changes within the permitted paths, and the Master publishes them together at delivery.
+
+Git paths and grants are case-sensitive. For example, a write-only task can add `api/Books.yaml` while an unreadable `api/books.yaml` stays in the commit. Use a case-sensitive scratch volume on every Slave that needs both files. If two readable paths alias on disk, checkout fails before the Worker starts so neither file can overwrite the other.
+
 ## A Worker can split a task into a DAG
 
 Suppose the initial plan is `Prepare responses → Produce brief`. The Worker that claims Produce brief can [propose a small DAG](DESIGN.md#34-delivering-a-split) using only the dependencies among its subtasks.
