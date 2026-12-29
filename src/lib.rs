@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod agent;
+pub mod artifact;
 mod json;
 pub mod process;
 pub mod runtime;

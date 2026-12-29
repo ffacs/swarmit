@@ -1,0 +1,195 @@
+//! Immutable shared storage on a trusted filesystem mounted at the same
+//! location by Master and Slaves. These synchronous operations run off the
+//! SQLite writer and Tokio executor. Only delivery can publish a revision.
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    hex,
+    store::{Artifact, ArtifactChange, ArtifactKind, PinnedArtifact},
+};
+
+mod file;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("artifact transfer cancelled")]
+    Cancelled,
+    #[error("invalid artifact revision, location or contents")]
+    InvalidRevision,
+    #[error("artifact revision not found in shared storage")]
+    MissingRevision,
+    #[error("expected a regular file")]
+    InvalidFile,
+    #[error("shared storage I/O failed: {0}")]
+    Io(#[from] io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone)]
+pub struct Shared {
+    root: PathBuf,
+}
+
+impl Shared {
+    /// The operator supplies an existing shared root. Never construct it
+    /// from a request URI or from a Worker-provided path.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().canonicalize()?;
+        if !root.metadata()?.is_dir() {
+            return Err(Error::InvalidRevision);
+        }
+        Ok(Self { root })
+    }
+
+    // Use distinct, fixed-length names even on case-insensitive filesystems.
+    // Length prefixing keeps ("a","bc") and ("ab","c") distinct.
+    fn namespace(&self, project: &str, id: &str, kind: &str) -> Result<PathBuf> {
+        if project.trim().is_empty() || id.trim().is_empty() || id.contains('\0') {
+            return Err(Error::InvalidRevision);
+        }
+        let mut h = Sha256::new();
+        h.update((project.len() as u64).to_be_bytes());
+        h.update(project.as_bytes());
+        h.update(id.as_bytes());
+        Ok(self.root.join(format!("{kind}-{}", hex(&h.finalize()))))
+    }
+}
+
+fn uri(path: &Path) -> Result<String> {
+    url::Url::from_file_path(path)
+        .map(String::from)
+        .map_err(|_| Error::InvalidRevision)
+}
+
+fn active(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn directory(path: &Path) -> Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(Error::InvalidRevision);
+    }
+    Ok(())
+}
+
+pub(crate) fn regular(path: &Path) -> Result<File> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(Error::InvalidFile);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::InvalidFile);
+    }
+    Ok(file)
+}
+
+// File::try_clone shares a cursor with the original handle. Seek + read
+// would let concurrent transfers skip chunks and hash partial content.
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buffer, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buffer, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut input = file;
+        input.seek(SeekFrom::Start(offset))?;
+        input.read(buffer)
+    }
+}
+
+fn copy_hash(from: &File, mut to: impl Write, cancel: &CancellationToken) -> Result<String> {
+    if !from.metadata()?.is_file() {
+        return Err(Error::InvalidFile);
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let length = from.metadata()?.len();
+    let mut offset = 0;
+    while offset < length {
+        active(cancel)?;
+        let limit = (length - offset).min(buffer.len() as u64) as usize;
+        let n = match read_at(from, &mut buffer[..limit], offset) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            value => value?,
+        };
+        if n == 0 {
+            return Err(Error::InvalidFile);
+        }
+        hash.update(&buffer[..n]);
+        to.write_all(&buffer[..n])?;
+        offset += n as u64;
+    }
+    active(cancel)?;
+    if from.metadata()?.len() != length {
+        return Err(Error::InvalidFile);
+    }
+    Ok(hex(&hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_after_the_first_chunk_discards_the_partial_copy() {
+        struct StopAfterWrite<'a>(tempfile::NamedTempFile, &'a CancellationToken);
+
+        impl Write for StopAfterWrite<'_> {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.write_all(data)?;
+                self.1.cancel();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+
+        let input = tempfile::tempfile().unwrap();
+        input.set_len(1 << 20).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let output = StopAfterWrite(tempfile::NamedTempFile::new_in(&dir).unwrap(), &cancel);
+        assert!(matches!(
+            copy_hash(&input, output, &cancel),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
