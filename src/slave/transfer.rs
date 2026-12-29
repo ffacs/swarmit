@@ -37,13 +37,17 @@ pub(super) async fn progress<T>(
     }
 }
 
-// Callers allocate one request ID outside this loop. Bound retries per
-// file so a permanently damaged object can't hold a renewing lease forever.
+// Callers allocate one request ID outside this loop. A repeated digest
+// mismatch is different from a disconnect: allow reconnection for up to
+// three minutes without rerunning the Worker or changing the upload ID.
 pub(super) async fn retry<T, F: Future<Output = Result<T>>>(
     cancel: &CancellationToken,
     mut start: impl FnMut() -> F,
 ) -> Result<T> {
-    let mut delays = [250, 750].into_iter();
+    let mut transport_delays = [250, 750].into_iter();
+    let mut integrity_delays = [250, 750].into_iter();
+    let reconnect = time::Instant::now() + Duration::from_secs(180);
+    let mut backoff = 1500;
     loop {
         active(cancel)?;
         let error = match start().await {
@@ -53,8 +57,20 @@ pub(super) async fn retry<T, F: Future<Output = Result<T>>>(
             Err(e) => return Err(e),
         };
         active(cancel)?;
-        let Some(ms) = delays.next() else {
-            return Err(error);
+        let short = match &error {
+            Error::CorruptInput => integrity_delays.next(),
+            _ => transport_delays.next(),
+        };
+        let ms = match short {
+            Some(ms) => ms,
+            None if matches!(error, Error::Rpc(_))
+                && time::Instant::now() + Duration::from_millis(backoff) < reconnect =>
+            {
+                let ms = backoff;
+                backoff = (2 * backoff).min(10_000);
+                ms
+            }
+            None => return Err(error),
         };
         tracing::debug!(ms, "restarting attachment stream");
         tokio::select! {
@@ -68,6 +84,49 @@ pub(super) async fn retry<T, F: Future<Output = Result<T>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_corrupt_file_after_reconnection_still_gets_its_own_retries() {
+        let mut calls = 0;
+        retry(&CancellationToken::new(), || {
+            calls += 1;
+            std::future::ready(match calls {
+                1 | 2 => Err(tonic::Status::unavailable("offline").into()),
+                3 | 4 => Err(Error::CorruptInput),
+                _ => Ok(()),
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_transport_failures_extend_the_reconnect_window() {
+        for corrupt in [false, true] {
+            let start = time::Instant::now();
+            let mut calls = 0;
+            let result = retry(&CancellationToken::new(), || {
+                calls += 1;
+                std::future::ready(if corrupt {
+                    Err(Error::CorruptInput)
+                } else if calls < 6 {
+                    Err(tonic::Status::unavailable("offline").into())
+                } else {
+                    Ok(())
+                })
+            })
+            .await;
+            if corrupt {
+                assert!(matches!(result, Err(Error::CorruptInput)));
+                assert_eq!(calls, 3);
+            } else {
+                result.unwrap();
+                assert_eq!(calls, 6);
+                assert!(start.elapsed() > Duration::from_secs(10));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn cancellation_cannot_mask_a_definitive_lease_rejection() {

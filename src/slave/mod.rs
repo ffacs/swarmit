@@ -6,6 +6,7 @@ use tonic::Status;
 use crate::{rpc, service, store};
 
 mod assignment;
+mod attempt;
 mod delivery;
 mod download;
 mod execute;
@@ -52,6 +53,12 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("Master request failed with {0}")]
     Rpc(#[source] Status),
+    #[error("delivery {} remains unconfirmed", .submission.request_id())]
+    Unconfirmed {
+        submission: Box<Submission>,
+        #[source]
+        cause: Box<Error>,
+    },
     #[error("Slave background task stopped unexpectedly")]
     Stopped,
 }

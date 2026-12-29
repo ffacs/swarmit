@@ -16,10 +16,17 @@ pub struct Running {
 
 impl Running {
     pub async fn start(server: Master) -> Self {
+        Self::launch(|listener, stop| server.serve_grpc(listener, stop)).await
+    }
+
+    pub async fn launch<F>(serve: impl FnOnce(TcpListener, CancellationToken) -> F) -> Self
+    where
+        F: Future<Output = Result<(), tonic::transport::Error>> + Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let stop = CancellationToken::new();
-        let handle = tokio::spawn(server.serve_grpc(listener, stop.clone()));
+        let handle = tokio::spawn(serve(listener, stop.clone()));
         let channel = Channel::from_shared(endpoint.clone())
             .unwrap()
             .connect_timeout(Duration::from_secs(5))

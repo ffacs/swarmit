@@ -14,6 +14,14 @@ pub struct Submission {
     body: rpc::DeliverTaskRequest,
 }
 
+impl std::fmt::Debug for Submission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Submission")
+            .field("request_id", &self.request_id())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Remote {
     /// The Slave supplies the snapshot and lease. A Worker can only propose
     /// an outcome, selected files and changes from this attempt's workspace.
