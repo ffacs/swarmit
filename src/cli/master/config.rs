@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -121,7 +121,7 @@ impl MasterFile {
                 "project {id} needs a shared directory for its artifacts"
             );
         }
-        let authority = Authority::new(ids, &config.access_bytes()?)?;
+        let authority = Authority::new(ids, &read_access(&config.access_file)?)?;
         Ok((config, authority))
     }
 
@@ -216,11 +216,6 @@ impl Config {
         }
     }
 
-    pub fn access_bytes(&self) -> Result<Vec<u8>> {
-        ensure!(self.access_file.is_file(), "expected a regular access_file");
-        fs::read(&self.access_file).context("cannot read access_file")
-    }
-
     pub fn seeds(&self) -> BTreeMap<String, Vec<Artifact>> {
         self.projects
             .iter()
@@ -232,4 +227,26 @@ impl Config {
             })
             .collect()
     }
+}
+
+pub(super) fn read_access(path: &Path) -> Result<Vec<u8>> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let meta = fs::metadata(path).context("cannot inspect access_file")?;
+    ensure!(meta.is_file(), "expected a regular access_file");
+    ensure!(meta.len() <= LIMIT, "access_file exceeds 16 MiB");
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path).context("cannot open access_file")?;
+    ensure!(file.metadata()?.is_file(), "expected a regular access_file");
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .context("cannot read access_file")?;
+    ensure!(bytes.len() as u64 <= LIMIT, "access_file exceeds 16 MiB");
+    Ok(bytes)
 }

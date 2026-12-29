@@ -1,4 +1,6 @@
 mod config;
+#[cfg(unix)]
+mod reload;
 mod state;
 
 use std::time::Duration;
@@ -41,6 +43,9 @@ impl MasterFile {
     }
 
     async fn serve(self, guard: &mut Option<State>) -> Result<()> {
+        #[cfg(unix)]
+        let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            .context("cannot register access reload signal")?;
         let (config, authority) = self.load()?;
         let listener = TcpListener::bind(config.grpc)
             .await
@@ -51,6 +56,14 @@ impl MasterFile {
         let signal = daemon::stop_signal().context("cannot register shutdown signals")?;
         tokio::pin!(signal);
         let stop = CancellationToken::new();
+        let mut jobs = JoinSet::new();
+        #[cfg(unix)]
+        jobs.spawn(reload::run(
+            hangup,
+            config.access_file.clone(),
+            authority.clone(),
+            stop.clone(),
+        ));
         let (writer, thread) = {
             let recovery = state.recover(&config, stop.clone());
             tokio::pin!(recovery);
@@ -59,24 +72,32 @@ impl MasterFile {
                 _ = &mut signal => {
                     stop.cancel();
                     // Don't release the state lock during synchronous recovery.
-                    match recovery.await {
+                    let mut result = match recovery.await {
                         Ok((writer, thread)) => {
                             drop(writer);
-                            thread.shutdown().await?;
+                            thread.shutdown().await.context("cannot close Master state")
                         }
                         Err(e) if matches!(e.downcast_ref::<swarmit::writer::WriterError>(),
                             Some(swarmit::writer::WriterError::Store(
                                 swarmit::store::Error::Artifact(swarmit::artifact::Error::Cancelled)
-                            ))) => (),
-                        Err(e) => return Err(e),
-                    }
-                    return Ok(());
+                            ))) => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                    drain(&mut jobs, &mut result).await;
+                    return result;
                 }
-                result = &mut recovery => result?,
+                result = &mut recovery => match result {
+                    Ok(opened) => opened,
+                    Err(e) => {
+                        stop.cancel();
+                        let mut result = Err(e);
+                        drain(&mut jobs,&mut result).await;
+                        return result;
+                    }
+                }
             }
         };
 
-        let mut jobs = JoinSet::new();
         let count = config.projects.len();
         for ConfigObject(project) in config.projects {
             let id = project.id;
@@ -107,12 +128,16 @@ impl MasterFile {
             }
         };
         stop.cancel();
-        while let Some(exit) = jobs.join_next().await {
-            record_exit(&mut result, exit.map_err(anyhow::Error::from).flatten());
-        }
+        drain(&mut jobs, &mut result).await;
         let closed = thread.shutdown().await.context("cannot close Master state");
         record_exit(&mut result, closed);
         result
+    }
+}
+
+async fn drain(jobs: &mut JoinSet<Result<()>>, result: &mut Result<()>) {
+    while let Some(exit) = jobs.join_next().await {
+        record_exit(result, exit.map_err(anyhow::Error::from).flatten());
     }
 }
 
