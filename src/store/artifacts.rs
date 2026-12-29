@@ -4,7 +4,10 @@ use std::collections::HashSet;
 
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+mod recovery;
+pub(super) use recovery::verify_additions;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ArtifactKind {
     File,
@@ -39,7 +42,7 @@ pub struct Artifact {
     pub uri: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PinnedArtifact {
     pub id: String,
     pub kind: ArtifactKind,
@@ -51,6 +54,10 @@ impl Store {
     /// Trusted Master configuration. Registration is additive. Reopening with
     /// an original seed must never overwrite a revision published since then.
     pub fn configure_project(&mut self, project: &str, seeds: &[Artifact]) -> Result<String> {
+        // Startup only. Check new sources before opening a write transaction.
+        if let Some(shared) = &self.shared {
+            verify_additions(&self.db, shared, project, seeds, &CancellationToken::new())?;
+        }
         let tx = self.db.transaction()?;
         let snapshot = register(&tx, project, seeds, false)?;
         tx.commit()?;
@@ -59,21 +66,11 @@ impl Store {
     }
 }
 
-pub(super) fn register(
-    tx: &Connection,
-    project: &str,
-    seeds: &[Artifact],
-    legacy: bool,
-) -> Result<String> {
+fn validate_sources(project: &str, seeds: &[Artifact]) -> Result<()> {
     if project.trim().is_empty() {
         return Err(Error::InvalidIdentity);
     }
-    tx.execute(
-        "INSERT OR IGNORE INTO projects(project_id) VALUES (?1)",
-        [project],
-    )?;
     let mut seen = HashSet::new();
-    let mut added = Vec::new();
     for seed in seeds {
         if !seen.insert(&seed.id)
             || seed.id.trim().is_empty()
@@ -88,6 +85,23 @@ pub(super) fn register(
         {
             return Err(Rejection::InvalidArtifact.into());
         }
+    }
+    Ok(())
+}
+
+pub(super) fn register(
+    tx: &Connection,
+    project: &str,
+    seeds: &[Artifact],
+    legacy: bool,
+) -> Result<String> {
+    validate_sources(project, seeds)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO projects(project_id) VALUES (?1)",
+        [project],
+    )?;
+    let mut added = Vec::new();
+    for seed in seeds {
         if tx.execute(
             "INSERT INTO artifacts(project_id,artifact_id,revision,uri) VALUES (?1,?2,?3,?4)
                  ON CONFLICT DO NOTHING",

@@ -9,7 +9,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
+use crate::artifact::Shared;
 use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 
 mod adoption;
@@ -177,6 +179,12 @@ pub enum Error {
     StorageUnavailable,
     #[error("shared artifact verification is unavailable")]
     SharedUnavailable,
+    #[error("could not restore shared artifact {project}/{id}: {source}")]
+    RecoverArtifact {
+        project: String,
+        id: String,
+        source: crate::artifact::Error,
+    },
     #[error(transparent)]
     Artifact(#[from] crate::artifact::Error),
     #[error("the attachment store is incomplete or inconsistent")]
@@ -204,7 +212,14 @@ pub struct Store {
     observed_at: i64,
     policy: LeasePolicy,
     storage: Option<std::sync::Arc<attachments::Storage>>,
-    shared: Option<std::sync::Arc<crate::artifact::Shared>>,
+    shared: Option<std::sync::Arc<Shared>>,
+}
+
+fn utc_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
 impl Store {
@@ -213,19 +228,32 @@ impl Store {
         Self::open_configured(path, LeasePolicy::default(), &BTreeMap::new())
     }
 
-    /// Configure trusted project sources before attempting recovery. This
-    /// also supplies the missing artifact kind when upgrading an older DB.
+    /// Metadata-only mode for trusted integrations. Masters with mounted
+    /// storage should use open_shared to check sources before registration.
     pub fn open_configured(
         path: impl AsRef<Path>,
         policy: LeasePolicy,
         projects: &BTreeMap<String, Vec<Artifact>>,
     ) -> Result<Self> {
-        Self::open_inner(path, policy, projects, || {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64
-        })
+        Self::open_inner(path, policy, projects, utc_millis, None)
+    }
+
+    /// Validate new sources before persisting their immutable identity.
+    /// Recheck restored heads and active pins before returning a live Store.
+    pub fn open_shared(
+        path: impl AsRef<Path>,
+        policy: LeasePolicy,
+        projects: &BTreeMap<String, Vec<Artifact>>,
+        shared: Shared,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        if cancel.is_cancelled() {
+            return Err(crate::artifact::Error::Cancelled.into());
+        }
+        let mut store =
+            Self::open_inner(path, policy, projects, utc_millis, Some((&shared, cancel)))?;
+        store.enable_shared_with_cancel(shared, cancel)?;
+        Ok(store)
     }
 
     /// The Master clock supplies UTC milliseconds. Slaves never supply time.
@@ -234,7 +262,7 @@ impl Store {
         policy: LeasePolicy,
         clock: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::open_inner(path, policy, &BTreeMap::new(), clock)
+        Self::open_inner(path, policy, &BTreeMap::new(), clock, None)
     }
 
     fn open_inner(
@@ -242,12 +270,22 @@ impl Store {
         policy: LeasePolicy,
         projects: &BTreeMap<String, Vec<Artifact>>,
         clock: impl Fn() -> i64 + Send + Sync + 'static,
+        storage: Option<(&Shared, &CancellationToken)>,
     ) -> Result<Self> {
         if policy.duration_ms <= 0 || policy.max_attempts == 0 {
             return Err(Error::InvalidPolicy);
         }
         let mut db = Connection::open(path)?;
         db.execute_batch(include_str!("schema.sql"))?;
+        if let Some((shared, cancel)) = storage {
+            for (project, seeds) in projects {
+                artifacts::verify_additions(&db, shared, project, seeds, cancel)?;
+            }
+            if cancel.is_cancelled() {
+                return Err(crate::artifact::Error::Cancelled.into());
+            }
+            shared.check_root()?;
+        }
         let tx = db.transaction()?;
         let legacy = tx.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? == 0;
         for (project, seeds) in projects {

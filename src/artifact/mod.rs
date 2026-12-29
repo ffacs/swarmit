@@ -80,7 +80,7 @@ impl Shared {
         Ok(Self { root, identity })
     }
 
-    fn check_root(&self) -> Result<()> {
+    pub(crate) fn check_root(&self) -> Result<()> {
         if root_identity(&self.root)? != self.identity {
             return Err(io::Error::other("shared storage root changed").into());
         }

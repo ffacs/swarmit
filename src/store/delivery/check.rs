@@ -55,14 +55,6 @@ impl RevisionCheck {
 }
 
 impl Store {
-    pub fn enable_shared(&mut self, shared: Shared) -> Result<()> {
-        if self.shared.is_some() {
-            return Err(Error::SharedUnavailable);
-        }
-        self.shared = Some(Arc::new(shared));
-        Ok(())
-    }
-
     pub(in crate::store) fn has_delivery_receipt(&self, call: Call<'_>) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM receipts WHERE project_id=?1 AND caller_id=?2
