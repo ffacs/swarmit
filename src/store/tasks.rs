@@ -68,8 +68,15 @@ pub(super) fn bump_graph(db: &Connection, project: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn valid_path(path: &str) -> bool {
-    !path.contains(['\\', '\0']) && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+pub(crate) fn valid_path(path: &str) -> bool {
+    path.split('/').all(valid_component)
+}
+
+pub(crate) fn valid_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.eq_ignore_ascii_case(".git")
+        && !name.contains(['/', '\\', '\0'])
+        && !(cfg!(windows) && name.contains(':'))
 }
 
 pub(super) fn check_scope(db: &Connection, project: &str, grants: &[Grant]) -> Result<()> {
@@ -242,19 +249,30 @@ impl Store {
 /// boundary. An empty path list means the whole artifact. Read and write
 /// permissions are independent and can each span several grants.
 pub(super) fn covers(scope: &[Grant], child: &Grant) -> bool {
-    let matching = scope
-        .iter()
-        .filter(|p| p.id == child.id && p.access == child.access);
-    if matching.clone().any(|grant| grant.paths.is_empty()) {
-        return true;
+    if child.paths.is_empty() {
+        return allows(scope, &child.id, child.access, None);
     }
-    !child.paths.is_empty()
-        && child.paths.iter().all(|path| {
-            matching.clone().flat_map(|p| &p.paths).any(|prefix| {
-                path == prefix
-                    || path
-                        .strip_prefix(prefix)
-                        .is_some_and(|tail| tail.starts_with('/'))
-            })
+    child
+        .paths
+        .iter()
+        .all(|path| allows(scope, &child.id, child.access, Some(path)))
+}
+
+/// Use the same scope rules for split validation, delivery and local
+/// working copies. None requests the whole resource, never just a subtree.
+pub(crate) fn allows(scope: &[Grant], id: &str, access: Access, path: Option<&str>) -> bool {
+    scope
+        .iter()
+        .filter(|p| p.id == id && p.access == access)
+        .any(|p| {
+            p.paths.is_empty()
+                || path.is_some_and(|path| {
+                    p.paths.iter().any(|prefix| {
+                        path == prefix
+                            || path
+                                .strip_prefix(prefix)
+                                .is_some_and(|tail| tail.starts_with('/'))
+                    })
+                })
         })
 }

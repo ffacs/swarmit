@@ -29,6 +29,8 @@ pub enum Error {
     MissingRevision,
     #[error("expected a regular file")]
     InvalidFile,
+    #[error("artifact is outside the assigned scope")]
+    InvalidScope,
     #[error("expected a Git tree of regular files with safe UTF-8 paths")]
     InvalidTree,
     #[error("Git storage operation failed")]

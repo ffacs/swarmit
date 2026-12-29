@@ -230,11 +230,13 @@ fn rejected_request_stays_rejected_after_an_artifact_is_registered() {
         store.schedule("survey").unwrap().next_ready(),
         Some(added.task_id.as_str())
     );
-    scoped.scope[1].paths = vec!["../other".into()];
-    assert!(matches!(
-        store.add_task(admin("bad-path"), &scoped),
-        Err(Error::Rejected(Rejection::InvalidScope))
-    ));
+    for invalid in ["../other", ".git", "raw/.GiT/config", "./data", "a//b"] {
+        scoped.scope[1].paths = vec![invalid.into()];
+        assert!(matches!(
+            store.add_task(admin(invalid), &scoped),
+            Err(Error::Rejected(Rejection::InvalidScope))
+        ));
+    }
 }
 
 #[test]

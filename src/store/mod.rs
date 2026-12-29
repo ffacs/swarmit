@@ -44,6 +44,7 @@ pub use planning::{PlanFailure, PlanningInput, PlanningJob, PlanningResult};
 pub use requirements::{AcceptedRequirement, PlanningState};
 pub use status::{Decision, ProjectStatus, RequirementStatus, Revision, TaskStatus};
 pub use tasks::{Access, Grant, NewTask, ProposedTask, TaskCreated, TaskDeleted};
+pub(crate) use tasks::{allows, valid_component, valid_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {

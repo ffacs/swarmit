@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, HashSet};
 use git2::{ObjectFormat, Oid, Repository, RepositoryInitOptions};
 
 use super::*;
+use crate::store::{Access, Grant, allows, valid_component, valid_path};
+
+mod checkout;
 
 impl From<git2::Error> for Error {
     fn from(e: git2::Error) -> Self {
@@ -266,13 +269,6 @@ struct Entry {
 }
 type Manifest = BTreeMap<String, Entry>;
 
-fn component(name: &str) -> bool {
-    !matches!(name, "" | "." | "..")
-        && !name.eq_ignore_ascii_case(".git")
-        && !name.contains(['/', '\\', '\0'])
-        && !(cfg!(windows) && name.contains(':'))
-}
-
 fn manifest(repo: &Repository, commit: Oid, cancel: &CancellationToken) -> Result<Manifest> {
     let mut files = Manifest::new();
     let root = repo.find_commit(commit)?.tree_id();
@@ -287,7 +283,7 @@ fn manifest(repo: &Repository, commit: Oid, cancel: &CancellationToken) -> Resul
         for item in tree.iter() {
             active(cancel)?;
             let name = item.name().map_err(|_| Error::InvalidTree)?;
-            if !component(name) || !names.insert(name.to_owned()) {
+            if !valid_component(name) || !names.insert(name.to_owned()) {
                 return Err(Error::InvalidTree);
             }
             let path = format!("{prefix}{name}");
