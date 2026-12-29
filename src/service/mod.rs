@@ -10,6 +10,7 @@ use crate::{
     store::{self, Role},
 };
 
+mod client;
 mod delivery;
 mod error;
 mod leases;
@@ -18,6 +19,7 @@ mod tasks;
 mod transfer;
 mod transport;
 
+pub use client::{Client, Reply, retryable};
 pub use error::rejection;
 pub use transport::{
     DEFAULT_RESPONSE_BYTES, GrpcClient, MAX_REQUEST_BYTES, ResponseLimit, grpc_client,

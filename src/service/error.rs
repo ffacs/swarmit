@@ -5,6 +5,10 @@ use crate::{access::AccessError, rpc, store::Rejection};
 
 const DETAIL: &str = "swarmit-rejection-bin";
 
+pub(super) fn has_rejection(status: &Status) -> bool {
+    status.metadata().get_bin(DETAIL).is_some()
+}
+
 /// Read the structured refusal attached by the Master. Transport, permission
 /// and transient storage errors carry no durable business receipt here.
 pub fn rejection(status: &Status) -> Option<rpc::Rejection> {

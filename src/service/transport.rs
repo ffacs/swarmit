@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::{
     Streaming,
     codegen::BoxStream,
+    metadata::{Ascii, MetadataValue},
     service::{Interceptor, interceptor::InterceptedService},
     transport::{Channel, Server, server::TcpIncoming},
 };
@@ -36,14 +37,35 @@ impl ResponseLimit {
     }
 }
 
-impl Interceptor for ResponseLimit {
+#[derive(Clone)]
+pub struct Headers {
+    limit: ResponseLimit,
+    authorization: Option<MetadataValue<Ascii>>,
+}
+
+impl std::fmt::Debug for Headers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Headers")
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Interceptor for Headers {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
-        request.metadata_mut().insert(RESPONSE_LIMIT, self.0.into());
+        let meta = request.metadata_mut();
+        meta.insert(RESPONSE_LIMIT, self.limit.get().into());
+        if let Some(value) = &self.authorization {
+            if meta.contains_key("authorization") {
+                return Err(Status::invalid_argument("conflicting client credentials"));
+            }
+            meta.insert("authorization", value.clone());
+        }
         Ok(request)
     }
 }
 
-pub type GrpcClient = MasterServiceClient<InterceptedService<Channel, ResponseLimit>>;
+pub type GrpcClient = MasterServiceClient<InterceptedService<Channel, Headers>>;
 
 pub fn grpc_client(channel: Channel) -> GrpcClient {
     grpc_client_with_limit(channel, DEFAULT_RESPONSE_BYTES)
@@ -52,9 +74,23 @@ pub fn grpc_client(channel: Channel) -> GrpcClient {
 /// To claim work, the peer must accommodate the configured Master limit.
 /// Use at least 1 KiB even when testing with smaller servers.
 pub fn grpc_client_with_limit(channel: Channel, limit: ResponseLimit) -> GrpcClient {
-    MasterServiceClient::with_interceptor(channel, limit)
-        .max_encoding_message_size(MAX_REQUEST_BYTES)
-        .max_decoding_message_size(limit.get() as usize)
+    with_headers(channel, limit, None)
+}
+
+pub(super) fn with_headers(
+    channel: Channel,
+    limit: ResponseLimit,
+    authorization: Option<MetadataValue<Ascii>>,
+) -> GrpcClient {
+    MasterServiceClient::with_interceptor(
+        channel,
+        Headers {
+            limit,
+            authorization,
+        },
+    )
+    .max_encoding_message_size(MAX_REQUEST_BYTES)
+    .max_decoding_message_size(limit.get() as usize)
 }
 
 pub(super) fn receive_limit(headers: &MetadataMap) -> Result<usize, Status> {
