@@ -157,12 +157,21 @@ pub struct Session {
 
 impl Session {
     /// Include the replay key even if writing a committed reply fails.
-    pub async fn invoke<I: Clone, O, F: Future<Output = Result<Response<O>, Status>>>(
+    pub async fn invoke<
+        I: Clone + prost::Message,
+        O,
+        F: Future<Output = Result<Response<O>, Status>>,
+    >(
         &self,
         body: &I,
         method: impl FnMut(GrpcClient, Request<I>) -> F,
         render: impl FnOnce(&mut dyn Write, O, bool) -> Result<()>,
     ) -> Result<()> {
+        ensure!(
+            body.encoded_len() <= service::MAX_REQUEST_BYTES,
+            "request exceeds the {} byte gRPC limit",
+            service::MAX_REQUEST_BYTES
+        );
         let result = async {
             let reply = self.client.unary(body, method).await.map_err(diagnostic)?;
             let mut out = io::stdout().lock();

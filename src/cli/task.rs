@@ -5,8 +5,14 @@ use swarmit::rpc::{ListFailedTasksRequest, ListFailedTasksResponse, RetryTaskReq
 
 use super::connect::{Project, json, text};
 
+mod edit;
+
 #[derive(Subcommand)]
 pub enum Command {
+    /// Create a task from one JSON payload and its direct prerequisites.
+    Add(edit::Add),
+    /// Delete a pending or failed task with no remaining successors.
+    Delete(edit::Delete),
     /// List failed tasks, their open questions and blocked successors.
     Failures(Project),
     /// Retry the failure at the reviewed node version.
@@ -25,6 +31,8 @@ pub enum Command {
 impl Command {
     pub async fn run(self) -> Result<()> {
         match self {
+            Self::Add(args) => args.run().await,
+            Self::Delete(args) => args.run().await,
             Self::Failures(project) => {
                 let s = project.open()?;
                 s.invoke(
