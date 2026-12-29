@@ -160,7 +160,7 @@ fn stage(
     let mut integrated_revision = None;
     let (outputs, publication) = match outcome {
         Outcome::Success { outputs } => {
-            if !tasks::valid_json(outputs) {
+            if !crate::json::valid(outputs) {
                 return Err(Rejection::InvalidOutputs.into());
             }
             attachments::check_selection(db, call, binding, &extras.attachment_ids)?;

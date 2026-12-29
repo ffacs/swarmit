@@ -3,13 +3,26 @@ use std::collections::HashSet;
 use super::*;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", try_from = "String")]
 pub enum Access {
     Read,
     Write,
 }
 
+impl TryFrom<String> for Access {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        match value.as_str() {
+            "read" => Ok(Self::Read),
+            "write" => Ok(Self::Write),
+            _ => Err("expected read or write"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Grant {
     pub id: String,
     pub access: Access,
@@ -55,11 +68,6 @@ pub(super) fn bump_graph(db: &Connection, project: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn valid_json(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes)
-        .is_ok_and(|s| serde_json::from_str::<&serde_json::value::RawValue>(s).is_ok())
-}
-
 pub(super) fn valid_path(path: &str) -> bool {
     !path.contains(['\\', '\0']) && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
@@ -89,7 +97,7 @@ pub(super) fn check_scope(db: &Connection, project: &str, grants: &[Grant]) -> R
 }
 
 pub(super) fn validate(db: &Connection, project: &str, task: &NewTask) -> Result<()> {
-    if !valid_json(&task.payload) {
+    if !crate::json::valid(&task.payload) {
         return Err(Rejection::InvalidPayload.into());
     }
     check_scope(db, project, &task.scope)?;

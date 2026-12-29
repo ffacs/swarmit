@@ -90,10 +90,23 @@ impl Process {
         cwd: &Path,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>> {
+        self.run_until(request, cwd, cancel, self.deadline()?).await
+    }
+
+    pub(crate) fn deadline(&self) -> Result<Instant> {
         self.validate()?;
-        let deadline = Instant::now()
+        Instant::now()
             .checked_add(Duration::from_millis(self.timeout_ms))
-            .ok_or(ProcessError::Configuration)?;
+            .ok_or(ProcessError::Configuration)
+    }
+
+    pub(crate) async fn run_until(
+        &self,
+        request: Vec<u8>,
+        cwd: &Path,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
         let mut command = Command::new(&self.program);
         command
             .args(&self.args)

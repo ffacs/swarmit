@@ -1,5 +1,7 @@
-//! Master-side building blocks for Swarmit.
+//! Scheduling, durable state and agent execution for Swarmit.
 
+pub mod agent;
+mod json;
 pub mod process;
 pub mod schedule;
 pub mod store;

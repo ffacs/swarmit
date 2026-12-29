@@ -11,14 +11,40 @@ pub struct GraphView {
     pub artifacts: BTreeMap<String, ArtifactView>,
 }
 
+/// Task data is stored as bytes. For the agent protocol build a
+/// [`crate::agent::AgentRequest`] and call its `encode` method.
 #[derive(Debug, Serialize)]
 pub struct TaskView {
     pub node_version: u64,
     pub status: Status,
+    #[serde(serialize_with = "json_value")]
     pub payload: Vec<u8>,
     pub scope: Vec<Grant>,
     pub depends_on: Vec<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "json_result"
+    )]
     pub outputs: Option<Vec<u8>>,
+}
+
+// The graph is an agent view. Internal receipts continue to fingerprint
+// the original bytes, including any surrounding whitespace.
+fn json_value<S: serde::Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
+
+fn json_result<S: serde::Serializer>(
+    value: &Option<Vec<u8>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match value {
+        Some(bytes) => json_value(bytes, serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 #[derive(Debug, Serialize)]
