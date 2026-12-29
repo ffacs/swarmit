@@ -1,0 +1,96 @@
+use prost::Message;
+use tonic::{Code, Status, metadata::MetadataValue};
+
+use crate::{access::AccessError, rpc, store::Rejection};
+
+const DETAIL: &str = "swarmit-rejection-bin";
+
+/// Read the structured refusal attached by the Master. Transport, permission
+/// and transient storage errors carry no durable business receipt here.
+pub fn rejection(status: &Status) -> Option<rpc::Rejection> {
+    let bytes = status.metadata().get_bin(DETAIL)?.to_bytes().ok()?;
+    rpc::Rejection::decode(bytes).ok()
+}
+
+impl From<AccessError> for Status {
+    fn from(error: AccessError) -> Self {
+        match error {
+            AccessError::Unauthenticated => Status::unauthenticated("authentication required"),
+            AccessError::Forbidden => Status::permission_denied("permission denied"),
+            AccessError::InvalidIdentity => {
+                Status::invalid_argument("missing project or request ID")
+            }
+            AccessError::Rejected(reason) => refused(reason),
+            AccessError::Backend(cause) => {
+                tracing::error!(%cause,"project operation failed");
+                Status::unavailable("project temporarily unavailable")
+            }
+        }
+    }
+}
+
+impl From<Rejection> for rpc::Rejection {
+    fn from(reason: Rejection) -> Self {
+        let mut detail = Self {
+            code: reason.code().into(),
+            ..Default::default()
+        };
+        match reason {
+            Rejection::HasDependents(ids) => detail.related_task_ids = ids,
+            Rejection::NotDeletable { status, successors } => {
+                detail.related_task_ids = successors;
+                detail.task_state = Some(rpc::TaskState::from(status).into());
+            }
+            _ => (),
+        }
+        detail
+    }
+}
+
+fn refused(reason: Rejection) -> Status {
+    use Rejection::*;
+    // Keep status messages bounded. Never reflect arbitrary input strings.
+    let (code, message) = match &reason {
+        RequestConflict => (Code::AlreadyExists, reason.to_string()),
+        MissingTask | MissingRequirement | MissingEdge => (Code::NotFound, reason.to_string()),
+        AttachmentTooLarge => (Code::ResourceExhausted, reason.to_string()),
+        BlankGoal | InvalidPayload | InvalidOutputs | InvalidFailure | InvalidGuidance
+        | InvalidScope | InvalidArtifact | InvalidRevision | InvalidDelivery
+        | InvalidAttachment | InvalidConflict | EmptySplit | Cycle => {
+            (Code::InvalidArgument, reason.to_string())
+        }
+        DuplicatePrerequisite(_) => (Code::InvalidArgument, "duplicate prerequisite".into()),
+        InvalidLocalId(_) => (
+            Code::InvalidArgument,
+            "invalid or duplicate local task ID".into(),
+        ),
+        MissingPrerequisite(_) => (Code::FailedPrecondition, "missing prerequisite".into()),
+        HasDependents(_) => (
+            Code::FailedPrecondition,
+            "task still has direct successors".into(),
+        ),
+        NotDeletable { .. } => (
+            Code::FailedPrecondition,
+            "task is not an eligible leaf".into(),
+        ),
+        StaleRequirement
+        | StaleFailure
+        | WrongSnapshot
+        | UnavailableAttachment
+        | StaleNode
+        | StaleGraph
+        | NotPending
+        | StaleArtifact
+        | LeaseLost => (Code::FailedPrecondition, reason.to_string()),
+    };
+    // DeleteTask carries unbounded successor lists in the response body.
+    let detail = rpc::Rejection {
+        code: reason.code().into(),
+        ..Default::default()
+    };
+    let mut status = Status::new(code, message);
+    status
+        .metadata_mut()
+        .insert_bin(DETAIL, MetadataValue::from_bytes(&detail.encode_to_vec()));
+    status
+}

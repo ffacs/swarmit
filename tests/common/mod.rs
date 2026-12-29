@@ -66,7 +66,7 @@ pub fn success(
         .unwrap()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Clock(Arc<AtomicI64>);
 
 impl Clock {
