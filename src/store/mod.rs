@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -11,7 +12,9 @@ use thiserror::Error;
 
 use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 
+mod leases;
 mod tasks;
+pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Renewal};
 pub use tasks::{Access, Grant, NewTask, TaskCreated};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,10 +60,14 @@ pub enum Rejection {
     DuplicatePrerequisite(String),
     #[error("invalid artifact scope")]
     InvalidScope,
+    #[error("lease is no longer current")]
+    LeaseLost,
 }
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("invalid lease duration, attempt limit or clock")]
+    InvalidPolicy,
     #[error("permission denied")]
     Forbidden,
     #[error("missing project, caller or request ID")]
@@ -80,21 +87,52 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Store {
     db: Connection,
     schedules: HashMap<String, Schedule>,
+    clock: Box<dyn Fn() -> i64 + Send + Sync>,
+    observed_at: i64,
+    policy: LeasePolicy,
 }
 
 impl Store {
     /// Own the database exclusively for the lifetime of its in-memory indexes.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let db = Connection::open(path)?;
-        db.execute_batch(include_str!("schema.sql"))?;
-        let mut schedules = HashMap::new();
-        let mut query = db.prepare("SELECT project_id FROM projects")?;
-        for project in query.query_map([], |row| row.get::<_, String>(0))? {
-            let project = project?;
-            schedules.insert(project.clone(), load_schedule(&db, &project)?);
+        Self::open_with_clock(path, LeasePolicy::default(), || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64
+        })
+    }
+
+    /// The Master clock supplies UTC milliseconds. Slaves never supply time.
+    pub fn open_with_clock(
+        path: impl AsRef<Path>,
+        policy: LeasePolicy,
+        clock: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Result<Self> {
+        if policy.duration_ms <= 0 || policy.max_attempts == 0 {
+            return Err(Error::InvalidPolicy);
         }
-        drop(query);
-        Ok(Self { db, schedules })
+        let mut db = Connection::open(path)?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        let tx = db.transaction()?;
+        let observed_at = observe_time(&tx, clock())?;
+        let projects = tx
+            .prepare("SELECT project_id FROM projects")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut schedules = HashMap::new();
+        for project in projects {
+            leases::expire(&tx, &project, observed_at)?;
+            schedules.insert(project.clone(), load_schedule(&tx, &project)?);
+        }
+        tx.commit()?;
+        Ok(Self {
+            db,
+            schedules,
+            policy,
+            clock: Box::new(clock),
+            observed_at,
+        })
     }
 
     pub fn schedule(&self, project: &str) -> Option<&Schedule> {
@@ -109,7 +147,7 @@ impl Store {
         required: Role,
         method: &str,
         input: &impl Serialize,
-        apply: impl FnOnce(&Connection, Option<&Schedule>) -> Result<(R, Publish)>,
+        apply: impl FnOnce(&Connection, Option<&Schedule>, i64) -> Result<(R, Publish)>,
     ) -> Result<R> {
         call.authorize(required)?;
         let fingerprint = Sha256::digest(serde_json::to_vec(input)?);
@@ -129,12 +167,19 @@ impl Store {
             if stored != fingerprint.as_slice() {
                 return Err(Rejection::RequestConflict.into());
             }
-            return serde_json::from_slice::<std::result::Result<R, Rejection>>(&result)?
-                .map_err(Error::from);
+            let replay = serde_json::from_slice::<std::result::Result<R, Rejection>>(&result)?;
+            // Assignment and renewal replays also test the live deadline.
+            if required == Role::Slave && replay.is_ok() {
+                let now = observe_time(&tx, (self.clock)())?;
+                tx.commit()?;
+                self.observed_at = now;
+            }
+            return replay.map_err(Error::from);
         }
 
+        let now = observe_time(&tx, (self.clock)())?;
         let mut sp = tx.savepoint()?;
-        let (outcome, publish) = match apply(&sp, self.schedules.get(call.project)) {
+        let (outcome, publish) = match apply(&sp, self.schedules.get(call.project), now) {
             Ok((reply, next)) => (Ok(reply), Some(next)),
             Err(Error::Rejected(reason)) => {
                 sp.rollback()?;
@@ -156,11 +201,25 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        self.observed_at = now;
         if let Some(publish) = publish {
             publish(self.schedules.entry(call.project.to_owned()).or_default());
         }
         outcome.map_err(Error::from)
     }
+}
+
+// A clock correction, even across a restart, cannot revive a lease after
+// the Master has observed its deadline. Persist this outside the savepoint so
+// a LEASE_LOST rejection records the observation along with its receipt.
+fn observe_time(db: &Connection, now: i64) -> Result<i64> {
+    Ok(db.query_row(
+        "INSERT INTO master_clock(singleton,observed_at) VALUES (1,?1)
+         ON CONFLICT(singleton) DO UPDATE SET observed_at=max(observed_at,?1)
+         RETURNING observed_at",
+        [now],
+        |r| r.get(0),
+    )?)
 }
 
 fn load_schedule(db: &Connection, project: &str) -> Result<Schedule> {

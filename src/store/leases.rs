@@ -1,0 +1,291 @@
+use super::*;
+
+#[derive(Clone, Copy, Debug)]
+pub struct LeasePolicy {
+    pub duration_ms: i64,
+    pub max_attempts: u32,
+}
+
+impl Default for LeasePolicy {
+    fn default() -> Self {
+        Self {
+            duration_ms: 300_000,
+            max_attempts: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    pub task_id: String,
+    pub lease_id: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Assignment {
+    pub binding: Binding,
+    pub expires_at: i64,
+    pub payload: Vec<u8>,
+    pub scope: Vec<Grant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Renewal {
+    pub lease_id: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocker {
+    pub task_id: String,
+    pub reason: String,
+}
+
+/// Only a binding goes in a receipt. Every return of an assignment, including
+/// a replay, must resolve its current deadline under the requesting holder.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Claim<T = Assignment> {
+    Assigned(T),
+    Wait {
+        retry_after_ms: u32,
+    },
+    Blocked {
+        blockers: Vec<Blocker>,
+        retry_after_ms: u32,
+    },
+    Complete,
+}
+
+impl Store {
+    pub fn claim_task(&mut self, call: Call<'_>) -> Result<Claim> {
+        let policy = self.policy;
+        let result = self.write(call, Role::Slave, "ClaimTask", &(), |db, schedule, now| {
+            let expired = expire(db, call.project, now)?;
+            let existing = db
+                .query_row(
+                    "SELECT task_id, lease_id FROM attempts
+                 WHERE project_id=?1 AND holder=?2 AND ended_at IS NULL",
+                    [call.project, call.caller],
+                    |r| {
+                        Ok(Binding {
+                            task_id: r.get(0)?,
+                            lease_id: r.get(1)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let mut claimed = None;
+            let reply = if let Some(binding) = existing {
+                Claim::Assigned(binding)
+            } else if let Some(head) = schedule.and_then(|s| next_after_expiry(s, &expired)) {
+                let binding = start_attempt(db, call, head, policy, now)?;
+                claimed = Some(binding.task_id.clone());
+                Claim::Assigned(binding)
+            } else {
+                empty_queue(db, call.project)?
+            };
+            Ok((reply, move |schedule: &mut Schedule| {
+                for (id, status) in expired {
+                    schedule.apply_release(id, status);
+                }
+                if let Some(id) = claimed {
+                    schedule
+                        .apply_claim(&id)
+                        .expect("committed claim is the new queue head");
+                }
+            }))
+        })?;
+        match result {
+            Claim::Assigned(binding) => Ok(Claim::Assigned(self.assignment(call, binding)?)),
+            Claim::Complete => Ok(Claim::Complete),
+            Claim::Wait { retry_after_ms } => Ok(Claim::Wait { retry_after_ms }),
+            Claim::Blocked {
+                blockers,
+                retry_after_ms,
+            } => Ok(Claim::Blocked {
+                blockers,
+                retry_after_ms,
+            }),
+        }
+    }
+
+    fn assignment(&self, call: Call<'_>, binding: Binding) -> Result<Assignment> {
+        let expires_at = live_expiry(&self.db, call, &binding, self.observed_at)?;
+        let (payload, scope) = self.db.query_row(
+            "SELECT payload,scope FROM tasks WHERE project_id=?1 AND task_id=?2",
+            [call.project, &binding.task_id],
+            |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )?;
+        Ok(Assignment {
+            binding,
+            expires_at,
+            payload,
+            scope: serde_json::from_slice(&scope)?,
+        })
+    }
+
+    pub fn renew_lease(&mut self, call: Call<'_>, binding: &Binding) -> Result<Renewal> {
+        let duration = self.policy.duration_ms;
+        self.write(call, Role::Slave, "RenewLease", binding, |db, _, now| {
+            let current = live_expiry(db, call, binding, now)?;
+            let deadline = current.max(now.checked_add(duration).ok_or(Error::InvalidPolicy)?);
+            db.execute(
+                "UPDATE attempts SET expires_at=?3 WHERE project_id=?1 AND lease_id=?2",
+                params![call.project, binding.lease_id, deadline],
+            )?;
+            Ok(((), |_: &mut Schedule| {}))
+        })?;
+        Ok(Renewal {
+            lease_id: binding.lease_id.clone(),
+            expires_at: live_expiry(&self.db, call, binding, self.observed_at)?,
+        })
+    }
+}
+
+pub(super) fn live_expiry(
+    db: &Connection,
+    call: Call<'_>,
+    binding: &Binding,
+    now: i64,
+) -> Result<i64> {
+    db.query_row(
+        "SELECT a.expires_at FROM attempts a JOIN tasks t USING (project_id, task_id)
+         WHERE a.project_id=?1 AND a.task_id=?2 AND a.lease_id=?3 AND a.holder=?4
+         AND a.ended_at IS NULL AND a.expires_at>?5
+         AND t.status='RUNNING' AND t.node_version=a.node_version",
+        params![
+            call.project,
+            binding.task_id,
+            binding.lease_id,
+            call.caller,
+            now
+        ],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| Rejection::LeaseLost.into())
+}
+
+fn start_attempt(
+    db: &Connection,
+    call: Call<'_>,
+    task: &str,
+    policy: LeasePolicy,
+    now: i64,
+) -> Result<Binding> {
+    let expires_at = now
+        .checked_add(policy.duration_ms)
+        .ok_or(Error::InvalidPolicy)?;
+    let lease_id = uuid::Uuid::new_v4().to_string();
+    let version: u64 = db.query_row(
+        "UPDATE tasks SET status='RUNNING',node_version=node_version+1
+         WHERE project_id=?1 AND task_id=?2 AND status='PENDING' RETURNING node_version",
+        [call.project, task],
+        |r| r.get(0),
+    )?;
+    // A deployment can change defaults without changing an in-flight budget.
+    let (used, limit) = db
+        .query_row(
+            "SELECT attempt_no, attempt_limit FROM attempts WHERE project_id=?1 AND task_id=?2
+         ORDER BY node_version DESC LIMIT 1",
+            [call.project, task],
+            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
+        )
+        .optional()?
+        .unwrap_or((0, policy.max_attempts));
+    db.execute(
+        "INSERT INTO attempts(project_id,task_id,lease_id,holder,node_version,expires_at,attempt_limit,attempt_no)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![call.project, task, lease_id, call.caller, version, expires_at, limit, used+1],
+    )?;
+    Ok(Binding {
+        task_id: task.to_owned(),
+        lease_id,
+    })
+}
+
+/// A fresh claim must see the original priority of retries in its own transaction.
+/// Compare just the old queue head and the newly eligible tasks, without publishing.
+fn next_after_expiry<'a>(
+    schedule: &'a Schedule,
+    expired: &'a [(String, Status)],
+) -> Option<&'a str> {
+    schedule
+        .next_ready()
+        .into_iter()
+        .chain(
+            expired
+                .iter()
+                .filter(|(_, status)| *status == Status::Pending)
+                .map(|(id, _)| id.as_str()),
+        )
+        .min_by_key(|id| {
+            schedule
+                .node(id)
+                .expect("active task exists")
+                .creation_order
+        })
+}
+
+pub(super) fn expire(db: &Connection, project: &str, now: i64) -> Result<Vec<(String, Status)>> {
+    let mut statement = db.prepare(
+        "UPDATE attempts SET ended_at=?2,outcome='EXPIRED',reason='Lease expired'
+         WHERE project_id=?1 AND ended_at IS NULL AND expires_at<=?2
+         RETURNING task_id, attempt_no < attempt_limit",
+    )?;
+    let expired = statement
+        .query_map(params![project, now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut updates = Vec::with_capacity(expired.len());
+    for (id, retry) in expired {
+        let status = release(db, project, &id, retry)?;
+        updates.push((id, status));
+    }
+    Ok(updates)
+}
+
+pub(super) fn release(db: &Connection, project: &str, task: &str, retry: bool) -> Result<Status> {
+    Ok(db.query_row(
+        "UPDATE tasks SET status=?3,node_version=node_version+1
+         WHERE project_id=?1 AND task_id=?2 AND status='RUNNING' RETURNING status",
+        [project, task, if retry { "PENDING" } else { "FAILED" }],
+        |r| r.get(0),
+    )?)
+}
+
+fn empty_queue(db: &Connection, project: &str) -> Result<Claim<Binding>> {
+    let running = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts WHERE project_id=?1 AND ended_at IS NULL)",
+        [project],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if running {
+        return Ok(Claim::Wait {
+            retry_after_ms: 1000,
+        });
+    }
+    let blockers = db
+        .prepare(
+            "SELECT t.task_id, (SELECT reason FROM attempts a WHERE a.project_id=t.project_id
+          AND a.task_id=t.task_id ORDER BY a.node_version DESC LIMIT 1)
+         FROM tasks t WHERE project_id=?1 AND status='FAILED' ORDER BY creation_order",
+        )?
+        .query_map([project], |r| {
+            Ok(Blocker {
+                task_id: r.get(0)?,
+                reason: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if blockers.is_empty() {
+        Ok(Claim::Complete)
+    } else {
+        Ok(Claim::Blocked {
+            blockers,
+            retry_after_ms: 10_000,
+        })
+    }
+}

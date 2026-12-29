@@ -59,7 +59,7 @@ fn check_scope(db: &Connection, project: &str, grants: &[Grant]) -> Result<()> {
 
 impl Store {
     pub fn add_task(&mut self, call: Call<'_>, task: &NewTask) -> Result<TaskCreated> {
-        self.write(call, Role::Admin, "AddTask", task, |db, schedule| {
+        self.write(call, Role::Admin, "AddTask", task, |db, schedule, _| {
             if !valid_json(&task.payload) {
                 return Err(Rejection::InvalidPayload.into());
             }

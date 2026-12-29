@@ -247,6 +247,18 @@ impl Schedule {
         Ok(())
     }
 
+    /// Failures do not satisfy any outgoing edge. A retry keeps its place
+    /// relative to the other tasks by retaining its original creation order.
+    pub(crate) fn apply_release(&mut self, id: String, status: Status) {
+        let node = self.nodes.get_mut(&id).expect("released task exists");
+        debug_assert!(matches!(node.status, Status::Running | Status::Failed));
+        debug_assert!(matches!(status, Status::Pending | Status::Failed));
+        node.status = status;
+        if node.is_ready() {
+            self.ready.push(Reverse((node.creation_order, id)));
+        }
+    }
+
     /// Publish a committed success once, updating only direct successors.
     pub fn apply_success(&mut self, id: &str) -> Result<(), ScheduleError> {
         let node = self
