@@ -10,12 +10,14 @@ mod delivery;
 mod download;
 mod heartbeat;
 mod leases;
+mod prepare;
 mod transfer;
 mod upload;
 mod workspace;
 pub use delivery::Submission;
 pub use heartbeat::Heartbeat;
 pub use leases::{Lease, Renewal};
+pub use prepare::Prepared;
 pub use upload::Upload;
 pub use workspace::Workspace;
 
@@ -37,12 +39,27 @@ pub enum Error {
     InvalidOutput,
     #[error("attachment download failed size or digest verification")]
     CorruptInput,
+    #[error("this assignment requires shared artifact storage")]
+    MissingShared,
+    #[error("shared artifact operation failed: {0}")]
+    Artifact(#[source] crate::artifact::Error),
+    #[error("agent invocation failed: {0}")]
+    Agent(#[from] crate::agent::AgentError),
     #[error("workspace I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("Master request failed with {0}")]
     Rpc(#[source] Status),
     #[error("Slave background task stopped unexpectedly")]
     Stopped,
+}
+
+impl From<crate::artifact::Error> for Error {
+    fn from(error: crate::artifact::Error) -> Self {
+        match error {
+            crate::artifact::Error::Cancelled => Self::Cancelled,
+            other => Self::Artifact(other),
+        }
+    }
 }
 
 impl From<Status> for Error {
