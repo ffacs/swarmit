@@ -44,6 +44,28 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone)]
 pub struct Shared {
     root: PathBuf,
+    identity: RootIdentity,
+}
+
+// A disconnected mount can leave an ordinary empty directory at the
+// configured path. Missing revisions on a different root are transient.
+#[cfg(unix)]
+type RootIdentity = (u64, u64);
+#[cfg(not(unix))]
+type RootIdentity = Option<std::time::SystemTime>;
+
+fn root_identity(root: &Path) -> io::Result<RootIdentity> {
+    let metadata = fs::symlink_metadata(root)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::other("shared storage root is not a directory"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    Ok(metadata.created().ok())
 }
 
 impl Shared {
@@ -54,7 +76,15 @@ impl Shared {
         if !root.metadata()?.is_dir() {
             return Err(Error::InvalidRevision);
         }
-        Ok(Self { root })
+        let identity = root_identity(&root)?;
+        Ok(Self { root, identity })
+    }
+
+    fn check_root(&self) -> Result<()> {
+        if root_identity(&self.root)? != self.identity {
+            return Err(io::Error::other("shared storage root changed").into());
+        }
+        Ok(())
     }
 
     /// Master-side check against the assignment, outside the project
@@ -81,7 +111,7 @@ impl Shared {
         {
             return Err(Error::InvalidRevision);
         }
-        match pin.kind {
+        let result = match pin.kind {
             ArtifactKind::File => {
                 if !change.paths.is_empty() || !allows(scope, &pin.id, Access::Write, None) {
                     return Err(Error::InvalidScope);
@@ -95,7 +125,9 @@ impl Shared {
                 )
             }
             ArtifactKind::Git => self.verify_git_change(project, pin, scope, change, cancel),
-        }
+        };
+        self.check_root()?;
+        result
     }
 
     // Use distinct, fixed-length names even on case-insensitive filesystems.
@@ -104,6 +136,7 @@ impl Shared {
         if project.trim().is_empty() || id.trim().is_empty() || id.contains('\0') {
             return Err(Error::InvalidRevision);
         }
+        self.check_root()?;
         let mut h = Sha256::new();
         h.update((project.len() as u64).to_be_bytes());
         h.update(project.as_bytes());

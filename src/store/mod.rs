@@ -31,7 +31,9 @@ pub use adoption::{ArtifactView, GraphView, Plan, TaskView};
 pub use artifacts::{Artifact, ArtifactKind, PinnedArtifact};
 pub use attachments::{Attachment, Download, PreparedUpload, Upload, UploadHeader};
 pub use conflicts::{Conflict, ConflictReport};
-pub use delivery::{Delivered, DeliveryExtras, Outcome};
+pub use delivery::{
+    CheckedDelivery, Delivered, DeliveryExtras, DeliveryPreflight, Outcome, RevisionCheck,
+};
 pub use failures::{FailedTask, Failure, TaskRetried};
 pub use integration::ArtifactChange;
 pub use leases::{
@@ -173,6 +175,10 @@ pub enum Error {
     MissingSource { project: String, id: String },
     #[error("attachment storage is not available")]
     StorageUnavailable,
+    #[error("shared artifact verification is unavailable")]
+    SharedUnavailable,
+    #[error(transparent)]
+    Artifact(#[from] crate::artifact::Error),
     #[error("the attachment store is incomplete or inconsistent")]
     InconsistentStorage,
     #[error(transparent)]
@@ -198,6 +204,7 @@ pub struct Store {
     observed_at: i64,
     policy: LeasePolicy,
     storage: Option<std::sync::Arc<attachments::Storage>>,
+    shared: Option<std::sync::Arc<crate::artifact::Shared>>,
 }
 
 impl Store {
@@ -282,6 +289,7 @@ impl Store {
         Ok(Self {
             db,
             storage: None,
+            shared: None,
             schedules,
             planning_events: HashMap::new(),
             maintenance_timers: HashMap::new(),

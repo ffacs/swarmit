@@ -21,6 +21,34 @@ pub(super) enum Integration {
     Conflict(String),
 }
 
+/// Return the authoritative scope and one pin per change, in request order.
+pub(super) fn validate_changes<'a>(
+    db: &Connection,
+    project: &str,
+    binding: &Binding,
+    pins: &'a [PinnedArtifact],
+    extras: &DeliveryExtras,
+) -> Result<(Vec<Grant>, Vec<&'a PinnedArtifact>)> {
+    let scope: Vec<u8> = db.query_row(
+        "SELECT scope FROM tasks WHERE project_id=?1 AND task_id=?2",
+        [project, &binding.task_id],
+        |r| r.get(0),
+    )?;
+    let scope: Vec<Grant> = serde_json::from_slice(&scope)?;
+    let pinned: HashMap<_, _> = pins.iter().map(|pin| (&pin.id, pin)).collect();
+    let mut changed = HashSet::new();
+    let mut matched = Vec::new();
+    for change in &extras.artifacts {
+        let pin = *pinned.get(&change.id).ok_or(Rejection::InvalidScope)?;
+        if !changed.insert(&change.id) {
+            return Err(Rejection::InvalidRevision.into());
+        }
+        validate(pin, change, &scope)?;
+        matched.push(pin);
+    }
+    Ok((scope, matched))
+}
+
 pub(super) fn integrate(
     db: &Connection,
     project: &str,
@@ -31,40 +59,20 @@ pub(super) fn integrate(
     if extras.artifacts.is_empty() {
         return Ok(Integration::Published(artifacts::head(db, project)?));
     }
-    let scope: Vec<u8> = db.query_row(
-        "SELECT scope FROM tasks WHERE project_id=?1 AND task_id=?2",
-        [project, &binding.task_id],
-        |r| r.get(0),
-    )?;
-    let scope: Vec<Grant> = serde_json::from_slice(&scope)?;
-    let pinned: HashMap<_, _> = pins.iter().map(|pin| (&pin.id, pin)).collect();
-    let mut changed = HashSet::new();
-    let mut updates = Vec::new();
-    for change in &extras.artifacts {
-        let pin = pinned.get(&change.id).ok_or(Rejection::InvalidScope)?;
-        if !changed.insert(&change.id) {
-            return Err(Rejection::InvalidRevision.into());
-        }
-        validate(pin, change, &scope)?;
-        updates.push(Artifact {
-            id: change.id.clone(),
-            kind: pin.kind,
-            revision: Some(change.result_revision.clone()),
-            uri: Some(change.uri.clone()),
-        });
-    }
+    let (_, matched) = validate_changes(db, project, binding, pins, extras)?;
     // Only a real race on a valid write consumes a retry. Reject invalid
     // metadata or claims of authority without ending the live lease.
     let mut current =
         db.prepare_cached("SELECT revision FROM artifacts WHERE project_id=?1 AND artifact_id=?2")?;
     let mut conflict = None;
-    for change in &extras.artifacts {
+    let mut updates = Vec::new();
+    for (change, pin) in extras.artifacts.iter().zip(matched) {
         let revision: Option<String> = current.query_row([project, &change.id], |r| r.get(0))?;
         let stale = revision != change.base_revision;
         if stale {
             conflict.get_or_insert(&change.id);
         }
-        if pinned[&change.id].kind == ArtifactKind::File {
+        if pin.kind == ArtifactKind::File {
             // A competing writer may have just established a new mapping.
             // A stale write must respect only mappings known at claim time.
             let through = if stale {
@@ -74,6 +82,12 @@ pub(super) fn integrate(
             };
             check_file_history(db, project, change, through)?;
         }
+        updates.push(Artifact {
+            id: change.id.clone(),
+            kind: pin.kind,
+            revision: Some(change.result_revision.clone()),
+            uri: Some(change.uri.clone()),
+        });
     }
     if let Some(id) = conflict {
         return Ok(Integration::Conflict(format!(

@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+mod check;
+pub use check::{CheckedDelivery, DeliveryPreflight, RevisionCheck};
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(
     tag = "outcome",
@@ -60,6 +63,7 @@ struct Submission<'a> {
     outcome: &'a Outcome,
     extras: &'a DeliveryExtras,
     files: Result<()>,
+    revisions: Result<()>,
 }
 
 impl Store {
@@ -79,6 +83,31 @@ impl Store {
         outcome: &Outcome,
         extras: &DeliveryExtras,
     ) -> Result<Delivered> {
+        // Metadata-only stores support trusted local integrations. A Master
+        // with shared storage must present the result of verify_change.
+        let revisions = if self.shared.is_some()
+            && !extras.artifacts.is_empty()
+            && matches!(outcome, Outcome::Success { .. })
+        {
+            call.authorize(Role::Slave)?;
+            if !self.has_delivery_receipt(call)? {
+                return Err(Error::SharedUnavailable);
+            }
+            Err(Error::SharedUnavailable)
+        } else {
+            Ok(())
+        };
+        self.deliver_checked(call, binding, outcome, extras, revisions)
+    }
+
+    fn deliver_checked(
+        &mut self,
+        call: Call<'_>,
+        binding: &Binding,
+        outcome: &Outcome,
+        extras: &DeliveryExtras,
+        revisions: Result<()>,
+    ) -> Result<Delivered> {
         let request = if extras == &DeliveryExtras::default() {
             Request::Basic(binding, outcome)
         } else {
@@ -94,6 +123,7 @@ impl Store {
             outcome,
             extras,
             files,
+            revisions,
         };
         let receipt = self.write(
             call,
@@ -124,6 +154,27 @@ impl Store {
     }
 }
 
+fn assigned(
+    db: &Connection,
+    project: &str,
+    binding: &Binding,
+    outcome: &Outcome,
+    extras: &DeliveryExtras,
+) -> Result<Vec<PinnedArtifact>> {
+    // Splits publish no artifacts. Unscoped attempts also retain a snapshot
+    // through their binding but need not echo an ID for a JSON-only result.
+    let (assigned, pins) = artifacts::pinned(db, project, &binding.lease_id)?;
+    let require_id = !pins.is_empty() && !matches!(outcome, Outcome::Split { .. });
+    if extras
+        .snapshot_id
+        .as_ref()
+        .map_or(require_id, |given| given != &assigned)
+    {
+        return Err(Rejection::WrongSnapshot.into());
+    }
+    Ok(pins)
+}
+
 fn stage(
     db: &Connection,
     schedule: Option<&Schedule>,
@@ -136,6 +187,7 @@ fn stage(
         outcome,
         extras,
         files,
+        revisions,
     } = submission;
     let project = call.project;
     leases::live_expiry(db, call, binding, now)?;
@@ -144,17 +196,7 @@ fn stage(
     {
         return Err(Rejection::InvalidDelivery.into());
     }
-    // Splits publish no artifacts. Unscoped attempts also retain a snapshot
-    // through their binding but need not echo an ID for a JSON-only result.
-    let (assigned, pins) = artifacts::pinned(db, project, &binding.lease_id)?;
-    let require_id = !pins.is_empty() && !matches!(outcome, Outcome::Split { .. });
-    if extras
-        .snapshot_id
-        .as_ref()
-        .map_or(require_id, |given| given != &assigned)
-    {
-        return Err(Rejection::WrongSnapshot.into());
-    }
+    let pins = assigned(db, project, binding, outcome, extras)?;
     let delivery_id = uuid::Uuid::new_v4().to_string();
     let mut replacements = BTreeMap::new();
     let mut integrated_revision = None;
@@ -165,6 +207,7 @@ fn stage(
             }
             attachments::check_selection(db, call, binding, &extras.attachment_ids)?;
             files?;
+            revisions?;
             match integration::integrate(db, project, binding, &pins, extras)? {
                 integration::Integration::Conflict(reason) => {
                     let update = failures::report(db, project, binding, now, &reason, None)?;

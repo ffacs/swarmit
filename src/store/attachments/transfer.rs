@@ -172,13 +172,7 @@ impl Store {
             return Ok(());
         }
         call.authorize(Role::Slave)?;
-        let replay: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM receipts WHERE project_id=?1 AND caller_id=?2
-             AND method='DeliverTask' AND request_id=?3)",
-            [call.project, call.caller, call.request_id],
-            |r| r.get(0),
-        )?;
-        if replay {
+        if self.has_delivery_receipt(call)? {
             return Ok(());
         }
         let storage = self.storage.as_ref().ok_or(Error::StorageUnavailable)?;
