@@ -9,7 +9,13 @@ use super::*;
     deny_unknown_fields
 )]
 pub enum Outcome {
-    Success { outputs: Vec<u8> },
+    Success {
+        outputs: Vec<u8>,
+    },
+    Failure {
+        reason: String,
+        help_request: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,37 +38,52 @@ impl Store {
             &(binding, outcome),
             |db, _, now| {
                 leases::live_expiry(db, call, binding, now)?;
-                let Outcome::Success { outputs } = outcome;
-                if !tasks::valid_json(outputs) {
-                    return Err(Rejection::InvalidOutputs.into());
-                }
                 let delivery_id = uuid::Uuid::new_v4().to_string();
+                let (outputs, release) = match outcome {
+                    Outcome::Success { outputs } => {
+                        if !tasks::valid_json(outputs) {
+                            return Err(Rejection::InvalidOutputs.into());
+                        }
+                        db.execute(
+                            "UPDATE attempts SET ended_at=?3, outcome='SUCCESS'
+                             WHERE project_id=?1 AND lease_id=?2",
+                            params![call.project, binding.lease_id, now],
+                        )?;
+                        db.execute(
+                            "UPDATE tasks SET status='DONE',node_version=node_version+1
+                             WHERE project_id=?1 AND task_id=?2",
+                            [call.project, &binding.task_id],
+                        )?;
+                        (Some(outputs), None)
+                    }
+                    Outcome::Failure { reason, help_request } => {
+                        let update = failures::report(db, call.project, binding, now, reason, help_request.as_deref())?;
+                        (None, Some(update))
+                    }
+                };
+                let status = release.as_ref().map_or(Status::Done, |change| change.status);
                 db.execute(
                     "INSERT INTO deliveries(project_id, delivery_id, task_id, lease_id, status, outputs)
-                     VALUES (?1,?2,?3,?4,'DONE',?5)",
+                     SELECT project_id,?2,task_id,?4,status,?5 FROM tasks WHERE project_id=?1 AND task_id=?3",
                     params![call.project, delivery_id, binding.task_id, binding.lease_id, outputs],
                 )?;
-                db.execute(
-                    "UPDATE attempts SET ended_at=?3, outcome='SUCCESS'
-                     WHERE project_id=?1 AND lease_id=?2",
-                    params![call.project, binding.lease_id, now],
-                )?;
-                db.execute(
-                    "UPDATE tasks SET status='DONE',node_version=node_version+1
-                     WHERE project_id=?1 AND task_id=?2",
-                    [call.project, &binding.task_id],
-                )?;
                 Ok((
-                    Delivered { delivery_id, status: Status::Done },
-                    |schedule: &mut Schedule| {
-                        schedule.apply_success(&binding.task_id).expect("committed task was running");
+                    Delivered { delivery_id, status },
+                    move |schedule: &mut Schedule| {
+                        if let Some(update) = release {
+                            update.publish(call.project, schedule);
+                        } else {
+                            schedule.apply_success(&binding.task_id).expect("committed task was running");
+                        }
                     },
                 ))
             },
         )?;
         // The delivery and its receipt are already durable. Replaying after a
         // cleanup error can finish this step without publishing anything twice.
-        try_cleanup_inputs(&self.db, call.project, Some(&binding.task_id));
+        if receipt.status == Status::Done {
+            try_cleanup_inputs(&self.db, call.project, Some(&binding.task_id));
+        }
         Ok(receipt)
     }
 }

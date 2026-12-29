@@ -13,9 +13,11 @@ use thiserror::Error;
 use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 
 mod delivery;
+mod failures;
 mod leases;
 mod tasks;
 pub use delivery::{Delivered, Outcome};
+pub use failures::{FailedTask, Failure, TaskRetried};
 pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Renewal};
 pub use tasks::{Access, Grant, NewTask, TaskCreated};
 
@@ -58,6 +60,12 @@ pub enum Rejection {
     InvalidPayload,
     #[error("expected one UTF-8 JSON result")]
     InvalidOutputs,
+    #[error("failure reason and any help request must be nonblank")]
+    InvalidFailure,
+    #[error("the failure has already changed")]
+    StaleFailure,
+    #[error("provide nonblank guidance to answer a help request")]
+    InvalidGuidance,
     #[error("missing prerequisite {0}")]
     MissingPrerequisite(String),
     #[error("duplicate prerequisite {0}")]
@@ -125,11 +133,17 @@ impl Store {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut schedules = HashMap::new();
+        let mut expired = Vec::new();
         for project in projects {
-            leases::expire(&tx, &project, observed_at)?;
+            expired.push((project.clone(), leases::expire(&tx, &project, observed_at)?));
             schedules.insert(project.clone(), load_schedule(&tx, &project)?);
         }
         tx.commit()?;
+        for (project, updates) in expired {
+            for update in updates {
+                update.log_failure(&project);
+            }
+        }
         for project in schedules.keys() {
             delivery::try_cleanup_inputs(&db, project, None);
         }

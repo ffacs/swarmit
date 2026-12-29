@@ -30,6 +30,8 @@ pub struct Assignment {
     pub payload: Vec<u8>,
     pub inputs: BTreeMap<String, Vec<u8>>,
     pub scope: Vec<Grant>,
+    pub last_failure: Option<Failure>,
+    pub guidance: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -89,8 +91,8 @@ impl Store {
                 empty_queue(db, call.project)?
             };
             Ok((reply, move |schedule: &mut Schedule| {
-                for (id, status) in expired {
-                    schedule.apply_release(id, status);
+                for update in expired {
+                    update.publish(call.project, schedule);
                 }
                 if let Some(id) = claimed {
                     schedule
@@ -121,6 +123,8 @@ impl Store {
             |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
         )?;
         Ok(Assignment {
+            last_failure: failures::last_failure(&self.db, call.project, &binding.task_id)?,
+            guidance: failures::guidance(&self.db, call.project, &binding.task_id)?,
             inputs: delivery::current_inputs(&self.db, call.project, &binding.task_id)?,
             binding,
             expires_at,
@@ -191,8 +195,13 @@ fn start_attempt(
     // A deployment can change defaults without changing an in-flight budget.
     let (used, limit) = db
         .query_row(
-            "SELECT attempt_no, attempt_limit FROM attempts WHERE project_id=?1 AND task_id=?2
-         ORDER BY node_version DESC LIMIT 1",
+            "SELECT attempt_no, attempt_limit FROM (
+                SELECT node_version, attempt_no, attempt_limit FROM attempts
+                WHERE project_id=?1 AND task_id=?2
+                UNION ALL
+                SELECT node_version, 0, attempt_limit FROM task_retries
+                WHERE project_id=?1 AND task_id=?2
+             ) ORDER BY node_version DESC LIMIT 1",
             [call.project, task],
             |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
         )
@@ -214,7 +223,7 @@ fn start_attempt(
 /// Compare just the old queue head and the newly eligible tasks, without publishing.
 fn next_after_expiry<'a>(
     schedule: &'a Schedule,
-    expired: &'a [(String, Status)],
+    expired: &'a [failures::Release],
 ) -> Option<&'a str> {
     schedule
         .next_ready()
@@ -222,8 +231,8 @@ fn next_after_expiry<'a>(
         .chain(
             expired
                 .iter()
-                .filter(|(_, status)| *status == Status::Pending)
-                .map(|(id, _)| id.as_str()),
+                .filter(|update| update.status == Status::Pending)
+                .map(|update| update.id.as_str()),
         )
         .min_by_key(|id| {
             schedule
@@ -233,9 +242,9 @@ fn next_after_expiry<'a>(
         })
 }
 
-pub(super) fn expire(db: &Connection, project: &str, now: i64) -> Result<Vec<(String, Status)>> {
+pub(super) fn expire(db: &Connection, project: &str, now: i64) -> Result<Vec<failures::Release>> {
     let mut statement = db.prepare(
-        "UPDATE attempts SET ended_at=?2,outcome='EXPIRED',reason='Lease expired'
+        "UPDATE attempts SET ended_at=expires_at,outcome='EXPIRED',reason='Lease expired'
          WHERE project_id=?1 AND ended_at IS NULL AND expires_at<=?2
          RETURNING task_id, attempt_no < attempt_limit",
     )?;
@@ -246,19 +255,9 @@ pub(super) fn expire(db: &Connection, project: &str, now: i64) -> Result<Vec<(St
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut updates = Vec::with_capacity(expired.len());
     for (id, retry) in expired {
-        let status = release(db, project, &id, retry)?;
-        updates.push((id, status));
+        updates.push(failures::release(db, project, id, retry)?);
     }
     Ok(updates)
-}
-
-pub(super) fn release(db: &Connection, project: &str, task: &str, retry: bool) -> Result<Status> {
-    Ok(db.query_row(
-        "UPDATE tasks SET status=?3,node_version=node_version+1
-         WHERE project_id=?1 AND task_id=?2 AND status='RUNNING' RETURNING status",
-        [project, task, if retry { "PENDING" } else { "FAILED" }],
-        |r| r.get(0),
-    )?)
 }
 
 fn empty_queue(db: &Connection, project: &str) -> Result<Claim<Binding>> {
