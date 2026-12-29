@@ -192,6 +192,7 @@ async fn expiry_while_working_stops_the_agent_and_preserves_the_new_lease() {
 struct LoseReplies {
     master: Master,
     revoke: Option<swarmit::access::Authority>,
+    drop_count: usize,
     seen: Arc<Mutex<Vec<(DeliverTaskRequest, DeliverTaskResponse)>>>,
     renewal: CancellationToken,
     committed: CancellationToken,
@@ -258,7 +259,7 @@ impl UnaryService<DeliverTaskRequest> for LoseReplies {
                 proxy.release.cancelled().await;
                 return Err(tonic::Status::unavailable("first reply lost"));
             }
-            if !proxy.resume.is_cancelled() || (proxy.revoke.is_none() && count <= 3) {
+            if !proxy.resume.is_cancelled() || count <= proxy.drop_count {
                 return Err(tonic::Status::unavailable("lost reply"));
             }
             proxy.renewal.cancelled().await;
@@ -287,19 +288,42 @@ async fn revocation_after_commit_preserves_the_request_but_stops_automatic_repla
     lost_replies(Fault::Revoked).await;
 }
 
+#[tokio::test]
+async fn a_cycle_resolves_the_unconfirmed_submission_before_polling_for_completion() {
+    lost_replies(Fault::Cycle).await;
+}
+
 #[derive(PartialEq)]
 enum Fault {
     Brief,
     Prolonged,
     Shutdown,
     Revoked,
+    Cycle,
 }
 
 async fn lost_replies(fault: Fault) {
-    let (master, auth, _, thread) = support::setup(work).await;
+    let (master, auth, _, thread) = support::setup(|| {
+        let mut s = Store::open_with_clock(
+            ":memory:",
+            swarmit::store::LeasePolicy {
+                duration_ms: 3000,
+                max_attempts: 3,
+            },
+            || 0,
+        )?;
+        common::add(&mut s, "work", b"null", &[]);
+        Ok(s)
+    })
+    .await;
     let proxy = LoseReplies {
         master,
         revoke: (fault == Fault::Revoked).then(|| auth.clone()),
+        drop_count: match fault {
+            Fault::Cycle => 4,
+            Fault::Revoked => 1,
+            _ => 3,
+        },
         seen: Default::default(),
         renewal: CancellationToken::new(),
         committed: CancellationToken::new(),
@@ -322,9 +346,34 @@ async fn lost_replies(fault: Fault) {
     let scratch = tempfile::tempdir().unwrap();
     let (agent, mut calls) = agent::agent();
     let runner = Runner::new(remote.clone(), agent, scratch.path(), None);
-    let mut lease = slave::take(&remote, "claim").await;
-    lease.deadline = Instant::now() + Duration::from_secs(3);
     let stop = CancellationToken::new();
+    if fault == Fault::Cycle {
+        time::timeout(Duration::from_secs(9), async {
+            tokio::join!(runner.run(&stop), async {
+                calls
+                    .next()
+                    .await
+                    .send(reply(br#"{"outcome":"SUCCESS","outputs":null}"#));
+            })
+            .0
+            .unwrap();
+        })
+        .await
+        .unwrap();
+        proxy.release.cancel();
+        assert!(calls.none());
+        {
+            let seen = proxy.seen.lock().unwrap();
+            // The first request stalled. All three exchanges of the
+            // heartbeat's final lookup also failed before the cycle retried.
+            assert_eq!(seen.len(), 5);
+            assert!(seen.iter().all(|pair| pair == &seen[0]));
+        }
+        live.close().await;
+        thread.shutdown().await.unwrap();
+        return;
+    }
+    let lease = slave::take(&remote, "claim").await;
     let result = time::timeout(Duration::from_secs(9), async {
         tokio::join!(runner.run_attempt(lease, &stop), async {
             calls.next().await.send(reply(

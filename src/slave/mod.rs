@@ -7,6 +7,7 @@ use crate::{rpc, service, store};
 
 mod assignment;
 mod attempt;
+mod cycle;
 mod delivery;
 mod download;
 mod execute;

@@ -20,6 +20,15 @@ impl<A: Agent> Runner<A> {
         lease: Lease,
         shutdown: &CancellationToken,
     ) -> Result<Delivered> {
+        self.finish_attempt(lease, None, shutdown).await
+    }
+
+    pub(super) async fn finish_attempt(
+        &self,
+        lease: Lease,
+        prior_rejection: Option<String>,
+        shutdown: &CancellationToken,
+    ) -> Result<Delivered> {
         let heartbeat = self.remote.heartbeat(&lease, shutdown)?;
         let signal = heartbeat.cancellation();
         let span = tracing::info_span!(
@@ -28,10 +37,17 @@ impl<A: Agent> Runner<A> {
             task_id = %lease.task.binding.task_id,
             lease_id = %lease.task.binding.lease_id,
         );
-        let result = self
-            .complete(Arc::new(lease.task), &signal, shutdown)
-            .instrument(span)
-            .await;
+        let result = async {
+            match prior_rejection {
+                Some(code) => {
+                    self.report(&lease.task, rejected(&code), &signal, shutdown)
+                        .await
+                }
+                None => self.complete(Arc::new(lease.task), &signal, shutdown).await,
+            }
+        }
+        .instrument(span)
+        .await;
         let renewal = heartbeat.finish().await;
         // Only cancellation needs a cause from the heartbeat. A renewal
         // can observe LEASE_LOST after a commit even if every reply to the
@@ -48,23 +64,41 @@ impl<A: Agent> Runner<A> {
         cancel: &CancellationToken,
         shutdown: &CancellationToken,
     ) -> Result<Delivered> {
-        let reason = match self.execute(task.clone(), cancel).await {
+        let (reason, refusal) = match self.execute(task.clone(), cancel).await {
             Ok(submission) => match publish(submission, cancel, shutdown).await {
                 Err(Error::Rpc(status)) => match correctable(&status) {
-                    Some(code) => format!("Master rejected Worker result ({code})"),
+                    Some(code) => (rejected(&code), Some(status)),
                     None => return Err(status.into()),
                 },
                 other => return other,
             },
-            Err(e) => local_failure(e)?.into(),
+            Err(e) => (local_failure(e)?.into(), None),
         };
+        let reported = self.report(&task, reason, cancel, shutdown).await;
+        // The final lookup can recover a rejection *after* renewal has
+        // stopped. If the correction never went out, keep the refusal so
+        // the cycle can check for the same live binding. A sent report
+        // would instead carry its own receipt or Unconfirmed request.
+        match (reported, refusal) {
+            (Err(Error::Cancelled), Some(status)) if !shutdown.is_cancelled() => Err(status.into()),
+            (result, _) => result,
+        }
+    }
+
+    async fn report(
+        &self,
+        task: &Assignment,
+        reason: String,
+        cancel: &CancellationToken,
+        shutdown: &CancellationToken,
+    ) -> Result<Delivered> {
         active(cancel)?;
         tracing::warn!(%reason, "reporting attempt failure");
         // No delivery was sent, or its rejection has a durable receipt.
         // Report once with a new ID and never invent a request for help.
         let failure = self.remote.delivery(
             &uuid::Uuid::new_v4().to_string(),
-            &task,
+            task,
             Outcome::Failure {
                 reason,
                 help_request: None,
@@ -107,7 +141,11 @@ fn local_failure(error: Error) -> Result<&'static str> {
     })
 }
 
-fn correctable(status: &tonic::Status) -> Option<String> {
+fn rejected(code: &str) -> String {
+    format!("Master rejected Worker result ({code})")
+}
+
+pub(super) fn correctable(status: &tonic::Status) -> Option<String> {
     let code = service::rejection(status)?.code;
     match code.as_str() {
         "INVALID_PAYLOAD"
@@ -140,23 +178,27 @@ async fn publish(
     })
     .await
     {
-        Err(error) => {
-            let uncertain = match &error {
-                // Revocation prevents reading a previous receipt. It
-                // cannot prove that the original delivery did not commit.
-                Error::Rpc(status) => service::rejection(status).is_none(),
-                Error::InvalidReply(_) | Error::Cancelled => true,
-                _ => false,
-            };
-            if !uncertain {
-                return Err(error);
-            }
-            Err(Error::Unconfirmed {
-                submission: Box::new(submission),
-                cause: Box::new(error),
-            })
-        }
+        Err(error) => Err(submission.unconfirmed(error)),
         success => success,
+    }
+}
+
+impl Submission {
+    pub(super) fn unconfirmed(self, error: Error) -> Error {
+        let uncertain = match &error {
+            // Revocation prevents reading a previous receipt. It
+            // cannot prove that the original delivery did not commit.
+            Error::Rpc(status) => service::rejection(status).is_none(),
+            Error::InvalidReply(_) | Error::Cancelled => true,
+            _ => false,
+        };
+        if !uncertain {
+            return error;
+        }
+        Error::Unconfirmed {
+            submission: Box::new(self),
+            cause: Box::new(error),
+        }
     }
 }
 
