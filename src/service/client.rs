@@ -13,6 +13,7 @@ const RETRY_MS: [u64; 2] = [250, 750];
 #[derive(Debug, Clone)]
 pub struct Client {
     stub: GrpcClient,
+    limit: ResponseLimit,
 }
 
 #[derive(Debug)]
@@ -49,6 +50,7 @@ impl Client {
         authorization.set_sensitive(true);
         Ok(Self {
             stub: transport::with_headers(channel, limit, Some(authorization)),
+            limit,
         })
     }
 
@@ -56,6 +58,12 @@ impl Client {
     /// restart the transfer and verify the byte count and digest again.
     pub fn stream(&self) -> GrpcClient {
         self.stub.clone()
+    }
+
+    /// A single stream can tighten, but never enlarge, the configured cap.
+    pub(crate) fn bounded_stream(&self, bytes: usize) -> GrpcClient {
+        self.stream()
+            .max_decoding_message_size(bytes.min(self.limit.get() as usize))
     }
 
     /// Call exactly one unary method. Construct the complete body, including

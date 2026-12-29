@@ -7,8 +7,10 @@ use crate::{rpc, service, store};
 
 mod assignment;
 mod delivery;
+mod download;
 mod heartbeat;
 mod leases;
+mod transfer;
 mod workspace;
 pub use delivery::Submission;
 pub use heartbeat::Heartbeat;
@@ -31,6 +33,8 @@ pub enum Error {
     WorkspaceChanged,
     #[error("expected a relative path to a private regular output file")]
     InvalidOutput,
+    #[error("attachment download failed size or digest verification")]
+    CorruptInput,
     #[error("workspace I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("Master request failed with {0}")]
