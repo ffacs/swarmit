@@ -170,6 +170,8 @@ pub enum Error {
     TimerActive,
     #[error("the project has not been configured")]
     UnknownProject,
+    #[error("Master configuration omits existing project {0}")]
+    MissingProject(String),
     #[error("permission denied")]
     Forbidden,
     #[error("missing project, caller or request ID")]
@@ -184,6 +186,8 @@ pub enum Error {
     StorageUnavailable,
     #[error("shared artifact verification is unavailable")]
     SharedUnavailable,
+    #[error("shared storage is required for {project}/{id}")]
+    MissingShared { project: String, id: String },
     #[error("could not restore shared artifact {project}/{id}: {source}")]
     RecoverArtifact {
         project: String,
@@ -220,6 +224,12 @@ pub struct Store {
     shared: Option<std::sync::Arc<Shared>>,
 }
 
+struct Startup<'a> {
+    attachments: Option<(&'a Path, u64)>,
+    shared: Option<Shared>,
+    cancel: &'a CancellationToken,
+}
+
 fn utc_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -243,6 +253,29 @@ impl Store {
         Self::open_inner(path, policy, projects, utc_millis, None)
     }
 
+    /// Verify that every persisted project has its agents, and that a
+    /// mount is available even for files awaiting their first publication.
+    pub fn open_master(
+        path: impl AsRef<Path>,
+        policy: LeasePolicy,
+        projects: &BTreeMap<String, Vec<Artifact>>,
+        shared: Option<Shared>,
+        attachments: (&Path, u64),
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        Self::open_inner(
+            path,
+            policy,
+            projects,
+            utc_millis,
+            Some(Startup {
+                attachments: Some(attachments),
+                shared,
+                cancel,
+            }),
+        )
+    }
+
     /// Validate new sources before persisting their immutable identity.
     /// Recheck restored heads and active pins before returning a live Store.
     pub fn open_shared(
@@ -252,13 +285,17 @@ impl Store {
         shared: Shared,
         cancel: &CancellationToken,
     ) -> Result<Self> {
-        if cancel.is_cancelled() {
-            return Err(crate::artifact::Error::Cancelled.into());
-        }
-        let mut store =
-            Self::open_inner(path, policy, projects, utc_millis, Some((&shared, cancel)))?;
-        store.enable_shared_with_cancel(shared, cancel)?;
-        Ok(store)
+        Self::open_inner(
+            path,
+            policy,
+            projects,
+            utc_millis,
+            Some(Startup {
+                attachments: None,
+                shared: Some(shared),
+                cancel,
+            }),
+        )
     }
 
     /// The Master clock supplies UTC milliseconds. Slaves never supply time.
@@ -275,28 +312,73 @@ impl Store {
         policy: LeasePolicy,
         projects: &BTreeMap<String, Vec<Artifact>>,
         clock: impl Fn() -> i64 + Send + Sync + 'static,
-        storage: Option<(&Shared, &CancellationToken)>,
+        startup: Option<Startup<'_>>,
     ) -> Result<Self> {
+        let cancelled = || startup.as_ref().is_some_and(|s| s.cancel.is_cancelled());
+        if cancelled() {
+            return Err(crate::artifact::Error::Cancelled.into());
+        }
         if policy.duration_ms <= 0 || policy.max_attempts == 0 {
             return Err(Error::InvalidPolicy);
         }
         let mut db = Connection::open(path)?;
         db.execute_batch(include_str!("schema.sql"))?;
-        if let Some((shared, cancel)) = storage {
+        // SQLite is in exclusive locking mode. Validate restored heads,
+        // active pins and new seeds together before registering anything.
+        // All file reads stay outside the recovery transaction.
+        let mut files = startup
+            .as_ref()
+            .and_then(|s| s.attachments)
+            .map(|(root, limit)| attachments::Recovery::scan(&db, root, limit))
+            .transpose()?;
+        let mut verified_at = i64::MIN;
+        let mut verified = std::collections::HashSet::new();
+        if let Some(Startup {
+            shared: Some(shared),
+            cancel,
+            ..
+        }) = &startup
+        {
             for (project, seeds) in projects {
-                artifacts::verify_additions(&db, shared, project, seeds, cancel)?;
+                verified.extend(artifacts::verify_additions(
+                    &db, shared, project, seeds, cancel,
+                )?);
             }
-            if cancel.is_cancelled() {
-                return Err(crate::artifact::Error::Cancelled.into());
-            }
-            shared.check_root()?;
+            let last = db
+                .query_row(
+                    "SELECT observed_at FROM master_clock WHERE singleton=1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(i64::MIN);
+            verified_at = last.max(clock());
+            verified.extend(artifacts::verify_required(
+                &db,
+                shared,
+                cancel,
+                verified_at,
+            )?);
         }
         let tx = db.transaction()?;
         let legacy = tx.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? == 0;
         for (project, seeds) in projects {
             artifacts::register(&tx, project, seeds, legacy)?;
         }
-        let observed_at = observe_time(&tx, clock())?;
+        if let Some(Startup { shared: None, .. }) = &startup
+            && let Some((project, id)) = tx
+                .query_row(
+                    "SELECT project_id,artifact_id FROM artifacts LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+        {
+            return Err(Error::MissingShared { project, id });
+        }
+        // A backwards clock adjustment cannot resurrect an assignment
+        // whose expired pins were intentionally skipped during validation.
+        let observed_at = observe_time(&tx, clock().max(verified_at))?;
         // PLANNED and its adoption record commit together. Any invocation
         // still marked PLANNING was interrupted and has no adopted result.
         tx.execute(
@@ -306,19 +388,36 @@ impl Store {
         )?;
         // An interrupted review must wait for the next timer tick.
         tx.execute("DELETE FROM maintenance_runs WHERE result IS NULL", [])?;
-        let projects = tx
+        let persisted = tx
             .prepare("SELECT project_id FROM projects")?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut schedules = HashMap::new();
         let mut expired = Vec::new();
-        for project in projects {
+        for project in persisted {
+            if files.is_some() && !projects.contains_key(&project) {
+                return Err(Error::MissingProject(project));
+            }
             expired.push((project.clone(), leases::expire(&tx, &project, observed_at)?));
             artifacts::recover(&tx, &project, legacy)?;
             schedules.insert(project.clone(), load_schedule(&tx, &project)?);
         }
         if legacy {
+            if let Some(Startup {
+                shared: Some(_),
+                cancel,
+                ..
+            }) = &startup
+            {
+                artifacts::check_migration(&tx, &verified, cancel, observed_at)?;
+            }
             tx.pragma_update(None, "user_version", 1)?;
+        }
+        if let Some(files) = &mut files {
+            files.reconcile(&tx)?;
+        }
+        if cancelled() {
+            return Err(crate::artifact::Error::Cancelled.into());
         }
         tx.commit()?;
         for (project, updates) in expired {
@@ -331,8 +430,8 @@ impl Store {
         }
         Ok(Self {
             db,
-            storage: None,
-            shared: None,
+            storage: files.map(attachments::Recovery::finish),
+            shared: startup.and_then(|s| s.shared).map(Into::into),
             schedules,
             planning_events: HashMap::new(),
             maintenance_timers: HashMap::new(),

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use super::*;
 
 mod recovery;
-pub(super) use recovery::verify_additions;
+pub(super) use recovery::{check_migration, verify_additions, verify_required};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

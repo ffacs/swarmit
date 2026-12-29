@@ -32,21 +32,50 @@ impl Store {
             check_cancel(cancel)?;
             self.reclaim_due(&project)?;
         }
-        let needed = required_revisions(&self.db, cancel)?;
-        for (project, pin) in needed {
-            verify(&shared, &project, &pin, cancel)?;
-        }
-        shared.check_root()?;
-        check_cancel(cancel)?;
+        verify_required(&self.db, &shared, cancel, self.observed_at)?;
         self.shared = Some(shared.into());
         Ok(())
     }
 }
 
+type Revisions = HashSet<(String, PinnedArtifact)>;
+
+pub(in crate::store) fn check_migration(
+    db: &Connection,
+    verified: &Revisions,
+    cancel: &CancellationToken,
+    observed_at: i64,
+) -> Result<()> {
+    // Reconstructed pins may refer only to material verified before the
+    // transaction. No filesystem access is needed for this final check.
+    if !required_revisions(db, cancel, observed_at)?.is_subset(verified) {
+        return Err(Error::MissingSnapshot);
+    }
+    Ok(())
+}
+
+pub(in crate::store) fn verify_required(
+    db: &Connection,
+    shared: &Shared,
+    cancel: &CancellationToken,
+    observed_at: i64,
+) -> Result<Revisions> {
+    check_cancel(cancel)?;
+    shared.check_root()?;
+    let needed = required_revisions(db, cancel, observed_at)?;
+    for (project, pin) in &needed {
+        verify(shared, project, pin, cancel)?;
+    }
+    shared.check_root()?;
+    check_cancel(cancel)?;
+    Ok(needed)
+}
+
 fn required_revisions(
     db: &Connection,
     cancel: &CancellationToken,
-) -> Result<HashSet<(String, PinnedArtifact)>> {
+    observed_at: i64,
+) -> Result<Revisions> {
     let mut needed = HashSet::new();
     let mut current =
         db.prepare("SELECT project_id,artifact_id,kind,revision,uri FROM current_artifacts")?;
@@ -66,9 +95,9 @@ fn required_revisions(
     let mut active = db.prepare(
         "SELECT a.project_id,s.artifacts FROM attempts a
          JOIN attempt_snapshots s USING(project_id,lease_id)
-         WHERE a.ended_at IS NULL",
+         WHERE a.ended_at IS NULL AND a.expires_at>?1",
     )?;
-    let mut rows = active.query([])?;
+    let mut rows = active.query([observed_at])?;
     while let Some(row) = rows.next()? {
         check_cancel(cancel)?;
         let project: String = row.get(0)?;
@@ -84,8 +113,9 @@ pub(in crate::store) fn verify_additions(
     project: &str,
     seeds: &[Artifact],
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<Revisions> {
     validate_sources(project, seeds)?;
+    let mut added = Revisions::new();
     check_cancel(cancel)?;
     shared.check_root()?;
     let mut exists = db.prepare(
@@ -95,22 +125,19 @@ pub(in crate::store) fn verify_additions(
         check_cancel(cancel)?;
         // register checks that existing IDs match the original configuration.
         if !exists.query_row([project, &seed.id], |r| r.get::<_, bool>(0))? {
-            verify(
-                shared,
-                project,
-                &PinnedArtifact {
-                    id: seed.id.clone(),
-                    kind: seed.kind,
-                    base_revision: seed.revision.clone(),
-                    uri: seed.uri.clone(),
-                },
-                cancel,
-            )?;
+            let pin = PinnedArtifact {
+                id: seed.id.clone(),
+                kind: seed.kind,
+                base_revision: seed.revision.clone(),
+                uri: seed.uri.clone(),
+            };
+            verify(shared, project, &pin, cancel)?;
+            added.insert((project.into(), pin));
         }
     }
     check_cancel(cancel)?;
     shared.check_root()?;
-    Ok(())
+    Ok(added)
 }
 
 fn verify(

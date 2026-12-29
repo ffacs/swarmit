@@ -31,6 +31,9 @@ fn restore_a_readers_old_pin_and_the_new_head_without_promoting_unpublished_file
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state");
     let clock = Clock::default();
+    // Simulate restart after a backwards adjustment to the Master clock.
+    const FUTURE: i64 = i64::MAX / 2;
+    clock.set(FUTURE);
     let shared = Shared::open(&dir).unwrap();
     let token = CancellationToken::new();
     let input = dir.path().join("input");
@@ -89,6 +92,31 @@ fn restore_a_readers_old_pin_and_the_new_head_without_promoting_unpublished_file
 
     let saved = dir.path().join("saved");
     fs::rename(&old, &saved).unwrap();
+    let restart = |path: &std::path::Path| {
+        Store::open_shared(
+            path,
+            LeasePolicy::default(),
+            &Default::default(),
+            shared.clone(),
+            &token,
+        )
+    };
+    assert!(matches!(
+        restart(&db),
+        Err(Error::RecoverArtifact {
+            source: artifact::Error::MissingRevision,
+            ..
+        })
+    ));
+    let at_expiry = dir.path().join("at-expiry");
+    fs::copy(&db, &at_expiry).unwrap();
+    rusqlite::Connection::open(&at_expiry)
+        .unwrap()
+        .execute("UPDATE master_clock SET observed_at=?1", [read.expires_at])
+        .unwrap();
+    let mut expired = restart(&at_expiry).unwrap();
+    assert_eq!(claim(&mut expired, "after", "claim").snapshot_id, head);
+    drop(expired);
     let mut s = clock.open(&db);
     assert!(matches!(
         s.enable_shared(shared.clone()),
@@ -117,7 +145,7 @@ fn restore_a_readers_old_pin_and_the_new_head_without_promoting_unpublished_file
             ..
         })
     ));
-    clock.set(100);
+    clock.set(FUTURE + 100);
     let current = location(&new.uri);
     fs::rename(&current, &saved).unwrap();
     fs::write(&current, b"bad").unwrap();
@@ -293,4 +321,59 @@ fn cancelled_shared_startup_does_not_create_a_database_or_probe_a_missing_mount(
         Err(Error::Artifact(artifact::Error::Cancelled))
     ));
     assert!(!db.exists());
+}
+
+#[test]
+fn legacy_active_pins_are_rebuilt_only_from_verified_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state");
+    let mounted = Shared::open(&dir).unwrap();
+    let token = CancellationToken::new();
+    let input = dir.path().join("input");
+    fs::write(&input, b"original").unwrap();
+    let seed = mounted
+        .import_file("survey", "responses", &input, &token)
+        .unwrap();
+    let material = location(seed.uri.as_deref().unwrap());
+    let projects = std::collections::BTreeMap::from([("survey".into(), vec![seed])]);
+    let open = || {
+        Store::open_master(
+            &db,
+            LeasePolicy::default(),
+            &projects,
+            Some(mounted.clone()),
+            (&dir.path().join("files"), 1024),
+            &token,
+        )
+    };
+    let mut s = open().unwrap();
+    s.add_task(admin("read"), &task(Access::Read)).unwrap();
+    let reader = claim(&mut s, "reader", "claim");
+    drop(s);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE attempt_snapshots;
+         DROP TABLE integration_snapshots;
+         DROP VIEW current_artifacts;
+         DROP TABLE artifact_sources;
+         PRAGMA user_version=0;",
+        )
+        .unwrap();
+    let offline = dir.path().join("offline");
+    fs::rename(&material, &offline).unwrap();
+    assert!(matches!(open(), Err(Error::RecoverArtifact { .. })));
+    let version = || {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(version(), 0);
+    fs::rename(offline, material).unwrap();
+    let restored = claim(&mut open().unwrap(), "reader", "claim");
+    assert_eq!(version(), 1);
+    assert_eq!(restored.binding, reader.binding);
+    assert_eq!(restored.artifacts, reader.artifacts);
+    assert_eq!(restored.expires_at, reader.expires_at);
 }

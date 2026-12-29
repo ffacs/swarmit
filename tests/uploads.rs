@@ -320,3 +320,65 @@ fn recovery_validates_retained_files_before_removing_any_metadata() {
     assert_eq!(count(), 1);
     assert_eq!(blobs(&dir).len(), 1);
 }
+
+#[test]
+fn incomplete_storage_rolls_back_lease_expiry_and_project_enrollment_together() {
+    let (dir, _clock, mut s, a) = fixture();
+    let db = dir.path().join("state.db");
+    let root = dir.path().join("files");
+    let upload = send(
+        &mut s,
+        slave("one", "upload"),
+        header(&a, "final", b"keep"),
+        &[b"keep"],
+    )
+    .unwrap();
+    s.deliver_with(
+        slave("one", "delivery"),
+        &a.binding,
+        &Outcome::Success {
+            outputs: b"null".to_vec(),
+        },
+        &DeliveryExtras {
+            attachment_ids: vec![upload.attachment_id],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    add(&mut s, "next", b"false", &[]);
+    let live = claim(&mut s, "two", "claim");
+    let file = blobs(&dir).pop().unwrap();
+    drop(s);
+    fs::write(&file, b"bad").unwrap();
+    let projects =
+        std::collections::BTreeMap::from([("survey".to_owned(), vec![]), ("new".into(), vec![])]);
+    let open = || {
+        Store::open_master(
+            &db,
+            LeasePolicy::default(),
+            &projects,
+            None,
+            (&root, 1024),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+    };
+    assert!(matches!(open(), Err(Error::InconsistentStorage)));
+    {
+        let db = rusqlite::Connection::open(&db).unwrap();
+        let (time, count, active): (i64, u32, bool) = db
+            .query_row(
+                "SELECT observed_at, (SELECT COUNT(*) FROM projects),
+             (SELECT ended_at IS NULL FROM attempts WHERE lease_id=?1) FROM master_clock",
+                [&live.binding.lease_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((time, count, active), (0, 1, true));
+    }
+    fs::write(file, b"keep").unwrap();
+    let mut store = open().unwrap();
+    assert!(store.schedule("new").is_some());
+    let retry = claim(&mut store, "three", "retry");
+    assert_eq!(retry.binding.task_id, live.binding.task_id);
+    assert_ne!(retry.binding.lease_id, live.binding.lease_id);
+}
