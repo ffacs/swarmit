@@ -43,6 +43,24 @@ CREATE VIEW IF NOT EXISTS current_requirements AS
     SELECT r.creation_order,r.submitter,v.* FROM requirements r JOIN requirement_versions v
       ON r.project_id=v.project_id AND r.requirement_id=v.requirement_id AND r.current_version=v.version;
 
+CREATE TABLE IF NOT EXISTS planning_errors (
+    project_id TEXT NOT NULL,
+    requirement_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    invocation_id TEXT NOT NULL,
+    failed_at INTEGER NOT NULL,
+    message TEXT NOT NULL,
+    is_conflict INTEGER NOT NULL,
+    failures INTEGER NOT NULL,
+    conflicts INTEGER NOT NULL,
+    failure_id TEXT UNIQUE,
+    reopened_by TEXT,
+    reopened_at INTEGER,
+    PRIMARY KEY (project_id, invocation_id),
+    FOREIGN KEY (project_id,requirement_id,version)
+        REFERENCES requirement_versions(project_id,requirement_id,version)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS tasks (
     creation_order INTEGER PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects,

@@ -15,6 +15,7 @@ use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 mod delivery;
 mod failures;
 mod leases;
+mod planning;
 mod requirements;
 mod split;
 mod status;
@@ -24,6 +25,7 @@ pub use failures::{FailedTask, Failure, TaskRetried};
 pub use leases::{
     Assignment, Binding, Blocker, Claim, LeasePolicy, PlanningBlockReason, PlanningBlocker, Renewal,
 };
+pub use planning::{PlanFailure, PlanningInput, PlanningJob, PlanningResult};
 pub use requirements::{AcceptedRequirement, PlanningState};
 pub use status::{Decision, ProjectStatus, RequirementStatus, Revision, TaskStatus};
 pub use tasks::{Access, Grant, NewTask, ProposedTask, TaskCreated, TaskDeleted};
@@ -158,6 +160,13 @@ impl Store {
         db.execute_batch(include_str!("schema.sql"))?;
         let tx = db.transaction()?;
         let observed_at = observe_time(&tx, clock())?;
+        // PLANNED and its adoption record commit together. Any invocation
+        // still marked PLANNING was interrupted and has no adopted result.
+        tx.execute(
+            "UPDATE requirement_versions SET state='PENDING_PLAN', invocation_id=NULL
+             WHERE state='PLANNING'",
+            [],
+        )?;
         let projects = tx
             .prepare("SELECT project_id FROM projects")?
             .query_map([], |row| row.get::<_, String>(0))?

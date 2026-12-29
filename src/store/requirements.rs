@@ -103,18 +103,25 @@ impl Store {
                 Ok(())
             },
             |db, _, now| {
-            let current = db.query_row(
-                "SELECT current_version FROM requirements WHERE project_id=?1 AND requirement_id=?2",
-                [call.project,id], |r| r.get::<_,u64>(0),
-            ).optional()?.ok_or(Rejection::MissingRequirement)?;
-            if current != expected_version {
-                return Err(Rejection::StaleRequirement.into());
-            }
-            db.execute(
-                "UPDATE requirements SET current_version=current_version+1 WHERE project_id=?1 AND requirement_id=?2",
-                [call.project,id],
-            )?;
-            Ok((insert_version(db,call,id.to_owned(),current+1,goal,now)?, |_: &mut Schedule| {}))
-        })
+                let current = db.query_row(
+                    "SELECT current_version FROM requirements WHERE project_id=?1 AND requirement_id=?2",
+                    [call.project, id], |r| r.get::<_,u64>(0),
+                ).optional()?.ok_or(Rejection::MissingRequirement)?;
+                if current != expected_version {
+                    return Err(Rejection::StaleRequirement.into());
+                }
+                db.execute(
+                    "UPDATE requirement_versions SET state='PENDING_PLAN', invocation_id=NULL
+                     WHERE project_id=?1 AND requirement_id=?2 AND version=?3 AND state='PLANNING'",
+                    params![call.project, id, current],
+                )?;
+                db.execute(
+                    "UPDATE requirements SET current_version=current_version+1
+                     WHERE project_id=?1 AND requirement_id=?2",
+                    [call.project, id],
+                )?;
+                Ok((insert_version(db,call,id.to_owned(),current+1,goal,now)?, |_: &mut Schedule| {}))
+            },
+        )
     }
 }
