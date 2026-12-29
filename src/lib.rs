@@ -3,6 +3,7 @@
 pub mod agent;
 mod json;
 pub mod process;
+pub mod runtime;
 pub mod schedule;
 pub mod store;
 pub mod writer;

@@ -1,6 +1,8 @@
 //! Durable scheduling for stateless Planner invocations. The writer returns a
 //! ticket before starting a process. A late reply cannot finish a later run.
 use super::*;
+use std::time::Duration;
+use tokio::sync::watch;
 
 const BUDGET: u32 = 3;
 
@@ -58,6 +60,68 @@ pub enum PlanningResult {
 }
 
 impl Store {
+    // Register before the startup scan. Notifications are only hints to
+    // re-read the durable queue and can safely coalesce across rapid edits.
+    pub(crate) fn planning_events(&mut self, project: &str) -> Result<watch::Receiver<()>> {
+        let channel = self
+            .planning_events
+            .entry(project.into())
+            .or_insert_with(|| watch::channel(()).0);
+        // The driver and each draining job own receivers. Serialize the
+        // subscription check with reservations, even across restarts.
+        if channel.receiver_count() != 0 {
+            return Err(Error::PlannerActive);
+        }
+        Ok(channel.subscribe())
+    }
+
+    pub(super) fn planning_notification(
+        &self,
+        project: &str,
+    ) -> impl FnOnce(&mut Schedule) + use<> {
+        let channel = self.planning_events.get(project).cloned();
+        move |_| {
+            if let Some(channel) = channel {
+                channel.send_replace(());
+            }
+        }
+    }
+
+    pub(crate) fn planning_wait(&self, project: &str) -> Result<Option<Duration>> {
+        let due: Option<i64> = self.db.query_row(
+            "SELECT min(COALESCE(next_retry_at,0)) FROM current_requirements
+             WHERE project_id=?1 AND state='PENDING_PLAN'",
+            [project],
+            |row| row.get(0),
+        )?;
+        let now = (self.clock)().max(self.observed_at);
+        Ok(due.map(|at| Duration::from_millis(at.saturating_sub(now).clamp(1, 2000) as u64)))
+    }
+
+    pub(crate) fn planning_current(&self, job: &PlanningJob) -> Result<bool> {
+        job.current(&self.db)
+    }
+
+    /// A graceful stop, like an interrupted process at restart, does not
+    /// spend an execution attempt. Only the original reservation can reopen.
+    pub(crate) fn interrupt_planning(&mut self, job: &PlanningJob) -> Result<()> {
+        let input = job.input();
+        self.db.execute(
+            "UPDATE requirement_versions SET state='PENDING_PLAN',invocation_id=NULL
+             WHERE project_id=?1 AND requirement_id=?2 AND version=?3
+             AND state='PLANNING' AND invocation_id=?4 AND EXISTS (
+                 SELECT 1 FROM requirements WHERE project_id=?1 AND requirement_id=?2 AND current_version=?3
+             )",
+            params![
+                input.project_id,
+                input.requirement_id,
+                input.version,
+                job.invocation_id
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Reserve one due version. Returning None never starts maintenance.
     pub fn start_planning(&mut self, project: &str) -> Result<Option<PlanningJob>> {
         let tx = self.db.transaction()?;
@@ -116,6 +180,7 @@ impl Store {
         version: u64,
         failure_id: &str,
     ) -> Result<AcceptedRequirement> {
+        let notify = self.planning_notification(call.project);
         self.write(call, Role::Admin, "RetryPlanning", &(id, version, failure_id), |db, _, now| {
             let (current, open) = db.query_row(
                 "SELECT version, state='PLAN_FAILED' AND failure_id IS ?3 FROM current_requirements
@@ -139,7 +204,7 @@ impl Store {
             )?;
             Ok((AcceptedRequirement {
                 requirement_id:id.to_owned(),requirement_version:version,state:PlanningState::PendingPlan,
-            }, |_: &mut Schedule| {}))
+            }, notify))
         })
     }
 }

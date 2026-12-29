@@ -58,6 +58,7 @@ impl Store {
         call: Call<'_>,
         goal: &str,
     ) -> Result<AcceptedRequirement> {
+        let notify = self.planning_notification(call.project);
         self.write(
             call,
             Role::Member,
@@ -74,10 +75,7 @@ impl Store {
                  VALUES (?1,?2,?3,1)",
                     [call.project, &id, call.caller],
                 )?;
-                Ok((
-                    insert_version(db, call, id, 1, goal, now)?,
-                    |_: &mut Schedule| {},
-                ))
+                Ok((insert_version(db, call, id, 1, goal, now)?, notify))
             },
         )
     }
@@ -89,6 +87,7 @@ impl Store {
         expected_version: u64,
         goal: &str,
     ) -> Result<AcceptedRequirement> {
+        let notify = self.planning_notification(call.project);
         self.write_checked(
             call, Role::Member, "ReviseRequirement", &(id, expected_version, goal),
             |db| {
@@ -121,7 +120,7 @@ impl Store {
                      WHERE project_id=?1 AND requirement_id=?2",
                     [call.project, id],
                 )?;
-                Ok((insert_version(db,call,id.to_owned(),current+1,goal,now)?, |_: &mut Schedule| {}))
+                Ok((insert_version(db,call,id.to_owned(),current+1,goal,now)?, notify))
             },
         )
     }
