@@ -208,7 +208,7 @@ pub(crate) fn output_file(path: &Path) -> Result<File> {
 
 // File::try_clone shares a cursor with the original handle. Seek + read
 // would let concurrent transfers skip chunks and hash partial content.
-fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+pub(crate) fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;

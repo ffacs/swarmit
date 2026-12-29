@@ -25,6 +25,18 @@ pub(super) async fn blocking<T: Send + 'static>(
         .map_err(|_| Error::Stopped)?
 }
 
+pub(super) async fn progress<T>(
+    cancel: &CancellationToken,
+    next: impl Future<Output = std::result::Result<T, Status>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Error::Cancelled),
+        result = time::timeout(IDLE, next) => Ok(result
+            .map_err(|_| Status::deadline_exceeded("attachment stream idle"))??),
+    }
+}
+
 // Callers allocate one request ID outside this loop. Bound retries per
 // file so a permanently damaged object can't hold a renewing lease forever.
 pub(super) async fn retry<T, F: Future<Output = Result<T>>>(

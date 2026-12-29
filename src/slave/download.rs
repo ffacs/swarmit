@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path, sync::Arc};
 
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use tokio::time;
+
 use tokio_util::sync::CancellationToken;
 
 use super::{transfer::*, *};
@@ -193,21 +193,10 @@ async fn receive(
     batch.disk(move || Ok(file.flush()?)).await
 }
 
-async fn progress<T>(
-    cancel: &CancellationToken,
-    next: impl Future<Output = std::result::Result<T, Status>>,
-) -> Result<T> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(Error::Cancelled),
-        result = time::timeout(IDLE, next) => Ok(result
-            .map_err(|_| Status::deadline_exceeded("attachment download idle"))??),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time;
 
     #[tokio::test]
     async fn dropping_a_transfer_cannot_remove_a_batch_during_a_disk_write() {

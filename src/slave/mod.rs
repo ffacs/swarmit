@@ -11,10 +11,12 @@ mod download;
 mod heartbeat;
 mod leases;
 mod transfer;
+mod upload;
 mod workspace;
 pub use delivery::Submission;
 pub use heartbeat::Heartbeat;
 pub use leases::{Lease, Renewal};
+pub use upload::Upload;
 pub use workspace::Workspace;
 
 #[derive(Debug, Error)]
