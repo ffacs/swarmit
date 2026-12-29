@@ -6,10 +6,12 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false }
 getrandom = { version = "0.4", features = ["std"] }
 git2 = { version = "0.22", default-features = false }
+http-body-util = "0.1"
 prost = "0.14"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 rustls-pki-types = "1"
@@ -44,3 +46,4 @@ tonic-prost-build = "0.14"
 prost-types = "0.14"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 tokio = { version = "1", features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }

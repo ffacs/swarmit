@@ -1,0 +1,310 @@
+//! Same-origin JSON requests use the same gateway, writer and request
+//! receipts as gRPC. The page never supplies an identity or a role.
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    Router,
+    body::{Bytes, to_bytes},
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
+
+use crate::{
+    access::{Authorized, Credential, Gateway},
+    json::Object,
+    service::{MAX_REQUEST_BYTES, ResponseLimit},
+    store::{self, Role},
+};
+
+mod wire;
+use wire::Error;
+
+#[derive(Clone)]
+struct Api {
+    gateway: Gateway,
+    limit: usize,
+    slots: Arc<Semaphore>,
+}
+
+pub fn router(gateway: Gateway, limit: ResponseLimit) -> Router {
+    Router::new()
+        .route("/api", post(dispatch))
+        .layer(middleware::map_response(no_cache))
+        .with_state(Api {
+            gateway,
+            limit: limit.get() as usize,
+            slots: Arc::new(Semaphore::new(8)),
+        })
+}
+
+async fn no_cache(mut reply: Response) -> Response {
+    let headers = reply.headers_mut();
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    reply
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Call {
+    project_id: String,
+    request_id: String,
+    operation: Object<Operation>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "method", deny_unknown_fields)]
+enum Operation {
+    GetProjectStatus { requirement_id: Option<String> },
+}
+
+fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, Error> {
+    let mut values = headers.get_all(name).iter();
+    let value = values
+        .next()
+        .map(|v| v.to_str())
+        .transpose()
+        .map_err(|_| Error::BAD_INPUT)?;
+    if values.next().is_some() {
+        return Err(Error::BAD_INPUT);
+    }
+    Ok(value)
+}
+
+fn same_origin(origin: &str, host: &str) -> bool {
+    fn address(value: &str) -> Option<(String, u16)> {
+        let parsed = value.parse::<axum::http::uri::Authority>().ok()?;
+        if parsed.host().is_empty() || value.contains('@') {
+            return None;
+        }
+        let port = if parsed.host().len() == value.len() {
+            80
+        } else {
+            parsed.port_u16()?
+        };
+        Some((parsed.host().to_ascii_lowercase(), port))
+    }
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("http")
+        && matches!(
+            (address(authority), address(host)),(Some(a),Some(b)) if a==b
+        )
+}
+
+fn credential(headers: &HeaderMap) -> Result<Credential, Error> {
+    // The local workspace is served over HTTP. Never infer a public
+    // scheme from untrusted forwarding headers.
+    if single(headers, "sec-fetch-site")?.is_some_and(|site| site != "same-origin") {
+        return Err(Error::ORIGIN);
+    }
+    if let Some(origin) = single(headers, "origin")? {
+        let host = single(headers, "host")?.ok_or(Error::ORIGIN)?;
+        if !same_origin(origin, host) {
+            return Err(Error::ORIGIN);
+        }
+    }
+    let credential = Credential::from_headers(
+        headers
+            .get_all(header::AUTHORIZATION)
+            .iter()
+            .map(|v| v.as_bytes()),
+    )?;
+    if !single(headers, "content-type")?
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return Err(Error::MEDIA_TYPE);
+    }
+    Ok(credential)
+}
+
+async fn dispatch(State(api): State<Api>, request: Request) -> Result<Response, Error> {
+    let token = credential(request.headers())?;
+    api.gateway.authenticate_web(&token)?;
+    let slot = api
+        .slots
+        .try_acquire_owned()
+        .map_err(|_| Error::UNAVAILABLE)?;
+    let bytes = timeout(
+        Duration::from_secs(30),
+        to_bytes(request.into_body(), MAX_REQUEST_BYTES),
+    )
+    .await
+    .map_err(|_| Error::TIMEOUT)?
+    .map_err(|error| {
+        if std::error::Error::source(&error)
+            .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>())
+        {
+            Error::TOO_LARGE
+        } else {
+            Error::BAD_INPUT
+        }
+    })?;
+    let (Object(call), slot) = tokio::task::spawn_blocking(move || {
+        serde_json::from_slice::<Object<Call>>(&bytes).map(|call| (call, slot))
+    })
+    .await
+    .map_err(|_| Error::UNAVAILABLE)?
+    .map_err(|_| Error::BAD_INPUT)?;
+    let authorize = |role| -> Result<Session, Error> {
+        let auth = api
+            .gateway
+            .authorize(&token, &call.project_id, &call.request_id, role)?;
+        Ok(Session {
+            auth,
+            slot,
+            limit: api.limit,
+        })
+    };
+    match call.operation.0 {
+        Operation::GetProjectStatus { requirement_id } => {
+            authorize(Role::Member)?
+                .execute(move |s, c| s.project_status(c, requirement_id.as_deref()))
+                .await
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Reply<'a, T> {
+    caller_id: &'a str,
+    role: &'a str,
+    result: T,
+}
+
+// Move the permit with the memory it bounds, including blocking work and
+// queued transactions that outlive a cancelled HTTP request.
+struct Session {
+    auth: Authorized,
+    slot: OwnedSemaphorePermit,
+    limit: usize,
+}
+
+struct ResponseData {
+    _slot: OwnedSemaphorePermit,
+    bytes: Vec<u8>,
+}
+
+impl AsRef<[u8]> for ResponseData {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Session {
+    async fn execute<T: Serialize + Send + 'static>(
+        self,
+        operation: impl FnOnce(&mut store::Store, store::Call<'_>) -> store::Result<T> + Send + 'static,
+    ) -> Result<Response, Error> {
+        let Self { auth, slot, limit } = self;
+        let (result, slot) = auth
+            .execute(move |s, c| operation(s, c).map(|result| (result, slot)))
+            .await?;
+        let user = auth.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            let role = match user.role() {
+                Role::Member => "member",
+                Role::Admin => "admin",
+                Role::Slave => return Err(Error::FORBIDDEN),
+            };
+            let bytes = wire::encode(
+                &Reply {
+                    caller_id: user.caller(),
+                    role,
+                    result,
+                },
+                limit,
+            )?;
+            Ok(Bytes::from_owner(ResponseData { bytes, _slot: slot }))
+        })
+        .await
+        .map_err(|_| Error::UNAVAILABLE)?;
+        // A large history can take time to serialize. Never leak admin
+        // fields if the caller has been demoted during encoding.
+        auth.check()?;
+        Ok(([(header::CONTENT_TYPE, "application/json")], output?).into_response())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{access::Authority, writer::Writer};
+    use serde::Serializer;
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+
+    struct Paused(oneshot::Sender<()>, mpsc::Receiver<()>);
+    // A serializer is called through &self, but only once in each reply.
+    struct Slow(std::sync::Mutex<Option<Paused>>);
+    impl Serialize for Slow {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let Paused(start, release) = self.0.lock().unwrap().take().unwrap();
+            start.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+            s.serialize_str("restricted")
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_encoding_holds_a_slot_and_revocation_withholds_a_completed_body() {
+        let token = Credential::from_token("owner").unwrap();
+        let config = serde_json::json!({"principals":[{"id":"owner","token_sha256":token.sha256(),
+            "grants":[{"project_id":"survey","role":"admin"}]}]});
+        let authority = Authority::new(["survey".into()], config.to_string().as_bytes()).unwrap();
+        let (writer, thread) = Writer::start(|| store::Store::open(":memory:"))
+            .await
+            .unwrap();
+        let gateway = Gateway::new(writer, authority.clone());
+        let slots = Arc::new(Semaphore::new(1));
+        for cancel in [true, false] {
+            let auth = gateway
+                .authorize(&token, "survey", "read", Role::Member)
+                .unwrap();
+            let session = Session {
+                auth,
+                slot: slots.clone().try_acquire_owned().unwrap(),
+                limit: 4096,
+            };
+            let (started, encoding) = oneshot::channel();
+            let (release, blocked) = mpsc::channel();
+            let task = tokio::spawn(session.execute(move |_, _| {
+                Ok(Slow(std::sync::Mutex::new(Some(Paused(started, blocked)))))
+            }));
+            timeout(Duration::from_secs(5), encoding)
+                .await
+                .unwrap()
+                .unwrap();
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+                assert_eq!(slots.available_permits(), 0);
+                release.send(()).unwrap();
+            } else {
+                authority.replace(br#"{"principals":[]}"#).unwrap();
+                release.send(()).unwrap();
+                assert_eq!(
+                    task.await.unwrap().unwrap_err().into_response().status(),
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+            drop(
+                timeout(Duration::from_secs(5), slots.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        thread.shutdown().await.unwrap();
+    }
+}
