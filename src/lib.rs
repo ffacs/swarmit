@@ -1,5 +1,6 @@
 //! Scheduling, durable state and agent execution for Swarmit.
 
+pub mod access;
 pub mod agent;
 mod json;
 pub mod process;

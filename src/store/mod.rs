@@ -60,7 +60,7 @@ pub struct Call<'a> {
 }
 
 impl Call<'_> {
-    fn authorize(&self, required: Role) -> Result<()> {
+    pub(crate) fn authorize(&self, required: Role) -> Result<()> {
         if self.role != required && !(self.role == Role::Admin && required == Role::Member) {
             return Err(Error::Forbidden);
         }
