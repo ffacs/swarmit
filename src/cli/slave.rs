@@ -39,7 +39,8 @@ struct Config {
 impl Slave {
     pub async fn run(self) -> Result<()> {
         let (base, config) = daemon::load::<Config>(&self.config)?;
-        let process = daemon::program(&base, config.worker).context("worker configuration")?;
+        let ConfigObject(mut process) = config.worker;
+        daemon::resolve_program(&base, &mut process).context("worker configuration")?;
         let scratch = config
             .scratch
             .map(|dir| daemon::resolve(&base, &dir))

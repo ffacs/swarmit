@@ -2,6 +2,7 @@ mod artifact;
 mod connect;
 mod daemon;
 mod logging;
+mod master;
 mod requirement;
 mod slave;
 mod status;
@@ -24,6 +25,8 @@ enum Command {
     /// Prepare local shared storage and print an artifact for the Master configuration.
     #[command(subcommand)]
     Artifact(artifact::Command),
+    /// Validate a Master configuration, access list and initial artifacts offline.
+    Check(master::MasterFile),
     /// Submit and revise goals or restart failed planning.
     #[command(subcommand)]
     Requirement(requirement::Command),
@@ -41,6 +44,7 @@ enum Command {
 
 pub fn run() -> Result<std::process::ExitCode> {
     match Cli::parse().command {
+        Command::Check(command) => command.check(),
         Command::Artifact(command) => {
             return tokio::runtime::Runtime::new()?.block_on(command.run());
         }

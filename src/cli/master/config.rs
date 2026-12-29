@@ -1,0 +1,235 @@
+//! Validate operator input before opening the live database. Relative
+//! paths are relative to the configuration file, including executable
+//! paths with a directory component. Agent arguments remain literal.
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::{self, Write},
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use clap::Args;
+use serde::Deserialize;
+use swarmit::{
+    ConfigObject,
+    access::Authority,
+    artifact::Shared,
+    process::Process,
+    service::{DEFAULT_RESPONSE_BYTES, ResponseLimit},
+    store::{Artifact, LeasePolicy, Store},
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::cli::{connect::text, daemon};
+
+#[derive(Args)]
+pub struct MasterFile {
+    /// JSON file describing storage, projects and their agent processes.
+    #[arg(long, value_name = "PATH")]
+    config: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Config {
+    pub state_dir: PathBuf,
+    pub access_file: PathBuf,
+    pub shared: Option<PathBuf>,
+    #[serde(default = "default_grpc")]
+    pub grpc: SocketAddr,
+    #[serde(default = "default_response")]
+    pub response_bytes: u32,
+    #[serde(default = "default_attachment")]
+    pub max_attachment_bytes: u64,
+    #[serde(default = "default_lease")]
+    pub lease_ms: i64,
+    #[serde(default = "default_attempts")]
+    pub max_attempts: u32,
+    pub projects: Vec<ConfigObject<Project>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Project {
+    pub id: String,
+    pub planner: ConfigObject<Process>,
+    pub maintainer: ConfigObject<Process>,
+    #[serde(default = "default_period")]
+    pub maintenance_ms: u64,
+    #[serde(default)]
+    pub artifacts: Vec<ConfigObject<Artifact>>,
+}
+
+fn default_grpc() -> SocketAddr {
+    (Ipv4Addr::LOCALHOST, 7331).into()
+}
+fn default_response() -> u32 {
+    DEFAULT_RESPONSE_BYTES.get()
+}
+fn default_attachment() -> u64 {
+    1024 * 1024 * 1024
+}
+fn default_lease() -> i64 {
+    LeasePolicy::default().duration_ms
+}
+fn default_attempts() -> u32 {
+    LeasePolicy::default().max_attempts
+}
+fn default_period() -> u64 {
+    300_000
+}
+
+impl MasterFile {
+    pub(super) fn load(self) -> Result<(Config, Authority)> {
+        let (base, mut config) = daemon::load::<Config>(&self.config)?;
+        config.validate_limits()?;
+        config.state_dir =
+            daemon::resolve(&base, &config.state_dir).context("invalid state_dir")?;
+        validate_state_dir(&config.state_dir).context("invalid state_dir")?;
+        config.access_file =
+            daemon::resolve(&base, &config.access_file).context("invalid access_file")?;
+        config.shared = config
+            .shared
+            .map(|path| daemon::resolve(&base, &path))
+            .transpose()
+            .context("invalid shared directory")?;
+
+        ensure!(
+            !config.projects.is_empty(),
+            "configure at least one project"
+        );
+        let mut ids = HashSet::new();
+        for ConfigObject(project) in &mut config.projects {
+            ensure!(
+                !project.id.trim().is_empty() && ids.insert(project.id.clone()),
+                "project IDs must be unique and nonblank"
+            );
+            let id = text(&project.id);
+            ensure!(
+                timer_fits(project.maintenance_ms),
+                "invalid maintenance_ms for project {id}"
+            );
+            daemon::resolve_program(&base, &mut project.planner.0)
+                .with_context(|| format!("invalid Planner for project {id}"))?;
+            daemon::resolve_program(&base, &mut project.maintainer.0)
+                .with_context(|| format!("invalid Maintainer for project {id}"))?;
+            ensure!(
+                project.artifacts.is_empty() || config.shared.is_some(),
+                "project {id} needs a shared directory for its artifacts"
+            );
+        }
+        let authority = Authority::new(ids, &config.access_bytes()?)?;
+        Ok((config, authority))
+    }
+
+    /// Exercise the same registration and revision checks on an isolated
+    /// SQLite database. Never touch the live state, bind a port or run an agent.
+    pub fn check(self) -> Result<()> {
+        let (config, _) = self.load()?;
+        let seeds = config.seeds();
+        let result = if let Some(root) = &config.shared {
+            let shared = Shared::open(root).context("invalid shared directory")?;
+            Store::open_shared(
+                ":memory:",
+                config.policy(),
+                &seeds,
+                shared,
+                &CancellationToken::new(),
+            )
+        } else {
+            Store::open_configured(":memory:", config.policy(), &seeds)
+        };
+        result
+            .context("invalid project artifacts")
+            .map_err(|e| anyhow!("{}", text(&format!("{e:#}"))))?;
+        let count: usize = seeds.values().map(Vec::len).sum();
+        writeln!(
+            io::stdout().lock(),
+            "Configuration valid  projects {}  artifacts {}  gRPC {}",
+            seeds.len(),
+            count,
+            config.grpc
+        )?;
+        Ok(())
+    }
+}
+
+// Some supported monotonic clocks count nanoseconds in a u64. Reject
+// overflow even when validating a deployment from a more permissive host.
+fn timer_fits(ms: u64) -> bool {
+    ms > 0
+        && ms.checked_mul(1_000_000).is_some()
+        && Instant::now()
+            .checked_add(Duration::from_millis(ms))
+            .is_some()
+}
+
+// Missing directories can be created on first launch. A dangling link
+// or a file in their place cannot, even when followed by missing children.
+fn validate_state_dir(path: &Path) -> Result<()> {
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                ensure!(ancestor.is_dir(), "expected a directory");
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+impl Config {
+    fn validate_limits(&self) -> Result<()> {
+        ensure!(
+            self.grpc.ip().is_loopback(),
+            "plaintext gRPC requires a loopback address"
+        );
+        ensure!(
+            ResponseLimit::new(self.response_bytes).is_some(),
+            "response_bytes must be at least 1024"
+        );
+        ensure!(
+            self.max_attachment_bytes <= i64::MAX as u64,
+            "max_attachment_bytes exceeds the storage limit"
+        );
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        ensure!(
+            // The Slave deducts one millisecond for clock truncation.
+            self.lease_ms > 1
+                && now.checked_add(self.lease_ms).is_some()
+                && timer_fits(self.lease_ms as u64),
+            "invalid lease_ms, expected at least 2 ms within the clock range"
+        );
+        ensure!(self.max_attempts > 0, "max_attempts must be positive");
+        Ok(())
+    }
+
+    pub fn policy(&self) -> LeasePolicy {
+        LeasePolicy {
+            duration_ms: self.lease_ms,
+            max_attempts: self.max_attempts,
+        }
+    }
+
+    pub fn access_bytes(&self) -> Result<Vec<u8>> {
+        ensure!(self.access_file.is_file(), "expected a regular access_file");
+        fs::read(&self.access_file).context("cannot read access_file")
+    }
+
+    pub fn seeds(&self) -> BTreeMap<String, Vec<Artifact>> {
+        self.projects
+            .iter()
+            .map(|ConfigObject(p)| {
+                (
+                    p.id.clone(),
+                    p.artifacts.iter().map(|a| a.0.clone()).collect(),
+                )
+            })
+            .collect()
+    }
+}

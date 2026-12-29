@@ -25,7 +25,7 @@ pub fn load<T: DeserializeOwned>(path: &Path) -> Result<(PathBuf, T)> {
     ))
 }
 
-pub fn program(base: &Path, ConfigObject(mut process): ConfigObject<Process>) -> Result<Process> {
+pub fn resolve_program(base: &Path, process: &mut Process) -> Result<()> {
     process.validate()?;
     let name = Path::new(&process.program);
     let resolved = if name.parent() == Some(Path::new("")) {
@@ -40,7 +40,7 @@ pub fn program(base: &Path, ConfigObject(mut process): ConfigObject<Process>) ->
         .into_os_string()
         .into_string()
         .map_err(|_| anyhow!("agent program path must be UTF-8"))?;
-    Ok(process)
+    Ok(())
 }
 
 pub fn resolve(base: &Path, path: &Path) -> Result<PathBuf> {

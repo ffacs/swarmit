@@ -1,0 +1,209 @@
+#[path = "common/cli.rs"]
+mod cli;
+#[path = "common/master.rs"]
+mod master;
+#[path = "common/service.rs"]
+mod support;
+
+use cli::*;
+use master::Home;
+use serde_json::json;
+use std::fs;
+use swarmit::artifact::Shared;
+use tokio_util::sync::CancellationToken;
+
+#[tokio::test]
+async fn the_check_verifies_project_and_storage_without_opening_a_live_database() {
+    let home = Home::new();
+    let mut cfg = home.settings();
+    let summary = success(&mut home.command("check", &cfg)).await;
+    assert!(
+        summary.contains("projects 1")
+            && summary.contains("artifacts 0")
+            && summary.contains("127.0.0.1:7331")
+    );
+    assert!(!home.state().exists());
+
+    let mount = home.config().join("volume");
+    fs::create_dir(&mount).unwrap();
+    let storage = Shared::open(&mount).unwrap();
+    let source = home.root().join("raw.csv");
+    fs::write(&source, "survey").unwrap();
+    let dataset = storage
+        .import_file("survey", "raw", &source, &CancellationToken::new())
+        .unwrap();
+    cfg["projects"][0]["artifacts"] = json!([dataset,{"id":"brief","kind":"file"}]);
+    failure(&mut home.command("check", &cfg), "shared directory").await;
+    cfg["shared"] = json!("volume");
+    cfg["grpc"] = json!("[::1]:0");
+    let mut other = home.settings()["projects"][0].clone();
+    other["id"] = json!("library");
+    cfg["projects"].as_array_mut().unwrap().push(other);
+    fs::create_dir(home.state()).unwrap();
+    fs::write(home.state().join("master.db"), b"untouched").unwrap();
+    let summary = success(&mut home.command("check", &cfg)).await;
+    assert!(
+        summary.contains("projects 2")
+            && summary.contains("artifacts 2")
+            && summary.contains("[::1]:0")
+    );
+    assert_eq!(
+        fs::read(home.state().join("master.db")).unwrap(),
+        b"untouched"
+    );
+    assert_eq!(fs::read_dir(home.state()).unwrap().count(), 1);
+    cfg["projects"][1]["artifacts"] = json!([dataset]);
+    failure(
+        &mut home.command("check", &cfg),
+        "invalid project artifacts",
+    )
+    .await;
+    cfg["projects"][1]["artifacts"] = json!([]);
+    cfg["projects"][0]["artifacts"] = json!([dataset, dataset]);
+    failure(
+        &mut home.command("check", &cfg),
+        "invalid project artifacts",
+    )
+    .await;
+    cfg["projects"][0]["artifacts"] = json!([dataset]);
+    cfg["projects"][0]["artifacts"][0]["revision"] = json!("0".repeat(64));
+    failure(
+        &mut home.command("check", &cfg),
+        "invalid project artifacts",
+    )
+    .await;
+    cfg["projects"][0]["artifacts"][0]["id"] = json!("raw\n\u{1b}[31m");
+    let err = failure(
+        &mut home.command("check", &cfg),
+        "invalid project artifacts",
+    )
+    .await;
+    assert!(err.contains(r"raw\n\u{1b}[31m"));
+    assert!(!err.contains('\u{1b}'));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_missing_parent_can_be_created_but_a_dangling_link_cannot() {
+    let home = Home::new();
+    let mut cfg = home.settings();
+    cfg["state_dir"] = json!("later/child");
+    success(&mut home.command("check", &cfg)).await;
+    std::os::unix::fs::symlink("missing", home.config().join("later")).unwrap();
+    failure(&mut home.command("check", &cfg), "state_dir").await;
+    cfg["state_dir"] = json!("later");
+    failure(&mut home.command("check", &cfg), "state_dir").await;
+}
+
+#[tokio::test]
+async fn network_storage_and_clock_settings_fail_fast() {
+    let home = Home::new();
+    for (key, value, message) in [
+        ("grpc", json!("0.0.0.0:7331"), "loopback"),
+        ("grpc", json!("[::]:7331"), "loopback"),
+        ("response_bytes", json!(1023), "response_bytes"),
+        (
+            "max_attachment_bytes",
+            json!(u64::MAX),
+            "max_attachment_bytes",
+        ),
+        ("lease_ms", json!(i64::MAX), "lease_ms"),
+        ("lease_ms", json!(i64::MAX / 2), "lease_ms"),
+        ("lease_ms", json!(0), "lease_ms"),
+        ("lease_ms", json!(1), "lease_ms"),
+        ("max_attempts", json!(0), "max_attempts"),
+        ("shared", json!(""), "shared directory"),
+        ("shared", json!("missing"), "shared directory"),
+        ("state_dir", json!(""), "state_dir"),
+        ("state_dir", json!("access.json"), "state_dir"),
+        ("access_file", json!("."), "access_file"),
+        ("acess_file", json!("access.json"), "acess_file"),
+        ("projects", json!([]), "at least one project"),
+    ] {
+        let mut cfg = home.settings();
+        cfg[key] = value;
+        failure(&mut home.command("check", &cfg), message).await;
+    }
+    assert!(!home.state().exists());
+}
+
+#[tokio::test]
+async fn access_errors_do_not_expose_principals_or_token_fields() {
+    let home = Home::new();
+    let access = home.config().join("access.json");
+    let cfg = home.settings();
+    fs::write(
+        &access,
+        br#"{"principals":[{"id":"user-321","token_sha256":"private-text","grants":[]}]}"#,
+    )
+    .unwrap();
+    let message = failure(&mut home.command("check", &cfg), "invalid access list").await;
+    assert!(!message.contains("user-321") && !message.contains("private-text"));
+    fs::write(&access, support::config("admin")).unwrap();
+    let mut cfg = cfg;
+    cfg["projects"][0]["id"] = json!("other");
+    failure(&mut home.command("check", &cfg), "unconfigured project").await;
+    assert!(!home.state().exists());
+}
+
+#[tokio::test]
+async fn malformed_nested_records_and_invalid_processes_fail_before_startup() {
+    let home = Home::new();
+    let mut cfg = home.settings();
+    let agent = std::env::current_exe().unwrap();
+    cfg["projects"] = json!([cfg["projects"][0], cfg["projects"][0]]);
+    failure(&mut home.command("check", &cfg), "unique").await;
+    for (key, value, message) in [
+        ("id", json!(" "), "nonblank"),
+        ("maintenance_ms", json!(0), "maintenance_ms"),
+        ("maintenance_ms", json!(u64::MAX), "maintenance_ms"),
+        ("planner", json!({"program":"./missing"}), "Planner"),
+        (
+            "planner",
+            json!({"program":agent,"timeout_ms":0}),
+            "Planner",
+        ),
+        (
+            "maintainer",
+            json!({"program":agent,"env":["name=value"]}),
+            "Maintainer",
+        ),
+        (
+            "maintainer",
+            json!([agent, [], [], 1000, 100]),
+            "invalid configuration",
+        ),
+        (
+            "artifacts",
+            json!([["a", "file", null, null]]),
+            "invalid configuration",
+        ),
+        (
+            "artifacts",
+            json!([{"id":"raw","kind":"file","source":"missing"}]),
+            "invalid configuration",
+        ),
+    ] {
+        let mut cfg = home.settings();
+        cfg["projects"][0][key] = value;
+        failure(&mut home.command("check", &cfg), message).await;
+    }
+    assert!(!home.state().exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relative_executables_are_resolved_but_never_invoked() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let path = home.config().join("my planner");
+    fs::write(&path, b"#!/bin/sh\ntouch \"$1\"\n").unwrap();
+    let marker = home.root().join("started");
+    let mut cfg = home.settings();
+    cfg["projects"][0]["planner"] = json!({"program":"./my planner","args":[marker]});
+    failure(&mut home.command("check", &cfg), "not executable").await;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    success(&mut home.command("check", &cfg)).await;
+    assert!(!marker.exists());
+    assert!(!home.state().exists());
+}
