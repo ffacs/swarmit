@@ -143,6 +143,17 @@ impl Master {
         listener: TcpListener,
         stop: CancellationToken,
     ) -> Result<(), tonic::transport::Error> {
+        self.serve_grpc_with(Server::builder(), listener, stop)
+            .await
+    }
+
+    /// Accept an initialized Tonic server, including its TLS identity.
+    pub async fn serve_grpc_with(
+        self,
+        mut server: Server,
+        listener: TcpListener,
+        stop: CancellationToken,
+    ) -> Result<(), tonic::transport::Error> {
         let incoming =
             TcpIncoming::from(listener)
                 .with_nodelay(Some(true))
@@ -153,7 +164,7 @@ impl Master {
                     }
                     accepted
                 });
-        Server::builder()
+        server
             .add_service(self.grpc_service())
             .serve_with_incoming_shutdown(incoming, stop.cancelled_owned())
             .await

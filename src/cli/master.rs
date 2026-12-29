@@ -18,6 +18,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
+use tonic::transport::Server;
 
 use super::daemon;
 pub use config::MasterFile;
@@ -46,7 +47,7 @@ impl MasterFile {
         #[cfg(unix)]
         let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
             .context("cannot register access reload signal")?;
-        let (config, authority) = self.load()?;
+        let (config, authority, server) = self.load()?;
         let listener = TcpListener::bind(config.grpc)
             .await
             .context("cannot bind gRPC listener")?;
@@ -115,8 +116,8 @@ impl MasterFile {
             supervise(&mut jobs, "Maintainer", &id, maintainer, &stop);
         }
         let master = Master::new(Gateway::new(writer, authority)).with_response_limit(limit);
-        jobs.spawn(grpc(master, listener, stop.clone()));
-        tracing::info!(grpc = %address, projects = count, "Master ready");
+        jobs.spawn(grpc(master, server, listener, stop.clone()));
+        tracing::info!(grpc = %address, tls=config.tls.is_some(), projects = count, "Master ready");
 
         let mut result = tokio::select! {
             biased;
@@ -170,8 +171,13 @@ fn supervise(
     });
 }
 
-async fn grpc(master: Master, listener: TcpListener, stop: CancellationToken) -> Result<()> {
-    let service = master.serve_grpc(listener, stop.clone());
+async fn grpc(
+    master: Master,
+    server: Server,
+    listener: TcpListener,
+    stop: CancellationToken,
+) -> Result<()> {
+    let service = master.serve_grpc_with(server, listener, stop.clone());
     tokio::pin!(service);
     tokio::select! {
         result = &mut service => {

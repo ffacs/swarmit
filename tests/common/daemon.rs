@@ -15,7 +15,7 @@ use tokio::{
     sync::mpsc,
     time::{sleep, timeout},
 };
-use tonic::transport::Channel;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig};
 
 pub fn process(source: &str) -> Value {
     json!({"program":"sh","args":["-c",source,"agent"]})
@@ -32,6 +32,7 @@ pub fn config(home: &Home) -> Value {
 pub struct Running {
     pub ready: Value,
     pub endpoint: String,
+    test_ca: Option<Certificate>,
     child: Child,
     logs: mpsc::UnboundedReceiver<Value>,
 }
@@ -65,10 +66,20 @@ impl Running {
         })
         .await
         .expect("Master readiness");
-        let endpoint = format!("http://{}", ready["grpc"].as_str().unwrap());
+        let scheme = if ready["tls"] == true {
+            "https"
+        } else {
+            "http"
+        };
+        let endpoint = format!("{scheme}://{}", ready["grpc"].as_str().unwrap());
+        // The local TLS fixture uses a self-signed server certificate.
+        let test_ca = cfg["tls"]["cert_file"]
+            .as_str()
+            .map(|path| Certificate::from_pem(std::fs::read(home.config().join(path)).unwrap()));
         Self {
             ready,
             endpoint,
+            test_ca,
             child,
             logs,
         }
@@ -79,13 +90,13 @@ impl Running {
     }
 
     pub async fn rpc(&self) -> GrpcClient {
-        grpc_client(
-            Channel::from_shared(self.endpoint.clone())
-                .unwrap()
-                .connect()
-                .await
-                .unwrap(),
-        )
+        let mut endpoint = Channel::from_shared(self.endpoint.clone()).unwrap();
+        if let Some(ca) = &self.test_ca {
+            endpoint = endpoint
+                .tls_config(ClientTlsConfig::new().ca_certificate(ca.clone()))
+                .unwrap();
+        }
+        grpc_client(endpoint.connect().await.unwrap())
     }
 
     pub async fn status(&self) -> GetProjectStatusResponse {
@@ -153,14 +164,29 @@ impl Running {
         .unwrap()
     }
 
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(self) {
+        self.shutdown_events().await;
+    }
+
+    pub async fn shutdown_events(mut self) -> Vec<Value> {
         self.signal(libc::SIGTERM);
         let status = timeout(Duration::from_secs(10), self.child.wait())
             .await
             .expect("Master shutdown")
             .unwrap();
         assert!(status.success(), "{status}");
-        self.event("Master stopped").await;
+        timeout(Duration::from_secs(10), async {
+            let mut events = vec![];
+            while let Some(event) = self.logs.recv().await {
+                if event["message"] == "Master stopped" {
+                    return events;
+                }
+                events.push(event);
+            }
+            panic!("missing Master stopped: {events:?}");
+        })
+        .await
+        .unwrap()
     }
 
     pub async fn crash(mut self) {

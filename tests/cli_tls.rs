@@ -1,0 +1,140 @@
+#[path = "common/cli.rs"]
+mod cli;
+#[cfg(unix)]
+#[path = "common/daemon.rs"]
+mod daemon;
+#[path = "common/master.rs"]
+mod master;
+#[path = "common/service.rs"]
+mod support;
+
+use master::Home;
+use serde_json::{Value, json};
+use std::fs;
+
+fn configure(home: &Home, settings: &mut Value) {
+    let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    fs::write(home.config().join("cert.pem"), pair.cert.pem()).unwrap();
+    fs::write(
+        home.config().join("key.pem"),
+        pair.signing_key.serialize_pem(),
+    )
+    .unwrap();
+    settings["tls"] = json!({"cert_file":"cert.pem","key_file":"key.pem"});
+}
+
+#[tokio::test]
+async fn remote_listeners_need_a_valid_matching_identity_before_recovery() {
+    let home = Home::new();
+    let mut cfg = home.settings();
+    cfg["grpc"] = json!("0.0.0.0:7331");
+    cli::failure(&mut home.command("master", &cfg), "loopback").await;
+    configure(&home, &mut cfg);
+    let check = cli::success(&mut home.command("check", &cfg)).await;
+    assert!(check.contains("0.0.0.0:7331 (TLS)"));
+    let path = home.config().join("key.pem");
+    let other = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    fs::write(&path, other.signing_key.serialize_pem()).unwrap();
+    for cmd in ["check", "master"] {
+        let error = cli::failure(&mut home.command(cmd, &cfg), "invalid gRPC TLS").await;
+        assert!(!error.contains("PRIVATE KEY"));
+    }
+    fs::write(&path, b"private-input-must-not-appear").unwrap();
+    let error = cli::failure(&mut home.command("check", &cfg), "invalid gRPC TLS").await;
+    assert!(!error.contains("private-input"));
+    fs::remove_file(&path).unwrap();
+    cli::failure(&mut home.command("master", &cfg), "tls.key_file").await;
+    cfg["tls"]["key_file"] = json!("");
+    cli::failure(&mut home.command("check", &cfg), "invalid tls.key_file").await;
+    cfg["tls"]["key_file"] = json!(".");
+    cli::failure(&mut home.command("check", &cfg), "regular tls.key_file").await;
+    cfg["tls"]["unexpected"] = json!("field");
+    cli::failure(&mut home.command("check", &cfg), "unknown field").await;
+    assert!(!home.state().exists());
+}
+
+#[tokio::test]
+async fn a_matching_key_does_not_make_an_expired_or_future_leaf_usable() {
+    use time::{Duration, OffsetDateTime};
+    let home = Home::new();
+    let mut cfg = home.settings();
+    configure(&home, &mut cfg);
+    let key = rcgen::KeyPair::generate().unwrap();
+    fs::write(home.config().join("key.pem"), key.serialize_pem()).unwrap();
+    let now = OffsetDateTime::now_utc();
+    for offset in [-2, 1] {
+        let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        params.not_before = now + Duration::days(offset);
+        params.not_after = params.not_before + Duration::days(1);
+        let cert = params.self_signed(&key).unwrap();
+        fs::write(home.config().join("cert.pem"), cert.pem()).unwrap();
+        for cmd in ["check", "master"] {
+            cli::failure(&mut home.command(cmd, &cfg), "expired or not yet valid").await;
+        }
+    }
+    assert!(!home.state().exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tls_master_serves_cli_and_slave_without_plaintext_fallback() {
+    let home = Home::new();
+    let mut cfg = daemon::config(&home);
+    configure(&home, &mut cfg);
+    let live = daemon::Running::start(&home, &cfg).await;
+    assert_eq!(live.ready["tls"], true);
+    let trusted = |user: &str| {
+        let mut cmd = live.cli(&home, user);
+        cmd.env("SWARMIT_CA_CERT", "conf/cert.pem");
+        cmd
+    };
+    let created = cli::json(trusted("owner").args(["task", "add", "--payload", "true"])).await;
+    let wrong = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    fs::write(home.root().join("wrong.pem"), wrong.cert.pem()).unwrap();
+    let err = cli::failure(
+        live.cli(&home, "member")
+            .args(["status", "--ca-cert", "wrong.pem"]),
+        "request",
+    )
+    .await;
+    assert!(!err.contains("test-member"));
+    let plaintext = live.endpoint.replacen("https:", "http:", 1);
+    cli::failure(
+        cli::client(home.root(), &plaintext, "member").arg("status"),
+        "request",
+    )
+    .await;
+    cli::failure(trusted("worker").arg("status"), "PermissionDenied").await;
+    let worker = daemon::process(r#"cat >/dev/null; echo '{"outcome":"SUCCESS","outputs":null}'"#);
+    fs::write(
+        home.root().join("worker.json"),
+        json!({"worker":worker}).to_string(),
+    )
+    .unwrap();
+    let done = cli::output(trusted("worker").args(["slave", "--config", "worker.json"])).await;
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    let status = cli::json(trusted("member").arg("status")).await;
+    assert_eq!(status["tasks"][0]["task_id"], created["task_id"]);
+    assert_eq!(status["tasks"][0]["status"], "DONE");
+    assert_eq!(status["project_complete"], true);
+    // An incomplete handshake must not serialize accepts or force shutdown.
+    let socket = tokio::net::TcpStream::connect(live.ready["grpc"].as_str().unwrap())
+        .await
+        .unwrap();
+    let concurrent = tokio::time::timeout(std::time::Duration::from_secs(5), live.status())
+        .await
+        .unwrap();
+    assert!(concurrent.project_complete);
+    let logs = live.shutdown_events().await;
+    assert!(
+        !logs
+            .iter()
+            .any(|e| e["message"] == "closing remaining gRPC streams"),
+        "{logs:?}"
+    );
+    drop(socket);
+}

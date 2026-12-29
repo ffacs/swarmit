@@ -12,6 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
+use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::Deserialize;
 use swarmit::{
     ConfigObject,
@@ -22,6 +23,7 @@ use swarmit::{
     store::{Artifact, LeasePolicy, Store},
 };
 use tokio_util::sync::CancellationToken;
+use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 use crate::cli::{connect::text, daemon};
 
@@ -40,6 +42,7 @@ pub(super) struct Config {
     pub shared: Option<PathBuf>,
     #[serde(default = "default_grpc")]
     pub grpc: SocketAddr,
+    pub tls: Option<ConfigObject<Tls>>,
     #[serde(default = "default_response")]
     pub response_bytes: u32,
     #[serde(default = "default_attachment")]
@@ -49,6 +52,39 @@ pub(super) struct Config {
     #[serde(default = "default_attempts")]
     pub max_attempts: u32,
     pub projects: Vec<ConfigObject<Project>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Tls {
+    cert_file: PathBuf,
+    key_file: PathBuf,
+}
+
+impl Tls {
+    fn server(&self, base: &Path) -> Result<Server> {
+        let cert_path = daemon::resolve(base, &self.cert_file).context("invalid tls.cert_file")?;
+        let key_path = daemon::resolve(base, &self.key_file).context("invalid tls.key_file")?;
+        let cert = read_operator_file(&cert_path, "tls.cert_file")?;
+        let key = read_operator_file(&key_path, "tls.key_file")?;
+        // Tonic checks the key pair. Also reject a server leaf outside its
+        // validity interval. Trust anchors and names depend on each client.
+        let der = CertificateDer::from_pem_slice(&cert)
+            .map_err(|_| anyhow!("invalid gRPC TLS certificate"))?;
+        let (rest, leaf) = x509_parser::parse_x509_certificate(&der)
+            .map_err(|_| anyhow!("invalid gRPC TLS certificate"))?;
+        ensure!(rest.is_empty(), "invalid gRPC TLS certificate");
+        ensure!(
+            leaf.validity().is_valid(),
+            "gRPC TLS certificate is expired or not yet valid"
+        );
+        let tls = ServerTlsConfig::new()
+            .identity(Identity::from_pem(cert, key))
+            .timeout(Duration::from_secs(10));
+        Server::builder()
+            .tls_config(tls)
+            .map_err(|_| anyhow!("invalid gRPC TLS certificate or private key"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -83,7 +119,7 @@ fn default_period() -> u64 {
 }
 
 impl MasterFile {
-    pub(super) fn load(self) -> Result<(Config, Authority)> {
+    pub(super) fn load(self) -> Result<(Config, Authority, Server)> {
         let (base, mut config) = daemon::load::<Config>(&self.config)?;
         config.validate_limits()?;
         config.state_dir =
@@ -122,13 +158,19 @@ impl MasterFile {
             );
         }
         let authority = Authority::new(ids, &read_access(&config.access_file)?)?;
-        Ok((config, authority))
+        // Construct the exact server we will use before binding a socket
+        // or recovering SQLite. No second PEM read or plaintext fallback.
+        let server = match &config.tls {
+            Some(ConfigObject(tls)) => tls.server(&base)?,
+            None => Server::builder(),
+        };
+        Ok((config, authority, server))
     }
 
     /// Exercise the same registration and revision checks on an isolated
     /// SQLite database. Never touch the live state, bind a port or run an agent.
     pub fn check(self) -> Result<()> {
-        let (config, _) = self.load()?;
+        let (config, _, _) = self.load()?;
         let seeds = config.seeds();
         let result = if let Some(root) = &config.shared {
             let shared = Shared::open(root).context("invalid shared directory")?;
@@ -148,10 +190,15 @@ impl MasterFile {
         let count: usize = seeds.values().map(Vec::len).sum();
         writeln!(
             io::stdout().lock(),
-            "Configuration valid  projects {}  artifacts {}  gRPC {}",
+            "Configuration valid  projects {}  artifacts {}  gRPC {} ({})",
             seeds.len(),
             count,
-            config.grpc
+            config.grpc,
+            if config.tls.is_some() {
+                "TLS"
+            } else {
+                "plaintext"
+            },
         )?;
         Ok(())
     }
@@ -186,7 +233,7 @@ fn validate_state_dir(path: &Path) -> Result<()> {
 impl Config {
     fn validate_limits(&self) -> Result<()> {
         ensure!(
-            self.grpc.ip().is_loopback(),
+            self.tls.is_some() || self.grpc.ip().is_loopback(),
             "plaintext gRPC requires a loopback address"
         );
         ensure!(
@@ -230,10 +277,14 @@ impl Config {
 }
 
 pub(super) fn read_access(path: &Path) -> Result<Vec<u8>> {
+    read_operator_file(path, "access_file")
+}
+
+fn read_operator_file(path: &Path, field: &str) -> Result<Vec<u8>> {
     const LIMIT: u64 = 16 * 1024 * 1024;
-    let meta = fs::metadata(path).context("cannot inspect access_file")?;
-    ensure!(meta.is_file(), "expected a regular access_file");
-    ensure!(meta.len() <= LIMIT, "access_file exceeds 16 MiB");
+    let meta = fs::metadata(path).with_context(|| format!("cannot inspect {field}"))?;
+    ensure!(meta.is_file(), "expected a regular {field}");
+    ensure!(meta.len() <= LIMIT, "{field} exceeds 16 MiB");
     let mut options = fs::File::options();
     options.read(true);
     #[cfg(unix)]
@@ -241,12 +292,14 @@ pub(super) fn read_access(path: &Path) -> Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
-    let file = options.open(path).context("cannot open access_file")?;
-    ensure!(file.metadata()?.is_file(), "expected a regular access_file");
+    let file = options
+        .open(path)
+        .with_context(|| format!("cannot open {field}"))?;
+    ensure!(file.metadata()?.is_file(), "expected a regular {field}");
     let mut bytes = Vec::new();
     file.take(LIMIT + 1)
         .read_to_end(&mut bytes)
-        .context("cannot read access_file")?;
-    ensure!(bytes.len() as u64 <= LIMIT, "access_file exceeds 16 MiB");
+        .with_context(|| format!("cannot read {field}"))?;
+    ensure!(bytes.len() as u64 <= LIMIT, "{field} exceeds 16 MiB");
     Ok(bytes)
 }

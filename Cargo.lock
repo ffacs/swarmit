@@ -1477,6 +1477,7 @@ dependencies = [
  "rcgen",
  "rusqlite",
  "rustix",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
@@ -1494,6 +1495,7 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.61.2",
+ "x509-parser",
 ]
 
 [[package]]
