@@ -52,6 +52,16 @@ CREATE VIEW IF NOT EXISTS current_requirements AS
     SELECT r.creation_order,r.submitter,v.* FROM requirements r JOIN requirement_versions v
       ON r.project_id=v.project_id AND r.requirement_id=v.requirement_id AND r.current_version=v.version;
 
+CREATE TABLE IF NOT EXISTS requirement_conflicts (
+    project_id TEXT NOT NULL REFERENCES projects,
+    versions TEXT NOT NULL CHECK(json_type(versions)='object'),
+    question TEXT NOT NULL,
+    superseded_at INTEGER,
+    PRIMARY KEY (project_id, versions, question)
+) STRICT;
+CREATE INDEX IF NOT EXISTS open_conflicts ON requirement_conflicts(project_id)
+    WHERE superseded_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS planning_errors (
     project_id TEXT NOT NULL,
     requirement_id TEXT NOT NULL,

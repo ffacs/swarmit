@@ -73,6 +73,9 @@ pub enum Claim<T = Assignment> {
         blockers: Vec<Blocker>,
         #[serde(default)]
         failed_requirements: Vec<PlanningBlocker>,
+        /// Slaves need the reason and affected versions, not the user's question.
+        #[serde(default)]
+        conflicting_requirements: Vec<BTreeMap<String, u64>>,
         retry_after_ms: u32,
     },
     Complete,
@@ -151,10 +154,12 @@ impl Store {
             Claim::Blocked {
                 blockers,
                 failed_requirements,
+                conflicting_requirements,
                 retry_after_ms,
             } => Ok(Claim::Blocked {
                 blockers,
                 failed_requirements,
+                conflicting_requirements,
                 retry_after_ms,
             }),
         }
@@ -352,6 +357,7 @@ fn empty_queue(db: &Connection, project: &str) -> Result<Claim<Binding>> {
     Ok(Claim::Blocked {
         blockers,
         failed_requirements,
+        conflicting_requirements: conflicts::blocked(db, project)?,
         retry_after_ms: 10_000,
     })
 }

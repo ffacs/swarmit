@@ -14,6 +14,7 @@ pub struct ProjectStatus {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Decision {
+    Conflict(Conflict),
     Planning {
         requirement_id: String,
         version: u64,
@@ -66,6 +67,7 @@ pub struct TaskStatus {
 pub(super) fn complete(db: &Connection, project: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM current_requirements WHERE project_id=?1 AND state<>'PLANNED')
+         AND NOT EXISTS(SELECT 1 FROM requirement_conflicts WHERE project_id=?1 AND superseded_at IS NULL)
          AND NOT EXISTS(SELECT 1 FROM maintenance_runs WHERE project_id=?1 AND result IS NULL)
          AND NOT EXISTS(SELECT 1 FROM tasks WHERE project_id=?1 AND status NOT IN ('DONE','DELETED','REPLACED'))",
         [project], |r|r.get(0),
@@ -96,7 +98,10 @@ impl Store {
             call.role == Role::Admin,
             History::Selected(selected),
         )?;
-        let mut pending_decisions = Vec::new();
+        let mut pending_decisions: Vec<_> = conflicts::pending(&db, call.project)?
+            .into_iter()
+            .map(Decision::Conflict)
+            .collect();
         for requirement in &requirements {
             if requirement.current.state == PlanningState::PlanFailed {
                 pending_decisions.push(Decision::Planning {

@@ -21,6 +21,7 @@ pub struct MaintenanceInput {
     pub project_id: String,
     pub graph: GraphView,
     pub requirements: Vec<RequirementStatus>,
+    pub pending_conflicts: Vec<Conflict>,
     pub task_history: Vec<TaskStatus>,
     pub executions: Vec<Execution>,
 }
@@ -46,6 +47,8 @@ pub struct MaintenanceProposal {
     pub relied_on: Vec<String>,
     #[serde(default)]
     pub requirements: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<ConflictReport>,
     #[serde(default)]
     pub artifacts: Vec<String>,
 }
@@ -108,6 +111,7 @@ impl Store {
             project_id: project.into(),
             graph: GraphView::capture(&tx, project)?,
             requirements,
+            pending_conflicts: conflicts::pending(&tx, project)?,
             task_history,
             executions,
         };
@@ -209,7 +213,8 @@ fn preconditions(
         "SELECT version,state,next_retry_at,last_error,failure_id
          FROM current_requirements WHERE project_id=?1 AND requirement_id=?2",
     )?;
-    for id in &proposal.requirements {
+    let conflict_ids = proposal.conflicts.iter().flat_map(|c| &c.requirement_ids);
+    for id in proposal.requirements.iter().chain(conflict_ids) {
         let expected = reviewed.get(id).ok_or(Rejection::MissingRequirement)?;
         let matches = lookup.query_row([project, id], |r| {
             Ok(r.get::<_, u64>(0)? == expected.version
@@ -310,6 +315,7 @@ fn stage(
 ) -> Result<(BTreeMap<String, String>, Option<Schedule>)> {
     preconditions(db, input, proposal)?;
     let project = &input.project_id;
+    conflicts::record(db, input, &proposal.conflicts)?;
     // Allocate all permanent IDs first so a new node may name a later
     // declaration as its prerequisite. Apply edits in proposal order.
     let mut mapping = BTreeMap::new();

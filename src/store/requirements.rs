@@ -110,6 +110,7 @@ impl Store {
                 if current != expected_version {
                     return Err(Rejection::StaleRequirement.into());
                 }
+                conflicts::supersede(db,call.project,id,current,now)?;
                 db.execute(
                     "UPDATE requirement_versions SET state='PENDING_PLAN', invocation_id=NULL
                      WHERE project_id=?1 AND requirement_id=?2 AND version=?3 AND state='PLANNING'",

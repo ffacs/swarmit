@@ -13,6 +13,7 @@ use thiserror::Error;
 use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 
 mod adoption;
+mod conflicts;
 mod delivery;
 mod failures;
 mod leases;
@@ -23,6 +24,7 @@ mod split;
 mod status;
 mod tasks;
 pub use adoption::{ArtifactView, GraphView, Plan, TaskView};
+pub use conflicts::{Conflict, ConflictReport};
 pub use delivery::{Delivered, Outcome};
 pub use failures::{FailedTask, Failure, TaskRetried};
 pub use leases::{
@@ -75,6 +77,8 @@ pub enum Rejection {
     MissingRequirement,
     #[error("the requirement has changed")]
     StaleRequirement,
+    #[error("a conflict needs a question and at least two distinct requirements")]
+    InvalidConflict,
     #[error("request ID reused with different content")]
     RequestConflict,
     #[error("expected one UTF-8 JSON payload")]
