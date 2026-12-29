@@ -1,3 +1,4 @@
+mod artifact;
 mod connect;
 mod daemon;
 mod logging;
@@ -20,6 +21,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Prepare local shared storage and print an artifact for the Master configuration.
+    #[command(subcommand)]
+    Artifact(artifact::Command),
     /// Submit and revise goals or restart failed planning.
     #[command(subcommand)]
     Requirement(requirement::Command),
@@ -37,6 +41,9 @@ enum Command {
 
 pub fn run() -> Result<std::process::ExitCode> {
     match Cli::parse().command {
+        Command::Artifact(command) => {
+            return tokio::runtime::Runtime::new()?.block_on(command.run());
+        }
         Command::Token(command) => command.run(),
         Command::Requirement(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
         Command::Slave(command) => return logging::run(command.run()),
