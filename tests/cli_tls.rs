@@ -8,20 +8,9 @@ mod master;
 #[path = "common/service.rs"]
 mod support;
 
-use master::Home;
-use serde_json::{Value, json};
+use master::{Home, configure_tls};
+use serde_json::json;
 use std::fs;
-
-fn configure(home: &Home, settings: &mut Value) {
-    let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    fs::write(home.config().join("cert.pem"), pair.cert.pem()).unwrap();
-    fs::write(
-        home.config().join("key.pem"),
-        pair.signing_key.serialize_pem(),
-    )
-    .unwrap();
-    settings["tls"] = json!({"cert_file":"cert.pem","key_file":"key.pem"});
-}
 
 #[tokio::test]
 async fn remote_listeners_need_a_valid_matching_identity_before_recovery() {
@@ -29,9 +18,31 @@ async fn remote_listeners_need_a_valid_matching_identity_before_recovery() {
     let mut cfg = home.settings();
     cfg["grpc"] = json!("0.0.0.0:7331");
     cli::failure(&mut home.command("master", &cfg), "loopback").await;
-    configure(&home, &mut cfg);
+    configure_tls(&home, &mut cfg);
     let check = cli::success(&mut home.command("check", &cfg)).await;
     assert!(check.contains("0.0.0.0:7331 (TLS)"));
+    let mut collision = cfg.clone();
+    collision["web"] = json!("127.0.0.1:7331");
+    for grpc in [
+        "0.0.0.0:7331",
+        "[::]:7331",
+        "[::ffff:127.0.0.1]:7331",
+        "[::ffff:0.0.0.0]:7331",
+    ] {
+        collision["grpc"] = json!(grpc);
+        cli::failure(&mut home.command("check", &collision), "distinct addresses").await;
+    }
+    collision["web"] = json!("[::1]:7331");
+    collision["grpc"] = json!("[::]:7331");
+    cli::failure(&mut home.command("check", &collision), "distinct addresses").await;
+    collision["grpc"] = json!("0.0.0.0:7331");
+    cli::success(&mut home.command("check", &collision)).await;
+    collision["web"] = json!("0.0.0.0:7330");
+    cli::failure(
+        &mut home.command("check", &collision),
+        "Web HTTP requires a loopback",
+    )
+    .await;
     let path = home.config().join("key.pem");
     let other = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     fs::write(&path, other.signing_key.serialize_pem()).unwrap();
@@ -58,7 +69,7 @@ async fn a_matching_key_does_not_make_an_expired_or_future_leaf_usable() {
     use time::{Duration, OffsetDateTime};
     let home = Home::new();
     let mut cfg = home.settings();
-    configure(&home, &mut cfg);
+    configure_tls(&home, &mut cfg);
     let key = rcgen::KeyPair::generate().unwrap();
     fs::write(home.config().join("key.pem"), key.serialize_pem()).unwrap();
     let now = OffsetDateTime::now_utc();
@@ -80,7 +91,7 @@ async fn a_matching_key_does_not_make_an_expired_or_future_leaf_usable() {
 async fn tls_master_serves_cli_and_slave_without_plaintext_fallback() {
     let home = Home::new();
     let mut cfg = daemon::config(&home);
-    configure(&home, &mut cfg);
+    configure_tls(&home, &mut cfg);
     let live = daemon::Running::start(&home, &cfg).await;
     assert_eq!(live.ready["tls"], true);
     let trusted = |user: &str| {

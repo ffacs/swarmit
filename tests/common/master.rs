@@ -54,3 +54,14 @@ impl Home {
         cmd
     }
 }
+
+pub fn configure_tls(home: &Home, settings: &mut Value) {
+    let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    fs::write(home.config().join("cert.pem"), pair.cert.pem()).unwrap();
+    fs::write(
+        home.config().join("key.pem"),
+        pair.signing_key.serialize_pem(),
+    )
+    .unwrap();
+    settings["tls"] = json!({"cert_file":"cert.pem","key_file":"key.pem"});
+}

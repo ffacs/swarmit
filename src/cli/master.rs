@@ -3,7 +3,7 @@ mod config;
 mod reload;
 mod state;
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use swarmit::{
@@ -18,7 +18,6 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
-use tonic::transport::Server;
 
 use super::daemon;
 pub use config::MasterFile;
@@ -48,10 +47,9 @@ impl MasterFile {
         let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
             .context("cannot register access reload signal")?;
         let (config, authority, server) = self.load()?;
-        let listener = TcpListener::bind(config.grpc)
-            .await
-            .context("cannot bind gRPC listener")?;
+        let (listener, http) = bind(config.grpc, config.web).await?;
         let address = listener.local_addr()?;
+        let web_address = http.as_ref().map(TcpListener::local_addr).transpose()?;
         let limit = ResponseLimit::new(config.response_bytes).context("invalid response size")?;
         let state = guard.insert(State::acquire(&config.state_dir)?);
         let signal = daemon::stop_signal().context("cannot register shutdown signals")?;
@@ -115,9 +113,19 @@ impl MasterFile {
             );
             supervise(&mut jobs, "Maintainer", &id, maintainer, &stop);
         }
-        let master = Master::new(Gateway::new(writer, authority)).with_response_limit(limit);
-        jobs.spawn(grpc(master, server, listener, stop.clone()));
-        tracing::info!(grpc = %address, tls=config.tls.is_some(), projects = count, "Master ready");
+        let gateway = Gateway::new(writer, authority);
+        if let Some(http) = http {
+            let app = swarmit::web::router_with_shutdown(gateway.clone(), limit, stop.clone());
+            let service =
+                axum::serve(http, app).with_graceful_shutdown(stop.clone().cancelled_owned());
+            jobs.spawn(frontend("Web", service, stop.clone()));
+        }
+        let master = Master::new(gateway).with_response_limit(limit);
+        let shutdown = stop.clone();
+        let service = async move { master.serve_grpc_with(server, listener, shutdown).await };
+        jobs.spawn(frontend("gRPC", service, stop.clone()));
+        tracing::info!(grpc = %address, tls=config.tls.is_some(),
+            web=web_address.map(tracing::field::display), projects = count, "Master ready");
 
         let mut result = tokio::select! {
             biased;
@@ -171,27 +179,54 @@ fn supervise(
     });
 }
 
-async fn grpc(
-    master: Master,
-    server: Server,
-    listener: TcpListener,
+/// Bind both sockets before touching durable state. Reserve a fixed port
+/// before letting the OS choose an ephemeral one for the other service.
+async fn bind(
+    grpc: SocketAddr,
+    web: Option<SocketAddr>,
+) -> Result<(TcpListener, Option<TcpListener>)> {
+    let bind_grpc = async {
+        TcpListener::bind(grpc)
+            .await
+            .context("cannot bind gRPC listener")
+    };
+    let bind_web = async {
+        match web {
+            Some(address) => TcpListener::bind(address)
+                .await
+                .map(Some)
+                .context("cannot bind Web listener"),
+            None => Ok(None),
+        }
+    };
+    if grpc.port() == 0 {
+        let http = bind_web.await?;
+        Ok((bind_grpc.await?, http))
+    } else {
+        Ok((bind_grpc.await?, bind_web.await?))
+    }
+}
+
+async fn frontend<E: std::error::Error + Send + Sync + 'static>(
+    name: &'static str,
+    service: impl IntoFuture<Output = std::result::Result<(), E>>,
     stop: CancellationToken,
 ) -> Result<()> {
-    let service = master.serve_grpc_with(server, listener, stop.clone());
+    let service = service.into_future();
     tokio::pin!(service);
     tokio::select! {
         result = &mut service => {
-            result.context("gRPC service stopped")?;
-            ensure!(stop.is_cancelled(), "gRPC service exited unexpectedly");
+            result.with_context(||format!("{name} service stopped"))?;
+            ensure!(stop.is_cancelled(), "{name} service exited unexpectedly");
             Ok(())
         },
         _ = stop.cancelled() => {
-            // An idle HTTP/2 stream must not keep the process alive.
+            // Idle streams or incomplete HTTP bodies must not prevent exit.
             // The writer still drains admitted transactions on shutdown.
             match timeout(Duration::from_secs(3), service).await {
-                Ok(result) => result.context("gRPC shutdown"),
+                Ok(result) => result.with_context(||format!("{name} shutdown")),
                 Err(_) => {
-                    tracing::warn!("closing remaining gRPC streams");
+                    tracing::warn!("closing remaining {name} streams");
                     Ok(())
                 }
             }

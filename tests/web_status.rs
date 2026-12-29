@@ -261,3 +261,44 @@ async fn outstanding_response_bytes_hold_capacity_until_released() {
     run(&app, read(), 200).await;
     thread.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn shutdown_stops_new_calls_and_aborts_incomplete_bodies_before_the_writer() {
+    use std::time::Duration;
+    use tokio::{sync::oneshot, time::timeout};
+    use tokio_util::sync::CancellationToken;
+    use tower::ServiceExt;
+
+    let (_, auth, writer, thread) = support::setup(|| Store::open(":memory:")).await;
+    let stop = CancellationToken::new();
+    let app = swarmit::web::router_with_shutdown(
+        Gateway::new(writer.clone(), auth.clone()),
+        ResponseLimit::new(4096).unwrap(),
+        stop.clone(),
+    );
+    let (arrived, waiting) = oneshot::channel();
+    let slow = Body::from_stream(futures_util::stream::once(async move {
+        arrived.send(()).unwrap();
+        std::future::pending::<std::io::Result<Bytes>>().await
+    }));
+    let held = tokio::spawn(app.clone().oneshot(raw("member", slow)));
+    waiting.await.unwrap();
+    stop.cancel();
+    let reply = timeout(Duration::from_secs(3), held)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.status(), 503);
+    run(&app, raw("unknown", ""), 503).await;
+    let op = json!({"method":"SubmitRequirement","goal":"late"});
+    assert_eq!(
+        call(&app, "member", "request", op, 503).await,
+        json!({"code":"UNAVAILABLE"})
+    );
+    assert_eq!(
+        status(&api(&auth, &writer), "owner").await["result"]["requirements"],
+        json!([])
+    );
+    thread.shutdown().await.unwrap();
+}

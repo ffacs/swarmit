@@ -21,6 +21,7 @@ async fn the_check_verifies_project_and_storage_without_opening_a_live_database(
         summary.contains("projects 1")
             && summary.contains("artifacts 0")
             && summary.contains("127.0.0.1:7331")
+            && summary.contains("Web http://127.0.0.1:7330")
     );
     assert!(!home.state().exists());
 
@@ -101,6 +102,9 @@ async fn network_storage_and_clock_settings_fail_fast() {
     for (key, value, message) in [
         ("grpc", json!("0.0.0.0:7331"), "loopback"),
         ("grpc", json!("[::]:7331"), "loopback"),
+        ("web", json!("0.0.0.0:7330"), "loopback"),
+        ("web", json!("[::]:7330"), "loopback"),
+        ("web", json!("127.0.0.1:7331"), "distinct addresses"),
         ("response_bytes", json!(1023), "response_bytes"),
         (
             "max_attachment_bytes",

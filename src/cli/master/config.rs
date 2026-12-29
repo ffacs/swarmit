@@ -42,6 +42,8 @@ pub(super) struct Config {
     pub shared: Option<PathBuf>,
     #[serde(default = "default_grpc")]
     pub grpc: SocketAddr,
+    #[serde(default = "default_web")]
+    pub web: Option<SocketAddr>,
     pub tls: Option<ConfigObject<Tls>>,
     #[serde(default = "default_response")]
     pub response_bytes: u32,
@@ -101,6 +103,9 @@ pub(super) struct Project {
 
 fn default_grpc() -> SocketAddr {
     (Ipv4Addr::LOCALHOST, 7331).into()
+}
+fn default_web() -> Option<SocketAddr> {
+    Some((Ipv4Addr::LOCALHOST, 7330).into())
 }
 fn default_response() -> u32 {
     DEFAULT_RESPONSE_BYTES.get()
@@ -190,7 +195,7 @@ impl MasterFile {
         let count: usize = seeds.values().map(Vec::len).sum();
         writeln!(
             io::stdout().lock(),
-            "Configuration valid  projects {}  artifacts {}  gRPC {} ({})",
+            "Configuration valid  projects {}  artifacts {}  gRPC {} ({})  Web {}",
             seeds.len(),
             count,
             config.grpc,
@@ -199,6 +204,9 @@ impl MasterFile {
             } else {
                 "plaintext"
             },
+            config
+                .web
+                .map_or_else(|| "disabled".into(), |addr| format!("http://{addr}")),
         )?;
         Ok(())
     }
@@ -236,6 +244,22 @@ impl Config {
             self.tls.is_some() || self.grpc.ip().is_loopback(),
             "plaintext gRPC requires a loopback address"
         );
+        if let Some(web) = self.web {
+            ensure!(
+                web.ip().is_loopback(),
+                "Web HTTP requires a loopback address"
+            );
+            // Keep configurations portable to dual-stack hosts. The IPv6
+            // wildcard may also occupy IPv4, including loopback. Normalize
+            // IPv4-mapped addresses before comparing individual interfaces.
+            let grpc = self.grpc.ip().to_canonical();
+            let overlapping =
+                web.ip() == grpc || (grpc.is_unspecified() && (grpc.is_ipv6() || web.is_ipv4()));
+            ensure!(
+                web.port() == 0 || web.port() != self.grpc.port() || !overlapping,
+                "Web and gRPC listeners must use distinct addresses"
+            );
+        }
         ensure!(
             ResponseLimit::new(self.response_bytes).is_some(),
             "response_bytes must be at least 1024"

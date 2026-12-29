@@ -16,6 +16,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     access::{Authorized, Credential, Gateway},
@@ -34,14 +35,26 @@ struct Api {
     gateway: Gateway,
     limit: usize,
     slots: Arc<Semaphore>,
+    stop: CancellationToken,
 }
 
 pub fn router(gateway: Gateway, limit: ResponseLimit) -> Router {
+    router_with_shutdown(gateway, limit, CancellationToken::new())
+}
+
+/// Stop admitting calls, including ones on previously accepted sockets.
+/// Already authorized operations can finish and return their receipts.
+pub fn router_with_shutdown(
+    gateway: Gateway,
+    limit: ResponseLimit,
+    stop: CancellationToken,
+) -> Router {
     Router::new()
         .route("/api", post(dispatch))
         .layer(middleware::map_response(no_cache))
         .with_state(Api {
             gateway,
+            stop,
             limit: limit.get() as usize,
             slots: Arc::new(Semaphore::new(8)),
         })
@@ -125,33 +138,43 @@ fn credential(headers: &HeaderMap) -> Result<Credential, Error> {
 }
 
 async fn dispatch(State(api): State<Api>, request: Request) -> Result<Response, Error> {
+    if api.stop.is_cancelled() {
+        return Err(Error::UNAVAILABLE);
+    }
     let token = credential(request.headers())?;
     api.gateway.authenticate_web(&token)?;
     let slot = api
         .slots
         .try_acquire_owned()
         .map_err(|_| Error::UNAVAILABLE)?;
-    let bytes = timeout(
+    let read = timeout(
         Duration::from_secs(30),
         to_bytes(request.into_body(), MAX_REQUEST_BYTES),
-    )
-    .await
-    .map_err(|_| Error::TIMEOUT)?
-    .map_err(|error| {
-        if std::error::Error::source(&error)
-            .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>())
-        {
-            Error::TOO_LARGE
-        } else {
-            Error::BAD_INPUT
-        }
-    })?;
+    );
+    let bytes = api
+        .stop
+        .run_until_cancelled(read)
+        .await
+        .ok_or(Error::UNAVAILABLE)?
+        .map_err(|_| Error::TIMEOUT)?
+        .map_err(|error| {
+            if std::error::Error::source(&error)
+                .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>())
+            {
+                Error::TOO_LARGE
+            } else {
+                Error::BAD_INPUT
+            }
+        })?;
     let (Object(call), slot) = tokio::task::spawn_blocking(move || {
         serde_json::from_slice::<Object<Call>>(&bytes).map(|call| (call, slot))
     })
     .await
     .map_err(|_| Error::UNAVAILABLE)?
     .map_err(|_| Error::BAD_INPUT)?;
+    if api.stop.is_cancelled() {
+        return Err(Error::UNAVAILABLE);
+    }
     let operation = call.operation.0;
     let auth =
         api.gateway
