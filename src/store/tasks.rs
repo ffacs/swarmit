@@ -31,6 +31,21 @@ pub struct TaskCreated {
     pub status: Status,
 }
 
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskDeleted {
+    pub task_id: String,
+    pub status: Status,
+}
+
+pub(super) fn bump_graph(db: &Connection, project: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO projects(project_id, graph_version) VALUES (?1,1)
+         ON CONFLICT(project_id) DO UPDATE SET graph_version=graph_version+1",
+        [project],
+    )?;
+    Ok(())
+}
+
 pub(super) fn valid_json(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes)
         .is_ok_and(|s| serde_json::from_str::<&serde_json::value::RawValue>(s).is_ok())
@@ -75,11 +90,7 @@ impl Store {
                 }
             }
             let id = uuid::Uuid::new_v4().to_string();
-            db.execute(
-                "INSERT INTO projects(project_id, graph_version) VALUES (?1,1)
-                 ON CONFLICT(project_id) DO UPDATE SET graph_version=graph_version+1",
-                [call.project],
-            )?;
+            bump_graph(db, call.project)?;
             let order = db.query_row(
                 "INSERT INTO tasks(project_id, task_id, payload, scope, status)
                  VALUES (?1,?2,?3,?4,'PENDING') RETURNING creation_order",
@@ -105,5 +116,68 @@ impl Store {
                 move |schedule: &mut Schedule| schedule.apply_add(id, order, &task.depends_on),
             ))
         })
+    }
+
+    /// Retain task history, original edges and any unfinished input bindings.
+    /// Only the active graph and queue lose the deleted node.
+    pub fn delete_task(
+        &mut self,
+        call: Call<'_>,
+        task: &str,
+        expected_node_version: Option<u64>,
+    ) -> Result<TaskDeleted> {
+        self.write(
+            call,
+            Role::Admin,
+            "DeleteTask",
+            &(task, expected_node_version),
+            |db, schedule, _| {
+                let schedule = schedule.ok_or(Rejection::MissingTask)?;
+                let node = schedule.node(task).ok_or(Rejection::MissingTask)?;
+                if let Some(expected) = expected_node_version {
+                    let version: u64 = db.query_row(
+                        "SELECT node_version FROM tasks WHERE project_id=?1 AND task_id=?2",
+                        [call.project, task],
+                        |r| r.get(0),
+                    )?;
+                    if version != expected {
+                        return Err(if node.status == Status::Failed {
+                            Rejection::StaleFailure
+                        } else {
+                            Rejection::StaleNode
+                        }
+                        .into());
+                    }
+                }
+                let mut blockers: Vec<_> = schedule.dependents(task).map(str::to_owned).collect();
+                blockers.sort_unstable();
+                if !matches!(node.status, Status::Pending | Status::Failed) {
+                    return Err(Rejection::NotDeletable {
+                        status: node.status,
+                        successors: blockers,
+                    }
+                    .into());
+                }
+                if !blockers.is_empty() {
+                    return Err(Rejection::HasDependents(blockers).into());
+                }
+                if node.status == Status::Failed && expected_node_version.is_none() {
+                    return Err(Rejection::StaleFailure.into());
+                }
+                db.execute(
+                    "UPDATE tasks SET status='DELETED',node_version=node_version+1
+                     WHERE project_id=?1 AND task_id=?2",
+                    [call.project, task],
+                )?;
+                bump_graph(db, call.project)?;
+                Ok((
+                    TaskDeleted {
+                        task_id: task.to_owned(),
+                        status: Status::Deleted,
+                    },
+                    move |schedule: &mut Schedule| schedule.apply_delete(task),
+                ))
+            },
+        )
     }
 }

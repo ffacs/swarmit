@@ -19,7 +19,7 @@ mod tasks;
 pub use delivery::{Delivered, Outcome};
 pub use failures::{FailedTask, Failure, TaskRetried};
 pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Renewal};
-pub use tasks::{Access, Grant, NewTask, TaskCreated};
+pub use tasks::{Access, Grant, NewTask, TaskCreated, TaskDeleted};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -72,6 +72,17 @@ pub enum Rejection {
     DuplicatePrerequisite(String),
     #[error("invalid artifact scope")]
     InvalidScope,
+    #[error("task does not exist in the active graph")]
+    MissingTask,
+    #[error("task version changed")]
+    StaleNode,
+    #[error("task still has direct successors: {0:?}")]
+    HasDependents(Vec<String>),
+    #[error("cannot delete a {status:?} task with successors {successors:?}")]
+    NotDeletable {
+        status: Status,
+        successors: Vec<String>,
+    },
     #[error("lease is no longer current")]
     LeaseLost,
 }

@@ -232,6 +232,26 @@ impl Schedule {
         self.nodes.insert(id, node);
     }
 
+    /// Retire an already validated leaf without satisfying any dependency.
+    pub(crate) fn apply_delete(&mut self, id: &str) {
+        let node = self.nodes.remove(id).expect("deleted task exists");
+        debug_assert!(self.dependents(id).next().is_none());
+        self.dependents.remove(id);
+        if node.is_ready() {
+            self.ready.retain(|Reverse((_, queued))| queued != id);
+        }
+        for prerequisite in node.dependencies {
+            let children = self
+                .dependents
+                .get_mut(&prerequisite)
+                .expect("edge is indexed");
+            children.retain(|child| child != id);
+            if children.is_empty() {
+                self.dependents.remove(&prerequisite);
+            }
+        }
+    }
+
     /// Publish a newly committed claim. A rolled-back claim needs no action.
     pub fn apply_claim(&mut self, id: &str) -> Result<(), ScheduleError> {
         let head = self.next_ready() == Some(id);
