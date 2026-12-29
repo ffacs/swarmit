@@ -21,6 +21,14 @@ pub(super) enum Operation {
         expected_requirement_version: Version,
         failure_id: String,
     },
+    AddTask {
+        depends_on: Vec<String>,
+        // Transport the editor's text verbatim, including whitespace
+        // and numbers beyond JavaScript's safe integer range.
+        payload_json: String,
+        #[serde(default, deserialize_with = "task_scope")]
+        scope: Vec<store::Grant>,
+    },
     ListFailedTasks {},
     RetryTask {
         task_id: String,
@@ -46,6 +54,7 @@ impl Operation {
             | Self::SubmitRequirement { .. }
             | Self::ReviseRequirement { .. } => Role::Member,
             Self::RetryPlanning { .. }
+            | Self::AddTask { .. }
             | Self::ListFailedTasks {}
             | Self::RetryTask { .. }
             | Self::DeleteTask { .. } => Role::Admin,
@@ -82,6 +91,18 @@ impl Operation {
                     .execute(move |s, c| s.retry_planning(c, &requirement_id, version, &failure_id))
                     .await
             }
+            Self::AddTask {
+                depends_on,
+                payload_json,
+                scope,
+            } => {
+                let task = store::NewTask {
+                    depends_on,
+                    payload: payload_json.into_bytes(),
+                    scope,
+                };
+                session.execute(move |s, c| s.add_task(c, &task)).await
+            }
             Self::ListFailedTasks {} => {
                 session
                     .execute(|s, c| s.list_failed_tasks(c).map(|tasks| FailureList { tasks }))
@@ -108,6 +129,11 @@ impl Operation {
             }
         }
     }
+}
+
+fn task_scope<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<store::Grant>, D::Error> {
+    let grants = Vec::<Object<store::Grant>>::deserialize(input)?;
+    Ok(grants.into_iter().map(|Object(g)| g).collect())
 }
 
 // An omitted precondition is valid for a pending leaf. An explicitly
