@@ -8,6 +8,7 @@ use crate::{rpc, service, store};
 mod assignment;
 mod delivery;
 mod download;
+mod execute;
 mod heartbeat;
 mod leases;
 mod prepare;
@@ -16,6 +17,7 @@ mod transfer;
 mod upload;
 mod workspace;
 pub use delivery::Submission;
+pub use execute::Runner;
 pub use heartbeat::Heartbeat;
 pub use leases::{Lease, Renewal};
 pub use prepare::Prepared;
@@ -52,6 +54,19 @@ pub enum Error {
     Rpc(#[source] Status),
     #[error("Slave background task stopped unexpectedly")]
     Stopped,
+}
+
+impl Error {
+    fn lost_authority(&self) -> bool {
+        match self {
+            Self::LeaseLost => true,
+            Self::Rpc(status) => matches!(
+                status.code(),
+                tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
+            ),
+            _ => false,
+        }
+    }
 }
 
 impl From<crate::artifact::Error> for Error {

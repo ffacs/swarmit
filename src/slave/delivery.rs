@@ -8,6 +8,7 @@ use store::{ArtifactChange, Assignment, Delivered, Outcome};
 
 /// The request, project and authenticated transport travel together. If a
 /// reply is lost, resend this value even if the lease has since ended.
+#[must_use = "send this submission to complete the attempt"]
 pub struct Submission {
     client: service::Client,
     body: rpc::DeliverTaskRequest,
