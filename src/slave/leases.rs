@@ -97,6 +97,8 @@ impl Remote {
         }
     }
 
+    /// One heartbeat transmission. The monitor owns the backoff so a
+    /// short remaining lifetime still leaves room for reconnection.
     pub async fn renew(
         &self,
         request_id: &str,
@@ -114,7 +116,7 @@ impl Remote {
         };
         let result = self
             .client
-            .unary_until(&request, Some(until), |mut stub, req| async move {
+            .unary_once(&request, Some(until), |mut stub, req| async move {
                 stub.renew_lease(req).await
             })
             .await;

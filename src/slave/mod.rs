@@ -7,8 +7,10 @@ use crate::{rpc, service, store};
 
 mod assignment;
 mod delivery;
+mod heartbeat;
 mod leases;
 pub use delivery::Submission;
+pub use heartbeat::Heartbeat;
 pub use leases::{Lease, Renewal};
 
 #[derive(Debug, Error)]
@@ -17,6 +19,8 @@ pub enum Error {
     MissingProject,
     #[error("the lease is no longer usable")]
     LeaseLost,
+    #[error("Slave operation cancelled")]
+    Cancelled,
     #[error("invalid Master response ({0})")]
     InvalidReply(&'static str),
     #[error("cannot prepare delivery ({0})")]

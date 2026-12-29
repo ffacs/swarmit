@@ -79,28 +79,12 @@ impl Client {
     ) -> Result<Reply<O>, Status> {
         let mut delays = RETRY_MS.into_iter();
         loop {
-            if deadline.is_some_and(|end| Instant::now() >= end) {
-                return Err(Status::deadline_exceeded("request deadline elapsed"));
-            }
-            let mut request = Request::new(body.clone());
-            let sent_at = Instant::now();
-            let timeout = sent_at + TIMEOUT;
-            let end = deadline.map_or(timeout, |limit| limit.min(timeout));
-            if end <= sent_at {
-                return Err(Status::deadline_exceeded("request deadline elapsed"));
-            }
-            request.set_timeout(end - sent_at);
-            let result = time::timeout_at(end, invoke(self.stub.clone(), request))
-                .await
-                .unwrap_or_else(|_| Err(Status::deadline_exceeded("Master request timed out")));
-            match result {
-                Ok(reply) => {
-                    return Ok(Reply {
-                        sent_at,
-                        body: reply.into_inner(),
-                    });
-                }
+            match self.unary_once(body, deadline, &mut invoke).await {
+                Ok(reply) => return Ok(reply),
                 Err(status) => {
+                    if deadline.is_some_and(|end| Instant::now() >= end) {
+                        return Err(status);
+                    }
                     let Some(base) = delays.next().filter(|_| retryable(&status)) else {
                         return Err(status);
                     };
@@ -113,5 +97,32 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// One bounded exchange for callers that own their own retry schedule.
+    pub(crate) async fn unary_once<I: Clone, O, F: Future<Output = Result<Response<O>, Status>>>(
+        &self,
+        body: &I,
+        deadline: Option<Instant>,
+        invoke: impl FnOnce(GrpcClient, Request<I>) -> F,
+    ) -> Result<Reply<O>, Status> {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(Status::deadline_exceeded("request deadline elapsed"));
+        }
+        let mut request = Request::new(body.clone());
+        let sent_at = Instant::now();
+        let timeout = sent_at + TIMEOUT;
+        let end = deadline.map_or(timeout, |limit| limit.min(timeout));
+        if end <= sent_at {
+            return Err(Status::deadline_exceeded("request deadline elapsed"));
+        }
+        request.set_timeout(end - sent_at);
+        let reply = time::timeout_at(end, invoke(self.stub.clone(), request))
+            .await
+            .map_err(|_| Status::deadline_exceeded("Master request timed out"))??;
+        Ok(Reply {
+            sent_at,
+            body: reply.into_inner(),
+        })
     }
 }
