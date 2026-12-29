@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, HashSet};
 use git2::{ObjectFormat, Oid, Repository, RepositoryInitOptions};
 
 use super::*;
-use crate::store::{Access, Grant, allows, valid_component, valid_path};
+use crate::store::{valid_component, valid_path};
 
 mod checkout;
 mod stage;
+mod verify;
 
 impl From<git2::Error> for Error {
     fn from(e: git2::Error) -> Self {
@@ -144,7 +145,8 @@ fn reference(id: Oid) -> String {
 
 fn retained(repo: &Repository, revision: &str) -> Result<Oid> {
     let id = oid(repo, revision)?;
-    if repo.refname_to_id(&reference(id))? != id {
+    let retained = repo.find_reference(&reference(id))?;
+    if retained.kind() != Some(git2::ReferenceType::Direct) || retained.target() != Some(id) {
         return Err(Error::InvalidRevision);
     }
     Ok(id)

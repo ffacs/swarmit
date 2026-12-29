@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     hex,
-    store::{Artifact, ArtifactChange, ArtifactKind, PinnedArtifact},
+    store::{Access, Artifact, ArtifactChange, ArtifactKind, Grant, PinnedArtifact, allows},
 };
 
 mod file;
@@ -55,6 +55,47 @@ impl Shared {
             return Err(Error::InvalidRevision);
         }
         Ok(Self { root })
+    }
+
+    /// Master-side check against the assignment, outside the project
+    /// writer. The caller must still check the lease and current write
+    /// bases when committing. Never resolve an arbitrary request URI.
+    pub fn verify_change(
+        &self,
+        project: &str,
+        pin: &PinnedArtifact,
+        scope: &[Grant],
+        change: &ArtifactChange,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        active(cancel)?;
+        if pin.id != change.id
+            || !scope
+                .iter()
+                .any(|g| g.id == pin.id && g.access == Access::Write)
+        {
+            return Err(Error::InvalidScope);
+        }
+        if pin.base_revision != change.base_revision
+            || Some(&change.result_revision) == pin.base_revision.as_ref()
+        {
+            return Err(Error::InvalidRevision);
+        }
+        match pin.kind {
+            ArtifactKind::File => {
+                if !change.paths.is_empty() || !allows(scope, &pin.id, Access::Write, None) {
+                    return Err(Error::InvalidScope);
+                }
+                self.verify_file(
+                    project,
+                    &pin.id,
+                    &change.result_revision,
+                    &change.uri,
+                    cancel,
+                )
+            }
+            ArtifactKind::Git => self.verify_git_change(project, pin, scope, change, cancel),
+        }
     }
 
     // Use distinct, fixed-length names even on case-insensitive filesystems.
