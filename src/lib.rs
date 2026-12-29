@@ -1,5 +1,6 @@
 //! Master-side building blocks for Swarmit.
 
+pub mod process;
 pub mod schedule;
 pub mod store;
 pub mod writer;
