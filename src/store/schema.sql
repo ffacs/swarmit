@@ -232,6 +232,30 @@ CREATE TABLE IF NOT EXISTS deliveries (
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS task_success ON deliveries(project_id, task_id) WHERE status='DONE';
 
+CREATE TABLE IF NOT EXISTS integrated_deliveries (
+    project_id TEXT NOT NULL,
+    delivery_id TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    PRIMARY KEY (project_id,delivery_id),
+    FOREIGN KEY (project_id,delivery_id) REFERENCES deliveries(project_id,delivery_id),
+    FOREIGN KEY (project_id,snapshot_id) REFERENCES integration_snapshots(project_id,snapshot_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS artifact_publications (
+    project_id TEXT NOT NULL,
+    delivery_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    base_revision TEXT,
+    result_revision TEXT NOT NULL,
+    uri TEXT NOT NULL,
+    paths BLOB NOT NULL,
+    PRIMARY KEY (project_id,delivery_id,artifact_id),
+    FOREIGN KEY (project_id,delivery_id) REFERENCES integrated_deliveries(project_id,delivery_id),
+    FOREIGN KEY (project_id,artifact_id) REFERENCES artifacts(project_id,artifact_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS published_revisions ON artifact_publications(project_id,artifact_id,result_revision);
+CREATE INDEX IF NOT EXISTS published_locations ON artifact_publications(project_id,artifact_id,uri);
+
 CREATE TABLE IF NOT EXISTS input_refs (
     project_id TEXT NOT NULL,
     consumer_id TEXT NOT NULL,

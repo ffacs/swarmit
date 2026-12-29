@@ -36,6 +36,8 @@ pub struct Execution {
     pub help_request: Option<String>,
     pub ended_at: Option<i64>,
     pub delivery_id: Option<String>,
+    pub snapshot_id: Option<String>,
+    pub integrated_revision: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -88,8 +90,10 @@ impl Store {
             status::records(&tx, project, true, status::History::All)?;
         let mut attempts = tx.prepare(
             "SELECT a.task_id,a.node_version,a.attempt_no,a.outcome,a.reason,a.help_request,
-                    a.ended_at,d.delivery_id
+                    a.ended_at,d.delivery_id,s.snapshot_id,i.snapshot_id
              FROM attempts a LEFT JOIN deliveries d USING(project_id,lease_id)
+             LEFT JOIN attempt_snapshots s USING(project_id,lease_id)
+             LEFT JOIN integrated_deliveries i ON i.project_id=a.project_id AND i.delivery_id=d.delivery_id
              WHERE a.project_id=?1 ORDER BY a.task_id,a.node_version",
         )?;
         let executions = attempts
@@ -103,6 +107,8 @@ impl Store {
                     help_request: r.get(5)?,
                     ended_at: r.get(6)?,
                     delivery_id: r.get(7)?,
+                    snapshot_id: r.get(8)?,
+                    integrated_revision: r.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;

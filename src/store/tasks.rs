@@ -60,15 +60,14 @@ pub(super) fn valid_json(bytes: &[u8]) -> bool {
         .is_ok_and(|s| serde_json::from_str::<&serde_json::value::RawValue>(s).is_ok())
 }
 
+pub(super) fn valid_path(path: &str) -> bool {
+    !path.contains(['\\', '\0']) && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
+
 pub(super) fn check_scope(db: &Connection, project: &str, grants: &[Grant]) -> Result<()> {
     let mut kinds = HashMap::new();
     for grant in grants {
-        if grant.id.trim().is_empty()
-            || grant.paths.iter().any(|path| {
-                path.contains(['\\', '\0'])
-                    || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-            })
-        {
+        if grant.id.trim().is_empty() || grant.paths.iter().any(|path| !valid_path(path)) {
             return Err(Rejection::InvalidScope.into());
         }
         if !kinds.contains_key(&grant.id) {
@@ -209,4 +208,25 @@ impl Store {
             },
         )
     }
+}
+
+/// A path grant includes that path and its descendants, with a component
+/// boundary. An empty path list means the whole artifact. Read and write
+/// permissions are independent and can each span several grants.
+pub(super) fn covers(scope: &[Grant], child: &Grant) -> bool {
+    let matching = scope
+        .iter()
+        .filter(|p| p.id == child.id && p.access == child.access);
+    if matching.clone().any(|grant| grant.paths.is_empty()) {
+        return true;
+    }
+    !child.paths.is_empty()
+        && child.paths.iter().all(|path| {
+            matching.clone().flat_map(|p| &p.paths).any(|prefix| {
+                path == prefix
+                    || path
+                        .strip_prefix(prefix)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
+        })
 }

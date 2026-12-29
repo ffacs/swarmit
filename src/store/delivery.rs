@@ -23,10 +23,28 @@ pub enum Outcome {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delivered {
+    #[serde(default)]
+    pub integrated_revision: Option<String>,
     pub delivery_id: String,
     pub status: Status,
     #[serde(default)]
     pub replacements: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryExtras {
+    pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactChange>,
+}
+
+// Preserve the exact fingerprint of existing two-field submissions.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Request<'a> {
+    Basic(&'a Binding, &'a Outcome),
+    Extended(&'a Binding, &'a Outcome, &'a DeliveryExtras),
 }
 
 enum Publication {
@@ -42,62 +60,40 @@ impl Store {
         binding: &Binding,
         outcome: &Outcome,
     ) -> Result<Delivered> {
+        self.deliver_with(call, binding, outcome, &DeliveryExtras::default())
+    }
+
+    pub fn deliver_with(
+        &mut self,
+        call: Call<'_>,
+        binding: &Binding,
+        outcome: &Outcome,
+        extras: &DeliveryExtras,
+    ) -> Result<Delivered> {
+        let request = if extras == &DeliveryExtras::default() {
+            Request::Basic(binding, outcome)
+        } else {
+            Request::Extended(binding, outcome, extras)
+        };
         let receipt = self.write(
             call,
             Role::Slave,
             "DeliverTask",
-            &(binding, outcome),
+            &request,
             |db, schedule, now| {
-                leases::live_expiry(db, call, binding, now)?;
-                let delivery_id = uuid::Uuid::new_v4().to_string();
-                let mut replacements = BTreeMap::new();
-                let (outputs, publication) = match outcome {
-                    Outcome::Success { outputs } => {
-                        if !tasks::valid_json(outputs) {
-                            return Err(Rejection::InvalidOutputs.into());
-                        }
-                        db.execute(
-                            "UPDATE attempts SET ended_at=?3, outcome='SUCCESS'
-                             WHERE project_id=?1 AND lease_id=?2",
-                            params![call.project, binding.lease_id, now],
-                        )?;
-                        db.execute(
-                            "UPDATE tasks SET status='DONE',node_version=node_version+1
-                             WHERE project_id=?1 AND task_id=?2",
-                            [call.project, &binding.task_id],
-                        )?;
-                        split::finish_branch(db, call.project, &binding.task_id)?;
-                        (Some(outputs), Publication::Success)
+                let (receipt, publication) =
+                    stage(db, schedule, call, binding, outcome, extras, now)?;
+                Ok((receipt, move |schedule: &mut Schedule| match publication {
+                    Publication::Success => {
+                        schedule
+                            .apply_success(&binding.task_id)
+                            .expect("committed task was running");
                     }
-                    Outcome::Failure { reason, help_request } => {
-                        let update = failures::report(db, call.project, binding, now, reason, help_request.as_deref())?;
-                        (None, Publication::Release(update))
+                    Publication::Release(update) => update.publish(call.project, schedule),
+                    Publication::Replace(children) => {
+                        schedule.apply_split(&binding.task_id, children)
                     }
-                    Outcome::Split { tasks } => {
-                        let (mapping, next) = split::replace(
-                            db, call.project, schedule.ok_or(Rejection::MissingTask)?, binding, tasks, now,
-                        )?;
-                        replacements = mapping;
-                        (None, Publication::Replace(next))
-                    }
-                };
-                let status = db.query_row(
-                    "INSERT INTO deliveries(project_id, delivery_id, task_id, lease_id, status, outputs)
-                     SELECT project_id,?2,task_id,?4,status,?5 FROM tasks WHERE project_id=?1 AND task_id=?3
-                     RETURNING status",
-                    params![call.project, delivery_id, binding.task_id, binding.lease_id, outputs],
-                    |r| r.get(0),
-                )?;
-                Ok((
-                    Delivered { delivery_id, status, replacements },
-                    move |schedule: &mut Schedule| match publication {
-                        Publication::Success => {
-                            schedule.apply_success(&binding.task_id).expect("committed task was running");
-                        }
-                        Publication::Release(update) => update.publish(call.project, schedule),
-                        Publication::Replace(children) => schedule.apply_split(&binding.task_id, children),
-                    },
-                ))
+                }))
             },
         )?;
         // The delivery and its receipt are already durable. Replaying after a
@@ -107,6 +103,109 @@ impl Store {
         }
         Ok(receipt)
     }
+}
+
+fn stage(
+    db: &Connection,
+    schedule: Option<&Schedule>,
+    call: Call<'_>,
+    binding: &Binding,
+    outcome: &Outcome,
+    extras: &DeliveryExtras,
+    now: i64,
+) -> Result<(Delivered, Publication)> {
+    let project = call.project;
+    leases::live_expiry(db, call, binding, now)?;
+    if !matches!(outcome, Outcome::Success { .. }) && !extras.artifacts.is_empty() {
+        return Err(Rejection::InvalidDelivery.into());
+    }
+    // Splits publish no artifacts. Unscoped attempts also retain a snapshot
+    // through their binding but need not echo an ID for a JSON-only result.
+    let (assigned, pins) = artifacts::pinned(db, project, &binding.lease_id)?;
+    let require_id = !pins.is_empty() && !matches!(outcome, Outcome::Split { .. });
+    if extras
+        .snapshot_id
+        .as_ref()
+        .map_or(require_id, |given| given != &assigned)
+    {
+        return Err(Rejection::WrongSnapshot.into());
+    }
+    let delivery_id = uuid::Uuid::new_v4().to_string();
+    let mut replacements = BTreeMap::new();
+    let mut integrated_revision = None;
+    let (outputs, publication) = match outcome {
+        Outcome::Success { outputs } => {
+            if !tasks::valid_json(outputs) {
+                return Err(Rejection::InvalidOutputs.into());
+            }
+            match integration::integrate(db, project, binding, &pins, extras)? {
+                integration::Integration::Conflict(reason) => {
+                    let update = failures::report(db, project, binding, now, &reason, None)?;
+                    (None, Publication::Release(update))
+                }
+                integration::Integration::Published(snapshot) => {
+                    db.execute(
+                        "UPDATE attempts SET ended_at=?3, outcome='SUCCESS'
+                         WHERE project_id=?1 AND lease_id=?2",
+                        params![project, binding.lease_id, now],
+                    )?;
+                    db.execute(
+                        "UPDATE tasks SET status='DONE',node_version=node_version+1
+                         WHERE project_id=?1 AND task_id=?2",
+                        [project, &binding.task_id],
+                    )?;
+                    split::finish_branch(db, project, &binding.task_id)?;
+                    integrated_revision = Some(snapshot);
+                    (Some(outputs), Publication::Success)
+                }
+            }
+        }
+        Outcome::Failure {
+            reason,
+            help_request,
+        } => {
+            let update =
+                failures::report(db, project, binding, now, reason, help_request.as_deref())?;
+            (None, Publication::Release(update))
+        }
+        Outcome::Split { tasks } => {
+            let (mapping, next) = split::replace(
+                db,
+                project,
+                schedule.ok_or(Rejection::MissingTask)?,
+                binding,
+                tasks,
+                now,
+            )?;
+            replacements = mapping;
+            (None, Publication::Replace(next))
+        }
+    };
+    let status = db.query_row(
+        "INSERT INTO deliveries(project_id, delivery_id, task_id, lease_id, status, outputs)
+         SELECT project_id,?2,task_id,?4,status,?5 FROM tasks WHERE project_id=?1 AND task_id=?3
+         RETURNING status",
+        params![
+            project,
+            delivery_id,
+            binding.task_id,
+            binding.lease_id,
+            outputs
+        ],
+        |r| r.get(0),
+    )?;
+    if let Some(snapshot) = &integrated_revision {
+        integration::record(db, project, &delivery_id, snapshot, &extras.artifacts)?;
+    }
+    Ok((
+        Delivered {
+            delivery_id,
+            status,
+            integrated_revision,
+            replacements,
+        },
+        publication,
+    ))
 }
 
 /// Bind in the claim transaction, preserving earlier bindings across retries.

@@ -28,27 +28,6 @@ pub(super) fn finish_branch(db: &Connection, project: &str, task: &str) -> Resul
     Ok(())
 }
 
-/// A path grant includes that path and its descendants, with a component
-/// boundary. An empty path list means the whole artifact. Read and write
-/// permissions are independent and can each span several grants.
-fn covers(scope: &[Grant], child: &Grant) -> bool {
-    let matching = scope
-        .iter()
-        .filter(|p| p.id == child.id && p.access == child.access);
-    if matching.clone().any(|grant| grant.paths.is_empty()) {
-        return true;
-    }
-    !child.paths.is_empty()
-        && child.paths.iter().all(|path| {
-            matching.clone().flat_map(|p| &p.paths).any(|prefix| {
-                path == prefix
-                    || path
-                        .strip_prefix(prefix)
-                        .is_some_and(|tail| tail.starts_with('/'))
-            })
-        })
-}
-
 /// Run inside the delivery savepoint after the current lease and its bound
 /// node version have been verified. Only the final graph may be published.
 pub(super) fn replace(
@@ -80,7 +59,7 @@ pub(super) fn replace(
             return Err(Rejection::InvalidLocalId(child.id.clone()).into());
         }
         tasks::validate(db, project, &child.task)?;
-        if child.task.scope.iter().any(|c| !covers(&scope, c)) {
+        if child.task.scope.iter().any(|c| !tasks::covers(&scope, c)) {
             return Err(Rejection::InvalidScope.into());
         }
         let (id, creation_order) = tasks::insert_node(db, project, &child.task)?;

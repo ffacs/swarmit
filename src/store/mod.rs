@@ -17,6 +17,7 @@ mod artifacts;
 mod conflicts;
 mod delivery;
 mod failures;
+mod integration;
 mod leases;
 mod maintenance;
 mod planning;
@@ -27,8 +28,9 @@ mod tasks;
 pub use adoption::{ArtifactView, GraphView, Plan, TaskView};
 pub use artifacts::{Artifact, ArtifactKind, PinnedArtifact};
 pub use conflicts::{Conflict, ConflictReport};
-pub use delivery::{Delivered, Outcome};
+pub use delivery::{Delivered, DeliveryExtras, Outcome};
 pub use failures::{FailedTask, Failure, TaskRetried};
+pub use integration::ArtifactChange;
 pub use leases::{
     Assignment, Binding, Blocker, Claim, LeasePolicy, PlanningBlockReason, PlanningBlocker, Renewal,
 };
@@ -101,6 +103,12 @@ pub enum Rejection {
     InvalidScope,
     #[error("invalid or conflicting initial artifact configuration")]
     InvalidArtifact,
+    #[error("delivery does not match the snapshot assigned to this lease")]
+    WrongSnapshot,
+    #[error("invalid artifact revision or location")]
+    InvalidRevision,
+    #[error("only success may publish outputs, attachments or revisions")]
+    InvalidDelivery,
     #[error("the replacement must contain at least one task")]
     EmptySplit,
     #[error("invalid or duplicate local task ID: {0}")]
