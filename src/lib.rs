@@ -12,6 +12,8 @@ pub mod slave;
 pub mod store;
 pub mod writer;
 
+pub use json::Object as ConfigObject;
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);

@@ -1,5 +1,8 @@
 mod connect;
+mod daemon;
+mod logging;
 mod requirement;
+mod slave;
 mod status;
 mod task;
 mod token;
@@ -20,6 +23,8 @@ enum Command {
     /// Submit and revise goals or restart failed planning.
     #[command(subcommand)]
     Requirement(requirement::Command),
+    /// Run one enrolled Slave until the project completes.
+    Slave(slave::Slave),
     /// Read live planning and task progress for one project.
     Status(status::Status),
     /// Review and administer project tasks.
@@ -30,13 +35,15 @@ enum Command {
     Token(token::Command),
 }
 
-pub fn run() -> Result<()> {
+pub fn run() -> Result<std::process::ExitCode> {
     match Cli::parse().command {
         Command::Token(command) => command.run(),
         Command::Requirement(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
+        Command::Slave(command) => return logging::run(command.run()),
         Command::Status(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
         Command::Task(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
-    }
+    }?;
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
 fn request_file(path: &std::path::Path, field: &str) -> Result<Vec<u8>> {

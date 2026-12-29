@@ -24,6 +24,7 @@ tokio-util = "0.7"
 tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
 tonic-prost = "0.14"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 

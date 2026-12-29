@@ -203,7 +203,7 @@ pub fn text(value: &str) -> Cow<'_, str> {
     Cow::Owned(line)
 }
 
-fn diagnostic(status: Status) -> anyhow::Error {
+pub(super) fn diagnostic(status: Status) -> anyhow::Error {
     if let Some(detail) = service::rejection(&status) {
         return anyhow!("{}  {}", text(&detail.code), text(status.message()));
     }
