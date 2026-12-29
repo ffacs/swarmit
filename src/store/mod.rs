@@ -31,6 +31,7 @@ mod status;
 mod tasks;
 pub use adoption::{ArtifactView, GraphView, Plan, TaskView};
 pub use artifacts::{Artifact, ArtifactKind, PinnedArtifact};
+pub(crate) use attachments::valid_name as valid_attachment_name;
 pub use attachments::{Attachment, Download, PreparedUpload, Upload, UploadHeader};
 pub use conflicts::{Conflict, ConflictReport};
 pub use delivery::{

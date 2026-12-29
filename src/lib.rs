@@ -8,6 +8,7 @@ pub mod process;
 pub mod runtime;
 pub mod schedule;
 pub mod service;
+pub mod slave;
 pub mod store;
 pub mod writer;
 

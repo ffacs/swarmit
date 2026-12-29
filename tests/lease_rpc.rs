@@ -1,4 +1,8 @@
 mod common;
+#[path = "common/grpc.rs"]
+mod grpc;
+#[path = "common/slave.rs"]
+mod slave_client;
 #[path = "common/service.rs"]
 mod support;
 use common::*;
@@ -407,6 +411,28 @@ async fn blocked_names_conflicting_versions_and_planning_budget_without_admin_de
     let Poll::Blocked(info) = claim_rpc(&server, "next", "after").await else {
         panic!()
     };
+    let live = grpc::Running::start(server).await;
+    let remote = slave_client::remote(&live, "next").await;
+    let store::Claim::Blocked {
+        blockers,
+        failed_requirements,
+        conflicting_requirements,
+        ..
+    } = remote.claim("after").await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(blockers.is_empty());
+    assert_eq!(
+        failed_requirements,
+        [store::PlanningBlocker {
+            requirement_id: failure.clone(),
+            version: 1,
+            reason: store::PlanningBlockReason::AttemptsExhausted,
+        }]
+    );
+    assert_eq!(conflicting_requirements, std::slice::from_ref(&ids));
+    live.close().await;
     assert_eq!(
         info.failed_requirements,
         [PlanningBlocker {

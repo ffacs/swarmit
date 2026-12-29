@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn scope(grants: &[rpc::Grant]) -> Result<Vec<store::Grant>, store::Rejection> {
+pub(crate) fn scope(grants: &[rpc::Grant]) -> Result<Vec<store::Grant>, store::Rejection> {
     grants
         .iter()
         .map(|g| {

@@ -1,0 +1,57 @@
+//! One enrolled Slave works in one project and holds at most one live lease.
+//! Only the Master interprets wall-clock time. All local timers are monotonic.
+use thiserror::Error;
+use tonic::Status;
+
+use crate::{rpc, service, store};
+
+mod assignment;
+mod leases;
+pub use leases::{Lease, Renewal};
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("a project ID is required")]
+    MissingProject,
+    #[error("the lease is no longer usable")]
+    LeaseLost,
+    #[error("invalid Master response ({0})")]
+    InvalidReply(&'static str),
+    #[error("Master request failed with {0}")]
+    Rpc(#[source] Status),
+    #[error("Slave background task stopped unexpectedly")]
+    Stopped,
+}
+
+impl From<Status> for Error {
+    fn from(status: Status) -> Self {
+        if service::rejection(&status).is_some_and(|r| r.code == store::Rejection::LeaseLost.code())
+        {
+            Self::LeaseLost
+        } else {
+            Self::Rpc(status)
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone)]
+pub struct Remote {
+    project: String,
+    client: service::Client,
+}
+
+impl Remote {
+    pub fn new(project: impl Into<String>, client: service::Client) -> Result<Self> {
+        let project = project.into();
+        if project.trim().is_empty() {
+            return Err(Error::MissingProject);
+        }
+        Ok(Self { project, client })
+    }
+
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+}

@@ -35,7 +35,7 @@ fn valid_key(key: &str) -> bool {
     uuid::Uuid::try_parse(key).is_ok_and(|id| id.to_string() == key)
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\\', '\0'])
 }
 

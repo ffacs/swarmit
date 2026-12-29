@@ -21,6 +21,7 @@ mod transport;
 
 pub use client::{Client, Reply, retryable};
 pub use error::rejection;
+pub(crate) use tasks::scope;
 pub use transport::{
     DEFAULT_RESPONSE_BYTES, GrpcClient, MAX_REQUEST_BYTES, ResponseLimit, grpc_client,
     grpc_client_with_limit,
