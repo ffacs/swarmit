@@ -133,6 +133,28 @@ CREATE TABLE IF NOT EXISTS artifacts (
     PRIMARY KEY (project_id, artifact_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS artifact_sources (
+    project_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('file','git')),
+    initial_revision TEXT,
+    initial_uri TEXT,
+    PRIMARY KEY (project_id,artifact_id),
+    FOREIGN KEY (project_id,artifact_id) REFERENCES artifacts(project_id,artifact_id)
+) STRICT;
+
+CREATE VIEW IF NOT EXISTS current_artifacts AS
+    SELECT a.*,s.kind FROM artifacts a JOIN artifact_sources s USING(project_id,artifact_id);
+
+CREATE TABLE IF NOT EXISTS integration_snapshots (
+    publication_order INTEGER PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects,
+    snapshot_id TEXT NOT NULL,
+    changes BLOB NOT NULL,
+    UNIQUE (project_id,snapshot_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS snapshot_head ON integration_snapshots(project_id,publication_order);
+
 CREATE VIEW IF NOT EXISTS current_edges AS
     SELECT e.project_id, e.task_id, e.depends_on FROM dependencies e
     JOIN tasks p ON p.project_id=e.project_id AND p.task_id=e.depends_on
@@ -170,6 +192,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS active_holder ON attempts(project_id, holder) 
 CREATE UNIQUE INDEX IF NOT EXISTS active_task ON attempts(project_id, task_id) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS expiring ON attempts(project_id, expires_at) WHERE ended_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS attempt_binding ON attempts(project_id, task_id, lease_id);
+
+CREATE TABLE IF NOT EXISTS attempt_snapshots (
+    project_id TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    artifacts BLOB NOT NULL,
+    PRIMARY KEY (project_id,lease_id),
+    FOREIGN KEY (project_id,lease_id) REFERENCES attempts(project_id,lease_id),
+    FOREIGN KEY (project_id,snapshot_id) REFERENCES integration_snapshots(project_id,snapshot_id)
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS task_retries (
     project_id TEXT NOT NULL,

@@ -208,14 +208,18 @@ fn rejected_request_stays_rejected_after_an_artifact_is_registered() {
         store.add_task(admin("first"), &scoped),
         Err(Error::Rejected(Rejection::InvalidScope))
     ));
-    drop(store);
-    Connection::open(file.path())
-        .unwrap()
-        .execute_batch(
-            "INSERT INTO projects(project_id) VALUES ('survey');
-         INSERT INTO artifacts(project_id,artifact_id) VALUES ('survey','responses');",
+    store
+        .configure_project(
+            "survey",
+            &[Artifact {
+                id: "responses".into(),
+                kind: ArtifactKind::Git,
+                revision: Some("A1".into()),
+                uri: Some("file:///shared/responses.git".into()),
+            }],
         )
         .unwrap();
+    drop(store);
     let mut store = Store::open(file.path()).unwrap();
     assert!(matches!(
         store.add_task(admin("first"), &scoped),

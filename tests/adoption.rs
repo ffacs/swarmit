@@ -246,11 +246,20 @@ fn read_only_artifact_inputs_constrain_only_the_referenced_revision() {
     let clock = Clock::default();
     let mut store = clock.open(&file);
     store.submit_requirement(admin("submit"), "Goal").unwrap();
+    store
+        .configure_project(
+            "survey",
+            &["data", "other"].map(|id| Artifact {
+                id: id.into(),
+                kind: ArtifactKind::File,
+                revision: None,
+                uri: None,
+            }),
+        )
+        .unwrap();
     drop(store);
     rusqlite::Connection::open(&file).unwrap().execute_batch(
-        "INSERT INTO artifacts(project_id,artifact_id) VALUES ('survey','data');
-         INSERT INTO artifacts(project_id,artifact_id) VALUES ('survey','other');
-         CREATE TRIGGER publish AFTER INSERT ON tasks BEGIN
+        "CREATE TRIGGER publish AFTER INSERT ON tasks BEGIN
             UPDATE artifacts SET revision=NEW.task_id WHERE artifact_id=CASE WHEN NEW.payload=x'31' THEN 'data' ELSE 'other' END;
          END;"
     ).unwrap();

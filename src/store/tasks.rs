@@ -60,8 +60,8 @@ pub(super) fn valid_json(bytes: &[u8]) -> bool {
         .is_ok_and(|s| serde_json::from_str::<&serde_json::value::RawValue>(s).is_ok())
 }
 
-fn check_scope(db: &Connection, project: &str, grants: &[Grant]) -> Result<()> {
-    let mut seen = HashSet::new();
+pub(super) fn check_scope(db: &Connection, project: &str, grants: &[Grant]) -> Result<()> {
+    let mut kinds = HashMap::new();
     for grant in grants {
         if grant.id.trim().is_empty()
             || grant.paths.iter().any(|path| {
@@ -71,13 +71,18 @@ fn check_scope(db: &Connection, project: &str, grants: &[Grant]) -> Result<()> {
         {
             return Err(Rejection::InvalidScope.into());
         }
-        if seen.insert(&grant.id)
-            && !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE project_id=?1 AND artifact_id=?2)",
-                [project, &grant.id],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
+        if !kinds.contains_key(&grant.id) {
+            let kind = db
+                .query_row(
+                    "SELECT kind FROM current_artifacts WHERE project_id=?1 AND artifact_id=?2",
+                    [project, &grant.id],
+                    |r| r.get::<_, ArtifactKind>(0),
+                )
+                .optional()?
+                .ok_or(Rejection::InvalidScope)?;
+            kinds.insert(&grant.id, kind);
+        }
+        if kinds[&grant.id] == ArtifactKind::File && !grant.paths.is_empty() {
             return Err(Rejection::InvalidScope.into());
         }
     }

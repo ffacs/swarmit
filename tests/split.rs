@@ -229,15 +229,18 @@ fn replacement_references_follow_nested_success_but_not_deletion() {
 #[test]
 fn children_cannot_widen_parent_path_or_access() {
     let file = tempfile::NamedTempFile::new().unwrap();
-    drop(Store::open(&file).unwrap());
-    rusqlite::Connection::open(&file)
-        .unwrap()
-        .execute_batch(
-            "INSERT INTO projects(project_id) VALUES ('survey');
-         INSERT INTO artifacts(project_id,artifact_id) VALUES ('survey','repo');",
+    let mut store = Store::open(&file).unwrap();
+    store
+        .configure_project(
+            "survey",
+            &[Artifact {
+                id: "repo".into(),
+                kind: ArtifactKind::Git,
+                revision: Some("A1".into()),
+                uri: Some("file:///shared/repo.git".into()),
+            }],
         )
         .unwrap();
-    let mut store = Store::open(&file).unwrap();
     let scoped = |access, paths: Vec<&str>| {
         let mut c = child("x", &[]);
         c.task.scope.push(Grant {

@@ -1,7 +1,7 @@
 //! Synchronous Master state, owned by a single writer. Only the authenticated
 //! service constructs calls. The writer rechecks permissions even on replay.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +13,7 @@ use thiserror::Error;
 use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 
 mod adoption;
+mod artifacts;
 mod conflicts;
 mod delivery;
 mod failures;
@@ -24,6 +25,7 @@ mod split;
 mod status;
 mod tasks;
 pub use adoption::{ArtifactView, GraphView, Plan, TaskView};
+pub use artifacts::{Artifact, ArtifactKind, PinnedArtifact};
 pub use conflicts::{Conflict, ConflictReport};
 pub use delivery::{Delivered, Outcome};
 pub use failures::{FailedTask, Failure, TaskRetried};
@@ -97,6 +99,8 @@ pub enum Rejection {
     DuplicatePrerequisite(String),
     #[error("invalid artifact scope")]
     InvalidScope,
+    #[error("invalid or conflicting initial artifact configuration")]
+    InvalidArtifact,
     #[error("the replacement must contain at least one task")]
     EmptySplit,
     #[error("invalid or duplicate local task ID: {0}")]
@@ -134,6 +138,10 @@ pub enum Error {
     Forbidden,
     #[error("missing project, caller or request ID")]
     InvalidIdentity,
+    #[error("missing snapshot for an active lease")]
+    MissingSnapshot,
+    #[error("provide the original file or Git configuration for {project}/{id} before recovery")]
+    MissingSource { project: String, id: String },
     #[error(transparent)]
     Rejected(#[from] Rejection),
     #[error(transparent)]
@@ -157,7 +165,17 @@ pub struct Store {
 impl Store {
     /// Own the database exclusively for the lifetime of its in-memory indexes.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_clock(path, LeasePolicy::default(), || {
+        Self::open_configured(path, LeasePolicy::default(), &BTreeMap::new())
+    }
+
+    /// Configure trusted project sources before attempting recovery. This
+    /// also supplies the missing artifact kind when upgrading an older DB.
+    pub fn open_configured(
+        path: impl AsRef<Path>,
+        policy: LeasePolicy,
+        projects: &BTreeMap<String, Vec<Artifact>>,
+    ) -> Result<Self> {
+        Self::open_inner(path, policy, projects, || {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -171,12 +189,25 @@ impl Store {
         policy: LeasePolicy,
         clock: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::open_inner(path, policy, &BTreeMap::new(), clock)
+    }
+
+    fn open_inner(
+        path: impl AsRef<Path>,
+        policy: LeasePolicy,
+        projects: &BTreeMap<String, Vec<Artifact>>,
+        clock: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Result<Self> {
         if policy.duration_ms <= 0 || policy.max_attempts == 0 {
             return Err(Error::InvalidPolicy);
         }
         let mut db = Connection::open(path)?;
         db.execute_batch(include_str!("schema.sql"))?;
         let tx = db.transaction()?;
+        let legacy = tx.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? == 0;
+        for (project, seeds) in projects {
+            artifacts::register(&tx, project, seeds, legacy)?;
+        }
         let observed_at = observe_time(&tx, clock())?;
         // PLANNED and its adoption record commit together. Any invocation
         // still marked PLANNING was interrupted and has no adopted result.
@@ -195,7 +226,11 @@ impl Store {
         let mut expired = Vec::new();
         for project in projects {
             expired.push((project.clone(), leases::expire(&tx, &project, observed_at)?));
+            artifacts::recover(&tx, &project, legacy)?;
             schedules.insert(project.clone(), load_schedule(&tx, &project)?);
+        }
+        if legacy {
+            tx.pragma_update(None, "user_version", 1)?;
         }
         tx.commit()?;
         for (project, updates) in expired {

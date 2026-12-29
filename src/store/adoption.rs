@@ -23,6 +23,7 @@ pub struct TaskView {
 
 #[derive(Debug, Serialize)]
 pub struct ArtifactView {
+    pub kind: ArtifactKind,
     pub revision: Option<String>,
     pub uri: Option<String>,
 }
@@ -82,11 +83,14 @@ impl GraphView {
                 .push(r.get(1)?);
         }
         let artifacts = db
-            .prepare("SELECT artifact_id,revision,uri FROM artifacts WHERE project_id=?1")?
+            .prepare(
+                "SELECT artifact_id,revision,uri,kind FROM current_artifacts WHERE project_id=?1",
+            )?
             .query_map([project], |r| {
                 Ok((
                     r.get(0)?,
                     ArtifactView {
+                        kind: r.get(3)?,
                         revision: r.get(1)?,
                         uri: r.get(2)?,
                     },

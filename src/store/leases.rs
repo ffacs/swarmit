@@ -27,6 +27,8 @@ pub struct Binding {
 pub struct Assignment {
     pub binding: Binding,
     pub expires_at: i64,
+    pub snapshot_id: String,
+    pub artifacts: Vec<PinnedArtifact>,
     pub payload: Vec<u8>,
     pub inputs: BTreeMap<String, Vec<u8>>,
     pub scope: Vec<Grant>,
@@ -172,7 +174,11 @@ impl Store {
             [call.project, &binding.task_id],
             |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
         )?;
+        let (snapshot_id, artifacts) =
+            artifacts::pinned(&self.db, call.project, &binding.lease_id)?;
         Ok(Assignment {
+            snapshot_id,
+            artifacts,
             last_failure: failures::last_failure(&self.db, call.project, &binding.task_id)?,
             guidance: failures::guidance(&self.db, call.project, &binding.task_id)?,
             inputs: delivery::current_inputs(&self.db, call.project, &binding.task_id)?,
@@ -263,6 +269,7 @@ fn start_attempt(
         params![call.project, task, lease_id, call.caller, version, expires_at, limit, used+1],
     )?;
     delivery::bind_inputs(db, call.project, task)?;
+    artifacts::pin(db, call.project, task, &lease_id)?;
     Ok(Binding {
         task_id: task.to_owned(),
         lease_id,
