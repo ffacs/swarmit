@@ -16,3 +16,8 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// Versioned gRPC messages, client and server generated from the shared contract.
+pub mod rpc {
+    tonic::include_proto!("swarmit.v1");
+}

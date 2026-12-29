@@ -1,0 +1,12 @@
+use std::{env, io, path::PathBuf};
+
+fn main() -> io::Result<()> {
+    println!("cargo:rerun-if-changed=proto/swarmit.proto");
+    println!("cargo:rerun-if-env-changed=PROTOC");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo build directory"));
+    tonic_prost_build::configure()
+        .btree_map(".")
+        .boxed(".swarmit.v1.ClaimTaskResponse.result.assigned")
+        .file_descriptor_set_path(out.join("swarmit.bin"))
+        .compile_protos(&["proto/swarmit.proto"], &["proto"])
+}

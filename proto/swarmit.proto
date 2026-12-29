@@ -1,0 +1,414 @@
+syntax = "proto3";
+
+package swarmit.v1;
+
+// Authenticate via gRPC metadata. The Master derives the caller and role.
+// All instants are UTC milliseconds since the Unix epoch. Retry a logical
+// operation with its original request_id. New polls and heartbeats need new IDs.
+service MasterService {
+  rpc SubmitRequirement(SubmitRequirementRequest) returns (SubmitRequirementResponse);
+  rpc ReviseRequirement(ReviseRequirementRequest) returns (ReviseRequirementResponse);
+  rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
+  rpc RetryPlanning(RetryPlanningRequest) returns (RetryPlanningResponse);
+  rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
+  rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
+  rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
+  rpc RetryTask(RetryTaskRequest) returns (RetryTaskResponse);
+  rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
+  rpc DeliverTask(DeliverTaskRequest) returns (DeliverTaskResponse);
+  rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
+  rpc UploadAttachment(stream UploadAttachmentRequest) returns (Attachment);
+  rpc DownloadAttachment(DownloadAttachmentRequest) returns (stream AttachmentChunk);
+}
+
+// A deterministic business rejection includes this Protobuf message in
+// the custom binary gRPC trailing metadata field swarmit-rejection-bin.
+// The code is stable across retries, independent of the human-readable text.
+message Rejection {
+  string code = 1;
+  repeated string related_task_ids = 2;
+  optional TaskState task_state = 3;
+}
+
+enum PlanningState {
+  PLANNING_STATE_UNSPECIFIED = 0;
+  PENDING_PLAN = 1;
+  PLANNING = 2;
+  PLAN_FAILED = 3;
+  PLANNED = 4;
+}
+
+enum TaskState {
+  TASK_STATE_UNSPECIFIED = 0;
+  PENDING = 1;
+  RUNNING = 2;
+  DONE = 3;
+  FAILED = 4;
+  REPLACED = 5;
+  DELETED = 6;
+}
+
+message SubmitRequirementRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string goal = 3;
+}
+
+message SubmitRequirementResponse {
+  string requirement_id = 1;
+  uint64 requirement_version = 2;
+  PlanningState state = 3;
+}
+
+message ReviseRequirementRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string requirement_id = 3;
+  uint64 expected_requirement_version = 4;
+  string goal = 5;
+}
+
+message ReviseRequirementResponse {
+  string requirement_id = 1;
+  uint64 requirement_version = 2;
+  PlanningState state = 3;
+}
+
+message RetryPlanningRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string requirement_id = 3;
+  uint64 expected_requirement_version = 4;
+  string failure_id = 5;
+}
+
+message RetryPlanningResponse {
+  string requirement_id = 1;
+  uint64 requirement_version = 2;
+  PlanningState state = 3;
+}
+
+message GetProjectStatusRequest {
+  string project_id = 1;
+  string request_id = 2;
+  optional string requirement_id = 3;
+}
+
+message GetProjectStatusResponse {
+  string project_id = 1;
+  int64 observed_at = 2;
+  uint64 graph_version = 3;
+  bool project_complete = 4;
+  repeated Decision pending_decisions = 5;
+  repeated RequirementStatus requirements = 6;
+  repeated TaskStatus tasks = 7;
+}
+
+message RequirementStatus {
+  string requirement_id = 1;
+  string submitter = 2;
+  Revision current = 3;
+  repeated Revision history = 4;
+}
+
+message Revision {
+  uint64 version = 1;
+  string goal = 2;
+  string author = 3;
+  int64 created_at = 4;
+  PlanningState state = 5;
+  optional int64 next_retry_at = 6;
+  // Administrator only.
+  optional string last_error = 7;
+  optional string failure_id = 8;
+  repeated string task_ids = 9;
+  repeated string active_task_ids = 10;
+}
+
+message TaskStatus {
+  string task_id = 1;
+  uint64 node_version = 2;
+  TaskState status = 3;
+  repeated string depends_on = 4;
+  repeated string unfinished = 5;
+  map<string, string> replacements = 6;
+  bool needs_answer = 7;
+}
+
+message Decision {
+  oneof kind {
+    Conflict conflict = 1;
+    PlanningDecision planning = 2;
+    TaskDecision task = 3;
+  }
+}
+
+message Conflict {
+  map<string, uint64> versions = 1;
+  string question = 2;
+}
+
+message PlanningDecision {
+  string requirement_id = 1;
+  uint64 version = 2;
+}
+
+message TaskDecision {
+  string task_id = 1;
+  bool needs_answer = 2;
+}
+
+enum Access {
+  ACCESS_UNSPECIFIED = 0;
+  READ = 1;
+  WRITE = 2;
+}
+
+message Grant {
+  string id = 1;
+  Access access = 2;
+  repeated string paths = 3;
+}
+
+// Task data is exactly one UTF-8 JSON value. Explicit null is the four
+// bytes "null". Empty bytes and a missing payload are invalid.
+message AddTaskRequest {
+  string project_id = 1;
+  string request_id = 2;
+  repeated string depends_on = 3;
+  optional bytes payload = 4;
+  repeated Grant scope = 5;
+}
+
+message AddTaskResponse {
+  string task_id = 1;
+  TaskState status = 2;
+}
+
+message DeleteTaskRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+  optional uint64 expected_node_version = 4;
+}
+
+message DeleteTaskResponse {
+  string task_id = 1;
+  TaskState status = 2;
+}
+
+message ListFailedTasksRequest {
+  string project_id = 1;
+  string request_id = 2;
+}
+
+message ListFailedTasksResponse {
+  repeated FailedTask tasks = 1;
+}
+
+message Failure {
+  string reason = 1;
+  optional string help_request = 2;
+}
+
+message FailedTask {
+  string task_id = 1;
+  uint64 node_version = 2;
+  uint32 attempts_used = 3;
+  uint32 attempts_allowed = 4;
+  int64 failed_at = 5;
+  Failure failure = 6;
+  optional string guidance = 7;
+  repeated string successors = 8;
+}
+
+message RetryTaskRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+  uint64 expected_node_version = 4;
+  optional string guidance = 5;
+}
+
+message RetryTaskResponse {
+  string task_id = 1;
+  uint64 node_version = 2;
+  TaskState status = 3;
+}
+
+message ClaimTaskRequest {
+  string project_id = 1;
+  string request_id = 2;
+}
+
+message ClaimTaskResponse {
+  oneof result {
+    Assignment assigned = 1;
+    Wait wait = 2;
+    Blocked blocked = 3;
+    Complete complete = 4;
+  }
+}
+
+message Assignment {
+  string project_id = 1;
+  string task_id = 2;
+  string lease_id = 3;
+  int64 expires_at = 4;
+  string snapshot_id = 5;
+  bytes payload = 6;
+  map<string, bytes> inputs = 7;
+  map<string, AttachmentList> input_attachments = 8;
+  repeated Grant scope = 9;
+  repeated PinnedArtifact artifacts = 10;
+  Failure last_failure = 11;
+  optional string guidance = 12;
+}
+
+enum ArtifactKind {
+  ARTIFACT_KIND_UNSPECIFIED = 0;
+  FILE = 1;
+  GIT = 2;
+}
+
+message PinnedArtifact {
+  string id = 1;
+  ArtifactKind kind = 2;
+  optional string base_revision = 3;
+  optional string uri = 4;
+}
+
+message Wait {
+  uint32 retry_after_ms = 1;
+}
+
+message Complete {}
+
+message Blocked {
+  repeated Blocker blockers = 1;
+  repeated PlanningBlocker failed_requirements = 2;
+  repeated ConflictVersions conflicting_requirements = 3;
+  uint32 retry_after_ms = 4;
+}
+
+message Blocker {
+  string task_id = 1;
+  string reason = 2;
+}
+
+enum PlanningBlockReason {
+  PLANNING_BLOCK_REASON_UNSPECIFIED = 0;
+  ATTEMPTS_EXHAUSTED = 1;
+  CONSECUTIVE_CONFLICTS = 2;
+}
+
+message PlanningBlocker {
+  string requirement_id = 1;
+  uint64 version = 2;
+  PlanningBlockReason reason = 3;
+}
+
+message ConflictVersions {
+  map<string, uint64> versions = 1;
+}
+
+message RenewLeaseRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+  string lease_id = 4;
+}
+
+message RenewLeaseResponse {
+  string lease_id = 1;
+  int64 expires_at = 2;
+}
+
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  SUCCESS = 1;
+  FAILURE = 2;
+  SPLIT = 3;
+}
+
+// Preserve presence and all supplied fields for validation and replay.
+// A oneof for these fields would silently discard conflicting outcomes.
+message DeliverTaskRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+  string lease_id = 4;
+  Outcome outcome = 5;
+  optional string snapshot_id = 6;
+  optional bytes outputs = 7;
+  repeated string attachment_ids = 8;
+  repeated ArtifactChange artifacts = 9;
+  optional string reason = 10;
+  optional string help_request = 11;
+  repeated ProposedTask tasks = 12;
+}
+
+message ProposedTask {
+  string id = 1;
+  repeated string depends_on = 2;
+  optional bytes payload = 3;
+  repeated Grant scope = 4;
+}
+
+message ArtifactChange {
+  string id = 1;
+  optional string base_revision = 2;
+  string result_revision = 3;
+  string uri = 4;
+  repeated string paths = 5;
+}
+
+message DeliverTaskResponse {
+  string delivery_id = 1;
+  TaskState status = 2;
+  // Published integration snapshot ID after SUCCESS, including an unchanged
+  // snapshot. Individual artifact revisions are reported in ArtifactChange.
+  optional string integrated_revision = 3;
+  map<string, string> replacements = 4;
+}
+
+// One header followed by ordered chunks. No bytes are embedded in receipts.
+message UploadAttachmentRequest {
+  oneof part {
+    UploadHeader header = 1;
+    bytes chunk = 2;
+  }
+}
+
+message UploadHeader {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+  string lease_id = 4;
+  string name = 5;
+  uint64 size_bytes = 6;
+  string sha256 = 7;
+}
+
+message Attachment {
+  string attachment_id = 1;
+  string name = 2;
+  uint64 size_bytes = 3;
+  string sha256 = 4;
+}
+
+message AttachmentList {
+  repeated Attachment attachments = 1;
+}
+
+message DownloadAttachmentRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+  string lease_id = 4;
+  string attachment_id = 5;
+}
+
+message AttachmentChunk {
+  bytes data = 1;
+}
