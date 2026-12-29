@@ -16,8 +16,13 @@ mod leases;
 mod requirements;
 mod tasks;
 mod transfer;
+mod transport;
 
 pub use error::rejection;
+pub use transport::{
+    DEFAULT_RESPONSE_BYTES, GrpcClient, MAX_REQUEST_BYTES, ResponseLimit, grpc_client,
+    grpc_client_with_limit,
+};
 
 #[derive(Clone)]
 pub struct Master {
@@ -25,6 +30,7 @@ pub struct Master {
     verification: Arc<Semaphore>,
     uploads: Arc<Semaphore>,
     reads: Arc<Semaphore>,
+    response_limit: usize,
 }
 
 fn credential(metadata: &MetadataMap) -> Result<Credential, AccessError> {
@@ -58,6 +64,7 @@ impl Master {
             verification: Arc::new(Semaphore::new(limit.get().into())),
             uploads: Arc::new(Semaphore::new(64)),
             reads: Arc::new(Semaphore::new(64)),
+            response_limit: DEFAULT_RESPONSE_BYTES.get() as usize,
         }
     }
 

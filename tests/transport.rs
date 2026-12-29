@@ -1,0 +1,663 @@
+mod common;
+#[path = "common/grpc.rs"]
+mod grpc;
+#[path = "common/stream.rs"]
+mod stream;
+#[path = "common/service.rs"]
+mod support;
+
+use grpc::*;
+use support::*;
+use swarmit::{
+    rpc::{claim_task_response::Result as Poll, *},
+    service::rejection,
+    store::Store,
+};
+use tonic::Code;
+
+fn project() -> String {
+    "survey".into()
+}
+
+#[tokio::test]
+async fn requirement_history_authentication_and_refusal_metadata_cross_http2() {
+    let (server, authority, _, thread) = setup(|| Store::open(":memory:")).await;
+    let mut live = Running::start(server).await;
+    let client = &mut live.client;
+    let body = SubmitRequirementRequest {
+        project_id: project(),
+        request_id: "new".into(),
+        goal: "Translate".into(),
+    };
+    assert_eq!(
+        client
+            .submit_requirement(body.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unauthenticated
+    );
+    let accepted = client
+        .submit_requirement(request("member", body.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(accepted.state(), PlanningState::PendingPlan);
+    let id = accepted.requirement_id.clone();
+    let edit = ReviseRequirementRequest {
+        project_id: project(),
+        request_id: "edit".into(),
+        requirement_id: id.clone(),
+        expected_requirement_version: 1,
+        goal: "Translate into French".into(),
+    };
+    let revised = client
+        .revise_requirement(request("member", edit.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(revised.requirement_version, 2);
+    let stale = client
+        .revise_requirement(request(
+            "member",
+            ReviseRequirementRequest {
+                request_id: "another".into(),
+                ..edit
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(rejection(&stale).unwrap().code, "STALE_REQUIREMENT");
+    let status = client
+        .get_project_status(request(
+            "member",
+            GetProjectStatusRequest {
+                project_id: project(),
+                request_id: "read".into(),
+                requirement_id: Some(id.clone()),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(status.requirements[0].current.as_ref().unwrap().version, 2);
+    assert_eq!(status.requirements[0].history[0].goal, "Translate");
+    let retry = RetryPlanningRequest {
+        project_id: project(),
+        request_id: "retry".into(),
+        requirement_id: id,
+        expected_requirement_version: 2,
+        failure_id: "stale".into(),
+    };
+    assert_eq!(
+        client
+            .retry_planning(request("member", retry.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let refused = client
+        .retry_planning(request("owner", retry))
+        .await
+        .unwrap_err();
+    assert_eq!(rejection(&refused).unwrap().code, "STALE_FAILURE");
+    authority.replace(br#"{"principals":[]}"#).unwrap();
+    assert_eq!(
+        client
+            .submit_requirement(request("member", body))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unauthenticated
+    );
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+async fn claim(client: &mut Client, who: &str, key: &str) -> Assignment {
+    let body = ClaimTaskRequest {
+        project_id: project(),
+        request_id: key.into(),
+    };
+    let reply = client
+        .claim_task(request(who, body))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(Poll::Assigned(a)) = reply.result else {
+        panic!("expected assignment")
+    };
+    *a
+}
+
+async fn add(client: &mut Client, key: &str, data: Vec<u8>, depends_on: Vec<String>) -> String {
+    let body = AddTaskRequest {
+        project_id: project(),
+        request_id: key.into(),
+        payload: Some(data),
+        depends_on,
+        scope: vec![],
+    };
+    client
+        .add_task(request("owner", body))
+        .await
+        .unwrap()
+        .into_inner()
+        .task_id
+}
+
+fn delivery(a: &Assignment, key: &str, kind: Outcome) -> DeliverTaskRequest {
+    DeliverTaskRequest {
+        project_id: project(),
+        request_id: key.into(),
+        task_id: a.task_id.clone(),
+        lease_id: a.lease_id.clone(),
+        outcome: kind.into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn task_operations_and_help_retries_use_the_same_authenticated_service() {
+    let (server, _, _, thread) = setup(|| Store::open(":memory:")).await;
+    let mut live = Running::start(server).await;
+    let client = &mut live.client;
+    let root = add(client, "root", b"null".to_vec(), vec![]).await;
+    let end = add(client, "child", b"true".to_vec(), vec![root.clone()]).await;
+    let del = DeleteTaskRequest {
+        project_id: project(),
+        request_id: "delete".into(),
+        task_id: root.clone(),
+        expected_node_version: None,
+    };
+    let refusal = client
+        .delete_task(request("owner", del))
+        .await
+        .unwrap()
+        .into_inner()
+        .refusal
+        .unwrap();
+    assert_eq!(refusal.code, "HAS_DEPENDENTS");
+    assert_eq!(refusal.related_task_ids, [end]);
+    let a = claim(client, "worker", "first").await;
+    assert_eq!(a.task_id, root);
+    let renewal = RenewLeaseRequest {
+        project_id: project(),
+        request_id: "renew".into(),
+        task_id: root.clone(),
+        lease_id: a.lease_id.clone(),
+    };
+    let beat = client
+        .renew_lease(request("worker", renewal))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(beat.lease_id, a.lease_id);
+    assert!(beat.expires_at >= a.expires_at);
+    let mut failure = delivery(&a, "fail", Outcome::Failure);
+    failure.reason = Some("need a decision".into());
+    failure.help_request = Some("Which quotes?".into());
+    let receipt = client
+        .deliver_task(request("worker", failure.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(receipt.status(), TaskState::Failed);
+    let list = ListFailedTasksRequest {
+        project_id: project(),
+        request_id: "failures".into(),
+    };
+    let failed = client
+        .list_failed_tasks(request("owner", list))
+        .await
+        .unwrap()
+        .into_inner()
+        .tasks;
+    let retry = RetryTaskRequest {
+        project_id: project(),
+        request_id: "retry".into(),
+        task_id: root,
+        expected_node_version: failed[0].node_version,
+        guidance: Some("only r1".into()),
+    };
+    assert_eq!(
+        client
+            .retry_task(request("owner", retry))
+            .await
+            .unwrap()
+            .into_inner()
+            .status(),
+        TaskState::Pending
+    );
+    let next = claim(client, "next", "next").await;
+    assert_eq!(next.guidance.as_deref(), Some("only r1"));
+    assert_eq!(
+        client
+            .deliver_task(request("worker", failure))
+            .await
+            .unwrap()
+            .into_inner(),
+        receipt
+    );
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn streamed_bytes_and_large_inline_values_reach_a_different_slave() {
+    use upload_attachment_request::Part;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("files");
+    let (server, _, _, thread) = setup(move || {
+        let mut s = Store::open(":memory:")?;
+        s.enable_attachments(path, 8 * 1024 * 1024)?;
+        Ok(s)
+    })
+    .await;
+    let mut live = Running::start(server.clone()).await;
+    let client = &mut live.client;
+    // Exercise the built-in client above tonic's default receive limit.
+    let payload = format!(r#""{}""#, "x".repeat(4 * 1024 * 1024)).into_bytes();
+    let root = add(client, "root", payload.clone(), vec![]).await;
+    let child = add(client, "child", b"null".to_vec(), vec![root.clone()]).await;
+    let a = claim(client, "worker", "first").await;
+    assert_eq!(a.payload, payload);
+    assert_eq!(
+        assigned(&server, "worker", "first").await.lease_id,
+        a.lease_id
+    );
+    let data: Vec<u8> = (0..1_500_001).map(|i| (i % 251) as u8).collect();
+    let h = stream::header(&a, "report", &data);
+    let frames = |size| {
+        let mut messages = vec![UploadAttachmentRequest {
+            part: Some(Part::Header(h.clone())),
+        }];
+        messages.extend(data.chunks(size).map(|chunk| UploadAttachmentRequest {
+            part: Some(Part::Chunk(chunk.to_vec())),
+        }));
+        request("worker", tokio_stream::iter(messages))
+    };
+    let file = client
+        .upload_attachment(frames(65536))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        client
+            .upload_attachment(frames(12345))
+            .await
+            .unwrap()
+            .into_inner(),
+        file
+    );
+    let mut result = delivery(&a, "publish", Outcome::Success);
+    result.outputs = Some(b" true ".to_vec());
+    result.attachment_ids.push(file.attachment_id.clone());
+    assert_eq!(
+        client
+            .deliver_task(request("worker", result))
+            .await
+            .unwrap()
+            .into_inner()
+            .status(),
+        TaskState::Done
+    );
+    let mut consumer = swarmit::service::grpc_client(
+        tonic::transport::Channel::from_shared(live.endpoint.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap(),
+    );
+    let b = claim(&mut consumer, "next", "take").await;
+    assert_eq!(b.task_id, child);
+    assert_eq!(b.inputs[&root], b" true ");
+    assert_eq!(b.input_attachments[&root].attachments[0], file);
+    let download = DownloadAttachmentRequest {
+        task_id: b.task_id,
+        lease_id: b.lease_id,
+        attachment_id: file.attachment_id,
+        project_id: project(),
+        request_id: "read".into(),
+    };
+    let mut partial = consumer
+        .download_attachment(request("next", download.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = partial.message().await.unwrap().unwrap().data;
+    assert_eq!(first, data[..first.len()]);
+    drop(partial);
+    let mut stream = consumer
+        .download_attachment(request("next", download))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut saved = Vec::new();
+    while let Some(chunk) = stream.message().await.unwrap() {
+        saved.extend(chunk.data);
+    }
+    assert_eq!(saved, data);
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_http2_upload_can_restart_under_the_same_request_id() {
+    use tokio_stream::wrappers::ReceiverStream;
+    use upload_attachment_request::Part;
+    let f = stream::fixture().await;
+    let mut live = Running::start(f.server.clone()).await;
+    let h = stream::header(&f.a, "begin", b"abc");
+    let header = UploadAttachmentRequest {
+        part: Some(Part::Header(h)),
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    tx.send(header.clone()).await.unwrap();
+    tx.send(UploadAttachmentRequest {
+        part: Some(Part::Chunk(vec![b'a'])),
+    })
+    .await
+    .unwrap();
+    let mut client = live.client.clone();
+    let pending = tokio::spawn(async move {
+        client
+            .upload_attachment(request("worker", ReceiverStream::new(rx)))
+            .await
+    });
+    f.blobs(1).await;
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    drop(tx);
+    f.blobs(0).await;
+    let stream = tokio_stream::iter([
+        header,
+        UploadAttachmentRequest {
+            part: Some(Part::Chunk(b"abc".to_vec())),
+        },
+    ]);
+    let file = live
+        .client
+        .upload_attachment(request("worker", stream))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(file.size_bytes, 3);
+    live.close().await;
+    f.thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn graceful_shutdown_closes_the_listener_and_drains_an_in_flight_stream() {
+    use std::time::Duration;
+    use tokio_stream::wrappers::ReceiverStream;
+    use upload_attachment_request::Part;
+    let f = stream::fixture().await;
+    let live = Running::start(f.server.clone()).await;
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let mut client = live.client.clone();
+    let pending = tokio::spawn(async move {
+        client
+            .upload_attachment(request("worker", ReceiverStream::new(rx)))
+            .await
+    });
+    for part in [
+        Part::Header(stream::header(&f.a, "drain", b"abc")),
+        Part::Chunk(b"a".to_vec()),
+    ] {
+        tx.send(UploadAttachmentRequest { part: Some(part) })
+            .await
+            .unwrap();
+    }
+    f.blobs(1).await;
+    live.stop.cancel();
+    let address = live.endpoint.strip_prefix("http://").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tx.send(UploadAttachmentRequest {
+        part: Some(Part::Chunk(b"bc".to_vec())),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let reply = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.size_bytes, 3);
+    live.close().await;
+    f.thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_narrow_receiver_cannot_reserve_or_fail_the_queue_head() {
+    use swarmit::service::ResponseLimit;
+    let f = stream::fixture().await;
+    let mut h = stream::header(&f.a, "chart", b"abc");
+    h.name = "a".repeat(2048);
+    let file = stream::upload(&f.server, "worker", &h, &[b"abc"])
+        .await
+        .unwrap();
+    let tiny = ResponseLimit::new(1024).unwrap();
+    let mut live = Running::start(f.server.clone()).await;
+    let channel = tonic::transport::Channel::from_shared(live.endpoint.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut raw = master_service_client::MasterServiceClient::new(channel.clone());
+    let mut narrow = swarmit::service::grpc_client_with_limit(channel, tiny);
+    // Incompatible receivers are detected before any work is available.
+    // Repeat the check after a head appears and verify the key is reusable.
+    let body = ClaimTaskRequest {
+        project_id: project(),
+        request_id: "join".into(),
+    };
+    let unconfigured = raw
+        .claim_task(request("next", body.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(unconfigured.code(), Code::ResourceExhausted);
+    f.publish(&[&file]).await;
+    let err = narrow.claim_task(request("next", body)).await.unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    assert!(err.message().contains("268435456"));
+    assert!(rejection(&err).is_none());
+    let a = claim(&mut live.client, "worker", "join").await;
+    assert_eq!(a.input_attachments[&f.a.task_id].attachments, [file]);
+    let next = live
+        .client
+        .claim_task(request(
+            "next",
+            ClaimTaskRequest {
+                project_id: project(),
+                request_id: "join".into(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(next.result, Some(Poll::Wait(_))));
+    live.close().await;
+    f.thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn master_limit_lists_one_failure_and_unblocks_independent_work_across_restart() {
+    use swarmit::service::ResponseLimit;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = path.clone();
+    let (server, _, _, thread) = setup(move || Store::open(db)).await;
+    let mut small =
+        Running::start(server.with_response_limit(ResponseLimit::new(1024).unwrap())).await;
+    let client = &mut small.client;
+    let root = add(client, "first", b"true".to_vec(), vec![]).await;
+    let large = add(client, "large", b"null".to_vec(), vec![root.clone()]).await;
+    let waiting = add(client, "waiting", b"true".to_vec(), vec![large.clone()]).await;
+    let other = add(client, "other", b"false".to_vec(), vec![]).await;
+    let first = claim(client, "worker", "one").await;
+    let mut done = delivery(&first, "publish", Outcome::Success);
+    let data = format!(r#""{}""#, "y".repeat(2048)).into_bytes();
+    done.outputs = Some(data.clone());
+    client.deliver_task(request("worker", done)).await.unwrap();
+    let poll = |key: &str| {
+        request(
+            "next",
+            ClaimTaskRequest {
+                project_id: project(),
+                request_id: key.into(),
+            },
+        )
+    };
+    let deferred = client.claim_task(poll("two")).await.unwrap().into_inner();
+    assert!(matches!(deferred.result, Some(Poll::Wait(_))));
+    let independent = claim(client, "next", "three").await;
+    assert_eq!(independent.task_id, other);
+    let mut done = delivery(&independent, "publish", Outcome::Success);
+    done.outputs = Some(b"true".to_vec());
+    client.deliver_task(request("next", done)).await.unwrap();
+    let Some(Poll::Blocked(block)) = client
+        .claim_task(poll("four"))
+        .await
+        .unwrap()
+        .into_inner()
+        .result
+    else {
+        panic!()
+    };
+    assert_eq!(block.blockers.len(), 1);
+    assert_eq!(block.blockers[0].task_id, large);
+    assert!(block.blockers[0].reason.contains("1024"));
+    small.close().await;
+    thread.shutdown().await.unwrap();
+
+    let (server, _, _, thread) = setup(move || Store::open(path)).await;
+    let mut live = Running::start(server).await;
+    let client = &mut live.client;
+    assert_eq!(
+        client.claim_task(poll("two")).await.unwrap().into_inner(),
+        deferred
+    );
+    let list = ListFailedTasksRequest {
+        project_id: project(),
+        request_id: "list".into(),
+    };
+    let failed = client
+        .list_failed_tasks(request("owner", list))
+        .await
+        .unwrap()
+        .into_inner()
+        .tasks;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].task_id, large);
+    assert_eq!(failed[0].successors, [waiting]);
+    assert_eq!(failed[0].attempts_used, 1);
+    assert!(failed[0].failure.as_ref().unwrap().help_request.is_some());
+    let retry = RetryTaskRequest {
+        project_id: project(),
+        request_id: "retry".into(),
+        task_id: large.clone(),
+        expected_node_version: failed[0].node_version,
+        guidance: Some("Limits raised".into()),
+    };
+    client.retry_task(request("owner", retry)).await.unwrap();
+    let again = claim(client, "next", "five").await;
+    assert_eq!(again.task_id, large);
+    assert_eq!(again.inputs[&root], data);
+    assert_eq!(again.last_failure, failed[0].failure);
+    assert_eq!(again.guidance.as_deref(), Some("Limits raised"));
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn downloads_fit_the_smaller_limit_including_the_protobuf_envelope() {
+    use prost::Message;
+    use swarmit::service::ResponseLimit;
+    let f = stream::fixture().await;
+    let data: Vec<_> = (0..4097).map(|i| (i % 251) as u8).collect();
+    let h = stream::header(&f.a, "chart", &data);
+    let file = stream::upload(&f.server, "worker", &h, &[&data])
+        .await
+        .unwrap();
+    f.publish(&[&file]).await;
+    let small = ResponseLimit::new(1024).unwrap();
+    let normal = swarmit::service::DEFAULT_RESPONSE_BYTES;
+    for (master, receiver) in [(small, normal), (normal, small)] {
+        let mut live = Running::start(f.server.clone().with_response_limit(master)).await;
+        let channel = tonic::transport::Channel::from_shared(live.endpoint.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = swarmit::service::grpc_client_with_limit(channel, receiver);
+        let consumer = claim(&mut live.client, "next", "small").await;
+        let body = DownloadAttachmentRequest {
+            project_id: project(),
+            request_id: "read".into(),
+            task_id: consumer.task_id,
+            lease_id: consumer.lease_id,
+            attachment_id: file.attachment_id.clone(),
+        };
+        let mut download = client
+            .download_attachment(request("next", body))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut received = Vec::new();
+        while let Some(chunk) = download.message().await.unwrap() {
+            assert!(chunk.encoded_len() <= 1024);
+            received.extend(chunk.data);
+        }
+        assert_eq!(received, data);
+        live.close().await;
+    }
+    f.thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_limits_never_precede_authorization_or_expose_capacity() {
+    use swarmit::service::ResponseLimit;
+    assert!(ResponseLimit::new(1023).is_none());
+    let (server, _, _, thread) = setup(|| Store::open(":memory:")).await;
+    let live = Running::start(server).await;
+    let channel = tonic::transport::Channel::from_shared(live.endpoint.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut raw = master_service_client::MasterServiceClient::new(channel);
+    for capacity in ["invalid", "1024", "512"] {
+        let mut poll = tonic::Request::new(ClaimTaskRequest {
+            project_id: project(),
+            request_id: "claim".into(),
+        });
+        let mut download = tonic::Request::new(DownloadAttachmentRequest {
+            project_id: project(),
+            request_id: "file".into(),
+            ..Default::default()
+        });
+        for meta in [poll.metadata_mut(), download.metadata_mut()] {
+            meta.insert("swarmit-response-bytes", capacity.parse().unwrap());
+        }
+        assert_eq!(
+            raw.claim_task(poll).await.unwrap_err().code(),
+            Code::Unauthenticated
+        );
+        assert_eq!(
+            raw.download_attachment(download).await.unwrap_err().code(),
+            Code::Unauthenticated
+        );
+    }
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}

@@ -173,6 +173,8 @@ pub enum Error {
     InvalidIdentity,
     #[error("missing snapshot for an active lease")]
     MissingSnapshot,
+    #[error("assignment exceeds the response size limit")]
+    AssignmentTooLarge,
     #[error("provide the original file or Git configuration for {project}/{id} before recovery")]
     MissingSource { project: String, id: String },
     #[error("attachment storage is not available")]
@@ -406,6 +408,16 @@ impl Store {
             Err(Error::Rejected(reason)) => {
                 sp.rollback()?;
                 (Err(reason), None)
+            }
+            Err(error @ Error::AssignmentTooLarge) => {
+                // Roll back provisional work without saving a receipt. Retain
+                // the observed time so a clock correction cannot revive an
+                // expired lease after this retryable transport error.
+                sp.rollback()?;
+                sp.commit()?;
+                tx.commit()?;
+                self.observed_at = now;
+                return Err(error);
             }
             Err(error) => return Err(error),
         };

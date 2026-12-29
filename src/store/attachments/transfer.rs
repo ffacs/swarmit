@@ -72,6 +72,7 @@ pub(in crate::store) fn inputs(
     db: &Connection,
     project: &str,
     consumer: &str,
+    budget: &mut usize,
 ) -> Result<BTreeMap<String, Vec<Attachment>>> {
     let mut stmt = db.prepare_cached(
         "SELECT attachment_id,name,size_bytes,sha256,producer_id FROM current_input_files
@@ -80,7 +81,13 @@ pub(in crate::store) fn inputs(
     let mut out = BTreeMap::<String, Vec<Attachment>>::new();
     let mut rows = stmt.query([project, consumer])?;
     while let Some(row) = rows.next()? {
-        out.entry(row.get(4)?).or_default().push(descriptor(row)?);
+        let file = descriptor(row)?;
+        for field in [&file.attachment_id, &file.name, &file.sha256] {
+            *budget = budget
+                .checked_sub(field.len())
+                .ok_or(Error::AssignmentTooLarge)?;
+        }
+        out.entry(row.get(4)?).or_default().push(file);
     }
     Ok(out)
 }

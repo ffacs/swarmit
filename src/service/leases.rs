@@ -1,4 +1,5 @@
 use super::*;
+use prost::Message;
 use rpc::claim_task_response::Result as Poll;
 
 impl Master {
@@ -6,15 +7,30 @@ impl Master {
         &self,
         request: Request<rpc::ClaimTaskRequest>,
     ) -> Result<Response<rpc::ClaimTaskResponse>, Status> {
-        let (auth, body) =
-            self.request(request, Role::Slave, |r| (&r.project_id, &r.request_id))?;
-        let (claim, now) = auth
-            .execute(|s, c| Ok((s.claim_task(c)?, s.observed_at())))
+        self.claim_with_capacity(request, Ok(self.response_limit))
+            .await
+    }
+
+    pub(super) async fn claim_with_capacity(
+        &self,
+        request: Request<rpc::ClaimTaskRequest>,
+        capacity: Result<usize, Status>,
+    ) -> Result<Response<rpc::ClaimTaskResponse>, Status> {
+        let (auth, _) = self.request(request, Role::Slave, |r| (&r.project_id, &r.request_id))?;
+        // Reject an incompatible Slave before it joins the queue, even
+        // when the first task happens to be small. All admitted Slaves
+        // must be able to take the oldest task in creation order.
+        let limit = self.response_limit;
+        if capacity? < limit {
+            return Err(Status::resource_exhausted(format!(
+                "configure the Slave to receive at least {limit} bytes and advertise swarmit-response-bytes"
+            )));
+        }
+        let claim = auth
+            .execute(move |s, c| claim_response(s, c, limit))
             .await?;
         let result = match claim {
-            store::Claim::Assigned(task) => {
-                Poll::Assigned(Box::new(assignment(body.project_id, task, now)))
-            }
+            store::Claim::Assigned(reply) => return Ok(Response::new(reply)),
             store::Claim::Wait { retry_after_ms } => Poll::Wait(rpc::Wait { retry_after_ms }),
             store::Claim::Complete => Poll::Complete(rpc::Complete {}),
             store::Claim::Blocked {
@@ -63,6 +79,31 @@ impl Master {
             observed_at,
         }))
     }
+}
+
+fn claim_response(
+    s: &mut store::Store,
+    call: store::Call<'_>,
+    limit: usize,
+) -> store::Result<store::Claim<rpc::ClaimTaskResponse>> {
+    s.claim_with(call, limit, |task, now| {
+        let expiry = task.expires_at;
+        // Reserve the largest Protobuf varints for both timestamps. Even
+        // after many renewals a replay must still fit the same client.
+        let mut assigned = assignment(call.project.into(), task, -1);
+        assigned.expires_at = -1;
+        let mut response = rpc::ClaimTaskResponse {
+            result: Some(Poll::Assigned(Box::new(assigned))),
+        };
+        if response.encoded_len() > limit {
+            return Err(store::Error::AssignmentTooLarge);
+        }
+        if let Some(Poll::Assigned(assignment)) = &mut response.result {
+            assignment.observed_at = now;
+            assignment.expires_at = expiry;
+        }
+        Ok(response)
+    })
 }
 
 fn assignment(project_id: String, task: store::Assignment, observed_at: i64) -> rpc::Assignment {
@@ -149,5 +190,175 @@ impl From<store::Attachment> for rpc::Attachment {
             size_bytes: file.size_bytes,
             sha256: file.sha256,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use store::{Call, Claim, NewTask, Outcome, Store};
+
+    fn call(role: Role, request_id: &str) -> Call<'_> {
+        Call {
+            project: "survey",
+            caller: if role == Role::Slave {
+                "worker"
+            } else {
+                "owner"
+            },
+            role,
+            request_id,
+        }
+    }
+
+    #[test]
+    fn lowered_server_limit_does_not_undo_an_observed_expiry_on_clock_rollback() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicI64, Ordering},
+        };
+        let clock = Arc::new(AtomicI64::new(0));
+        let now = clock.clone();
+        let mut s = Store::open_with_clock(
+            ":memory:",
+            store::LeasePolicy {
+                duration_ms: 100,
+                max_attempts: 2,
+            },
+            move || now.load(Ordering::Relaxed),
+        )
+        .unwrap();
+        s.add_task(
+            call(Role::Admin, "early"),
+            &NewTask {
+                depends_on: vec![],
+                scope: vec![],
+                payload: b"null".to_vec(),
+            },
+        )
+        .unwrap();
+        let early = Call {
+            caller: "other",
+            ..call(Role::Slave, "one")
+        };
+        let Claim::Assigned(task) = s.claim_task(early).unwrap() else {
+            panic!()
+        };
+        clock.store(50, Ordering::Relaxed);
+        s.add_task(
+            call(Role::Admin, "large"),
+            &NewTask {
+                depends_on: vec![],
+                scope: vec![],
+                payload: format!(r#""{}""#, "x".repeat(1200)).into_bytes(),
+            },
+        )
+        .unwrap();
+        let Claim::Assigned(large) = s.claim_task(call(Role::Slave, "one")).unwrap() else {
+            panic!()
+        };
+        clock.store(100, Ordering::Relaxed);
+        let claim = call(Role::Slave, "two");
+        assert!(matches!(
+            claim_response(&mut s, claim, 1024),
+            Err(store::Error::AssignmentTooLarge)
+        ));
+        clock.store(99, Ordering::Relaxed);
+        assert!(matches!(
+            s.renew_lease(early, &task.binding),
+            Err(store::Error::Rejected(store::Rejection::LeaseLost))
+        ));
+        let Claim::Assigned(next) = s.claim_task(claim).unwrap() else {
+            panic!()
+        };
+        assert_eq!(next, large);
+        assert_eq!(next.expires_at, 150);
+    }
+
+    #[test]
+    fn unusable_head_is_blocked_even_when_only_the_envelope_exceeds_the_master_limit() {
+        let mut s = Store::open(":memory:").unwrap();
+        let id = s
+            .add_task(
+                call(Role::Admin, "single"),
+                &NewTask {
+                    depends_on: vec![],
+                    scope: vec![],
+                    payload: format!(r#""{}""#, "x".repeat(1000)).into_bytes(),
+                },
+            )
+            .unwrap()
+            .task_id;
+        let key = call(Role::Slave, "blocked");
+        let result = claim_response(&mut s, key, 1024).unwrap();
+        let Claim::Blocked { blockers, .. } = &result else {
+            panic!()
+        };
+        assert_eq!(blockers[0].task_id, id);
+        assert_eq!(claim_response(&mut s, key, 2048).unwrap(), result);
+        assert_eq!(s.schedule("survey").unwrap().next_ready(), None);
+    }
+
+    #[test]
+    fn a_lower_limit_preserves_the_existing_fan_in_lease_and_input_bindings() {
+        let mut s = Store::open_with_clock(
+            ":memory:",
+            store::LeasePolicy {
+                duration_ms: 100,
+                max_attempts: 1,
+            },
+            || 0,
+        )
+        .unwrap();
+        let mut add = |key: &str, depends_on| {
+            s.add_task(
+                call(Role::Admin, key),
+                &NewTask {
+                    depends_on,
+                    payload: b"true".to_vec(),
+                    scope: vec![],
+                },
+            )
+            .unwrap()
+            .task_id
+        };
+        let roots = vec![add("a", vec![]), add("b", vec![])];
+        let child = add("join", roots.clone());
+        for key in ["a", "b"] {
+            let Claim::Assigned(task) = s.claim_task(call(Role::Slave, key)).unwrap() else {
+                panic!()
+            };
+            let outputs = format!(r#""{}""#, "x".repeat(600)).into_bytes();
+            s.deliver_task(
+                call(Role::Slave, key),
+                &task.binding,
+                &Outcome::Success { outputs },
+            )
+            .unwrap();
+        }
+        let request = call(Role::Slave, "joined");
+        let Claim::Assigned(reply) = claim_response(&mut s, request, 2048).unwrap() else {
+            panic!()
+        };
+        let Some(Poll::Assigned(a)) = reply.result.as_ref() else {
+            panic!()
+        };
+        assert_eq!((a.observed_at, a.expires_at), (0, 100));
+        assert_eq!(a.task_id, child);
+        assert_eq!(a.inputs.len(), 2);
+        // A lower limit after restarting the Master cannot revoke a live
+        // lease, on either a replay or a new request by the same holder.
+        for key in [request, call(Role::Slave, "reuse")] {
+            for limit in [1024, 1250] {
+                assert!(matches!(
+                    claim_response(&mut s, key, limit),
+                    Err(store::Error::AssignmentTooLarge)
+                ));
+            }
+        }
+        assert_eq!(
+            claim_response(&mut s, request, 2048).unwrap(),
+            Claim::Assigned(reply)
+        );
     }
 }

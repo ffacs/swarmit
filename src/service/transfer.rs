@@ -183,13 +183,14 @@ impl Master {
     }
 }
 
-/// Fixed by the Master so a client cannot drive authorization checks by
-/// requesting arbitrarily small slices. There is no plaintext read-ahead.
+/// One byte of tag and at most three length bytes for this chunk size.
+/// The minimum advertised receive limit bounds authorization overhead.
 const DOWNLOAD_CHUNK: u64 = 256 * 1024;
 
 struct Reader {
     download: store::Download,
     offset: u64,
+    chunk_size: u64,
     hash: sha2::Sha256,
 }
 
@@ -197,7 +198,7 @@ impl Reader {
     fn next(mut self) -> store::Result<(rpc::AttachmentChunk, Option<Self>)> {
         use sha2::Digest;
         let expected = self.download.descriptor();
-        let bytes = DOWNLOAD_CHUNK.min(expected.size_bytes - self.offset);
+        let bytes = self.chunk_size.min(expected.size_bytes - self.offset);
         let mut data = vec![0; bytes as usize];
         // Also open and validate a declared zero-length object.
         self.download.read_at(self.offset, &mut data)?;
@@ -252,8 +253,10 @@ impl Master {
         &self,
         request: Request<rpc::DownloadAttachmentRequest>,
     ) -> Result<Response<tonic::codegen::BoxStream<rpc::AttachmentChunk>>, Status> {
+        let peer_limit = transport::receive_limit(request.metadata());
         let (auth, body) =
             self.request(request, Role::Slave, |r| (&r.project_id, &r.request_id))?;
+        let available = self.response_limit.min(peer_limit?) - 4;
         let binding = store::Binding {
             task_id: body.task_id,
             lease_id: body.lease_id,
@@ -269,6 +272,7 @@ impl Master {
             reader: Some(Reader {
                 download,
                 offset: 0,
+                chunk_size: DOWNLOAD_CHUNK.min(available as u64),
                 hash: Default::default(),
             }),
         };

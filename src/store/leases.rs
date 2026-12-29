@@ -114,8 +114,24 @@ impl Store {
     }
 
     pub fn claim_task(&mut self, call: Call<'_>) -> Result<Claim> {
+        self.claim_with(call, usize::MAX, |task, _| Ok(task))
+    }
+
+    /// Only the Master's own hard limit can fail a fresh attempt during
+    /// preparation. Reusing an existing lease never consumes another try.
+    pub(crate) fn claim_with<T>(
+        &mut self,
+        call: Call<'_>,
+        max_bytes: usize,
+        render: impl Fn(Assignment, i64) -> Result<T>,
+    ) -> Result<Claim<T>> {
         let policy = self.policy;
         let storage_ready = self.storage.is_some();
+        let mut prepared = None;
+        let build = |db: &Connection, binding, now| {
+            let task = Self::assignment(db, call, binding, now, storage_ready, max_bytes)?;
+            render(task, now)
+        };
         let result = self.write(call, Role::Slave, "ClaimTask", &(), |db, schedule, now| {
             let expired = expire(db, call.project, now)?;
             let existing = db
@@ -132,28 +148,46 @@ impl Store {
                 )
                 .optional()?;
             let mut claimed = None;
+            let mut failed = None;
             let reply = if let Some(binding) = existing {
+                prepared = Some(build(db, binding.clone(), now)?);
                 Claim::Assigned(binding)
-            } else if let Some(head) = schedule.and_then(|s| next_after_expiry(s, &expired)) {
+            } else if let Some((queue, head)) =
+                schedule.and_then(|s| next_after_expiry(s, &expired).map(|head| (s, head)))
+            {
                 let binding = start_attempt(db, call, head, policy, now)?;
                 claimed = Some(binding.task_id.clone());
-                Claim::Assigned(binding)
+                match build(db, binding.clone(), now) {
+                    Ok(task) => {
+                        prepared = Some(task);
+                        Claim::Assigned(binding)
+                    }
+                    Err(Error::AssignmentTooLarge) => {
+                        // Retrying on a different Slave cannot change the Master's
+                        // limit. Retain inputs and expose a single actionable failure.
+                        failed = Some(failures::report(
+                            db,
+                            call.project,
+                            &binding,
+                            now,
+                            &format!("Master cannot send this assignment within {max_bytes} bytes"),
+                            Some("Increase the Master and Slave response limits before retrying."),
+                        )?);
+                        let requeued = expired
+                            .iter()
+                            .filter(|u| u.status == Status::Pending)
+                            .count();
+                        if queue.ready_count() + requeued > 1 {
+                            Claim::Wait { retry_after_ms: 1 }
+                        } else {
+                            empty_queue(db, call.project)?
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 empty_queue(db, call.project)?
             };
-            // A restart may have opened SQLite before verifying the file
-            // store. Roll back a new assignment, attempt and receipt together.
-            if !storage_ready
-                && let Claim::Assigned(binding) = &reply
-                && db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM current_input_files
-                     WHERE project_id=?1 AND consumer_id=?2)",
-                    [call.project, &binding.task_id],
-                    |r| r.get::<_, bool>(0),
-                )?
-            {
-                return Err(Error::StorageUnavailable);
-            }
             Ok((reply, move |schedule: &mut Schedule| {
                 for update in expired {
                     update.publish(call.project, schedule);
@@ -163,10 +197,18 @@ impl Store {
                         .apply_claim(&id)
                         .expect("committed claim is the new queue head");
                 }
+                if let Some(update) = failed {
+                    update.publish(call.project, schedule);
+                }
             }))
         })?;
         match result {
-            Claim::Assigned(binding) => Ok(Claim::Assigned(self.assignment(call, binding)?)),
+            Claim::Assigned(binding) => Ok(Claim::Assigned(match prepared {
+                Some(task) => task,
+                // A receipt stores only the binding. Re-check live time and
+                // reconstruct the assignment from the original references.
+                None => build(&self.db, binding, self.observed_at)?,
+            })),
             Claim::Complete => Ok(Claim::Complete),
             Claim::Wait { retry_after_ms } => Ok(Claim::Wait { retry_after_ms }),
             Claim::Blocked {
@@ -183,25 +225,35 @@ impl Store {
         }
     }
 
-    fn assignment(&self, call: Call<'_>, binding: Binding) -> Result<Assignment> {
-        let expires_at = live_expiry(&self.db, call, &binding, self.observed_at)?;
-        let (payload, scope) = self.db.query_row(
+    fn assignment(
+        db: &Connection,
+        call: Call<'_>,
+        binding: Binding,
+        now: i64,
+        storage_ready: bool,
+        max_bytes: usize,
+    ) -> Result<Assignment> {
+        let expires_at = live_expiry(db, call, &binding, now)?;
+        let (payload, scope): (Vec<u8>, _) = db.query_row(
             "SELECT payload,scope FROM tasks WHERE project_id=?1 AND task_id=?2",
             [call.project, &binding.task_id],
             |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
         )?;
-        let (snapshot_id, artifacts) =
-            artifacts::pinned(&self.db, call.project, &binding.lease_id)?;
-        let input_attachments = attachments::inputs(&self.db, call.project, &binding.task_id)?;
-        if !input_attachments.is_empty() && self.storage.is_none() {
+        let mut budget = max_bytes
+            .checked_sub(payload.len())
+            .ok_or(Error::AssignmentTooLarge)?;
+        let (snapshot_id, artifacts) = artifacts::pinned(db, call.project, &binding.lease_id)?;
+        let input_attachments =
+            attachments::inputs(db, call.project, &binding.task_id, &mut budget)?;
+        if !input_attachments.is_empty() && !storage_ready {
             return Err(Error::StorageUnavailable);
         }
         Ok(Assignment {
             snapshot_id,
             artifacts,
-            last_failure: failures::last_failure(&self.db, call.project, &binding.task_id)?,
-            guidance: failures::guidance(&self.db, call.project, &binding.task_id)?,
-            inputs: delivery::current_inputs(&self.db, call.project, &binding.task_id)?,
+            last_failure: failures::last_failure(db, call.project, &binding.task_id)?,
+            guidance: failures::guidance(db, call.project, &binding.task_id)?,
+            inputs: delivery::current_inputs(db, call.project, &binding.task_id, budget)?,
             input_attachments,
             binding,
             expires_at,

@@ -208,6 +208,10 @@ impl Schedule {
         self.ready.peek().map(|Reverse((_, id))| id.as_str())
     }
 
+    pub(crate) fn ready_count(&self) -> usize {
+        self.ready.len()
+    }
+
     /// A new leaf with validated, existing prerequisites cannot create a cycle.
     /// Only the serialized writer may publish it after a successful INSERT.
     pub(crate) fn apply_add(&mut self, id: String, creation_order: u64, deps: &[String]) {

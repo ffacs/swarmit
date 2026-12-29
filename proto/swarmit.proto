@@ -14,6 +14,10 @@ service MasterService {
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
   rpc RetryTask(RetryTaskRequest) returns (RetryTaskResponse);
+  // Advertise the per-message receive limit as a decimal byte count in
+  // swarmit-response-bytes (defaults to 4 MiB). Each enrolled Slave must
+  // accept the Master ceiling, which defaults to 256 MiB. Configuration
+  // mismatches fail before looking at the queue or issuing a lease.
   rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
   rpc DeliverTask(DeliverTaskRequest) returns (DeliverTaskResponse);
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);

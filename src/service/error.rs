@@ -21,6 +21,9 @@ impl From<AccessError> for Status {
                 Status::invalid_argument("missing project or request ID")
             }
             AccessError::Rejected(reason) => refused(reason),
+            AccessError::Backend(crate::writer::WriterError::Store(
+                crate::store::Error::AssignmentTooLarge,
+            )) => Status::resource_exhausted("assignment exceeds the response size limit"),
             AccessError::Backend(cause) => {
                 tracing::error!(%cause,"project operation failed");
                 Status::unavailable("project temporarily unavailable")

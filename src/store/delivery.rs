@@ -322,17 +322,25 @@ pub(super) fn current_inputs(
     db: &Connection,
     project: &str,
     consumer: &str,
+    mut budget: usize,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
-    Ok(db
-        .prepare(
-            "SELECT e.depends_on, d.outputs FROM current_edges e
+    let mut query = db.prepare(
+        "SELECT e.depends_on, d.outputs FROM current_edges e
          LEFT JOIN input_refs i ON i.project_id=e.project_id AND i.consumer_id=e.task_id
              AND i.producer_id=e.depends_on
          LEFT JOIN deliveries d ON d.project_id=i.project_id AND d.delivery_id=i.delivery_id
          WHERE e.project_id=?1 AND e.task_id=?2",
-        )?
-        .query_map([project, consumer], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?)
+    )?;
+    let mut rows = query.query([project, consumer])?;
+    let mut inputs = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let data: Vec<u8> = row.get(1)?;
+        budget = budget
+            .checked_sub(data.len())
+            .ok_or(Error::AssignmentTooLarge)?;
+        inputs.insert(row.get(0)?, data);
+    }
+    Ok(inputs)
 }
 
 pub(super) fn try_cleanup_inputs(db: &Connection, project: &str, consumer: Option<&str>) {
