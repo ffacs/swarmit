@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS artifacts (
     PRIMARY KEY (project_id, artifact_id)
 ) STRICT;
 
+CREATE VIEW IF NOT EXISTS current_edges AS
+    SELECT e.project_id, e.task_id, e.depends_on FROM dependencies e
+    JOIN tasks p ON p.project_id=e.project_id AND p.task_id=e.depends_on
+    JOIN tasks c ON c.project_id=e.project_id AND c.task_id=e.task_id
+    WHERE p.status NOT IN ('DELETED','REPLACED') AND c.status NOT IN ('DELETED','REPLACED');
+
 CREATE TABLE IF NOT EXISTS receipts (
     project_id TEXT NOT NULL,
     caller_id TEXT NOT NULL,
@@ -70,5 +76,32 @@ CREATE TABLE IF NOT EXISTS attempts (
 CREATE UNIQUE INDEX IF NOT EXISTS active_holder ON attempts(project_id, holder) WHERE ended_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS active_task ON attempts(project_id, task_id) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS expiring ON attempts(project_id, expires_at) WHERE ended_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS attempt_binding ON attempts(project_id, task_id, lease_id);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+    project_id TEXT NOT NULL,
+    delivery_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('DONE','PENDING','FAILED','REPLACED')),
+    outputs BLOB,
+    PRIMARY KEY (project_id, delivery_id),
+    UNIQUE (project_id, lease_id),
+    UNIQUE (project_id, task_id, delivery_id),
+    FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, task_id),
+    FOREIGN KEY (project_id, task_id, lease_id) REFERENCES attempts(project_id, task_id, lease_id),
+    CHECK ((status='DONE') = (outputs IS NOT NULL))
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS task_success ON deliveries(project_id, task_id) WHERE status='DONE';
+
+CREATE TABLE IF NOT EXISTS input_refs (
+    project_id TEXT NOT NULL,
+    consumer_id TEXT NOT NULL,
+    producer_id TEXT NOT NULL,
+    delivery_id TEXT NOT NULL,
+    PRIMARY KEY (project_id, consumer_id, producer_id),
+    FOREIGN KEY (project_id, consumer_id) REFERENCES tasks(project_id, task_id),
+    FOREIGN KEY (project_id, producer_id, delivery_id) REFERENCES deliveries(project_id, task_id, delivery_id)
+) STRICT;
 
 COMMIT;

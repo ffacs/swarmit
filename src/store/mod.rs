@@ -12,8 +12,10 @@ use thiserror::Error;
 
 use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 
+mod delivery;
 mod leases;
 mod tasks;
+pub use delivery::{Delivered, Outcome};
 pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Renewal};
 pub use tasks::{Access, Grant, NewTask, TaskCreated};
 
@@ -54,6 +56,8 @@ pub enum Rejection {
     RequestConflict,
     #[error("expected one UTF-8 JSON payload")]
     InvalidPayload,
+    #[error("expected one UTF-8 JSON result")]
+    InvalidOutputs,
     #[error("missing prerequisite {0}")]
     MissingPrerequisite(String),
     #[error("duplicate prerequisite {0}")]
@@ -126,6 +130,9 @@ impl Store {
             schedules.insert(project.clone(), load_schedule(&tx, &project)?);
         }
         tx.commit()?;
+        for project in schedules.keys() {
+            delivery::try_cleanup_inputs(&db, project, None);
+        }
         Ok(Self {
             db,
             schedules,

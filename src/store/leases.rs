@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +28,7 @@ pub struct Assignment {
     pub binding: Binding,
     pub expires_at: i64,
     pub payload: Vec<u8>,
+    pub inputs: BTreeMap<String, Vec<u8>>,
     pub scope: Vec<Grant>,
 }
 
@@ -118,6 +121,7 @@ impl Store {
             |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
         )?;
         Ok(Assignment {
+            inputs: delivery::current_inputs(&self.db, call.project, &binding.task_id)?,
             binding,
             expires_at,
             payload,
@@ -199,6 +203,7 @@ fn start_attempt(
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         params![call.project, task, lease_id, call.caller, version, expires_at, limit, used+1],
     )?;
+    delivery::bind_inputs(db, call.project, task)?;
     Ok(Binding {
         task_id: task.to_owned(),
         lease_id,

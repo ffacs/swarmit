@@ -48,6 +48,24 @@ pub fn claim(store: &mut Store, who: &str, request: &str) -> Assignment {
     }
 }
 
+pub fn success(
+    store: &mut Store,
+    who: &str,
+    request: &str,
+    task: &Assignment,
+    outputs: &[u8],
+) -> Delivered {
+    store
+        .deliver_task(
+            slave(who, request),
+            &task.binding,
+            &Outcome::Success {
+                outputs: outputs.to_vec(),
+            },
+        )
+        .unwrap()
+}
+
 #[derive(Default)]
 pub struct Clock(Arc<AtomicI64>);
 
