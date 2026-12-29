@@ -15,11 +15,17 @@ use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 mod delivery;
 mod failures;
 mod leases;
+mod requirements;
 mod split;
+mod status;
 mod tasks;
 pub use delivery::{Delivered, Outcome};
 pub use failures::{FailedTask, Failure, TaskRetried};
-pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Renewal};
+pub use leases::{
+    Assignment, Binding, Blocker, Claim, LeasePolicy, PlanningBlockReason, PlanningBlocker, Renewal,
+};
+pub use requirements::{AcceptedRequirement, PlanningState};
+pub use status::{Decision, ProjectStatus, RequirementStatus, Revision, TaskStatus};
 pub use tasks::{Access, Grant, NewTask, ProposedTask, TaskCreated, TaskDeleted};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +61,12 @@ impl Call<'_> {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Rejection {
+    #[error("goal must be nonblank")]
+    BlankGoal,
+    #[error("unknown requirement")]
+    MissingRequirement,
+    #[error("the requirement has changed")]
+    StaleRequirement,
     #[error("request ID reused with different content")]
     RequestConflict,
     #[error("expected one UTF-8 JSON payload")]
@@ -188,11 +200,24 @@ impl Store {
         input: &impl Serialize,
         apply: impl FnOnce(&Connection, Option<&Schedule>, i64) -> Result<(R, Publish)>,
     ) -> Result<R> {
+        self.write_checked(call, required, method, input, |_| Ok(()), apply)
+    }
+
+    fn write_checked<R: Serialize + DeserializeOwned, Publish: FnOnce(&mut Schedule)>(
+        &mut self,
+        call: Call<'_>,
+        required: Role,
+        method: &str,
+        input: &impl Serialize,
+        check: impl FnOnce(&Connection) -> Result<()>,
+        apply: impl FnOnce(&Connection, Option<&Schedule>, i64) -> Result<(R, Publish)>,
+    ) -> Result<R> {
         call.authorize(required)?;
         let fingerprint = Sha256::digest(serde_json::to_vec(input)?);
         let mut tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check(&tx)?;
         let key = [call.project, call.caller, method, call.request_id];
         let receipt = tx
             .query_row(

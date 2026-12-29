@@ -46,6 +46,20 @@ pub struct Blocker {
     pub reason: String,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanningBlocker {
+    pub requirement_id: String,
+    pub version: u64,
+    pub reason: PlanningBlockReason,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PlanningBlockReason {
+    AttemptsExhausted,
+    ConsecutiveConflicts,
+}
+
 /// Only a binding goes in a receipt. Every return of an assignment, including
 /// a replay, must resolve its current deadline under the requesting holder.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,12 +71,41 @@ pub enum Claim<T = Assignment> {
     },
     Blocked {
         blockers: Vec<Blocker>,
+        #[serde(default)]
+        failed_requirements: Vec<PlanningBlocker>,
         retry_after_ms: u32,
     },
     Complete,
 }
 
 impl Store {
+    /// Settle due timers before taking a live status snapshot. A normal
+    /// refresh with no expired attempts performs only reads.
+    pub(super) fn reclaim_due(&mut self, project: &str) -> Result<i64> {
+        let now = (self.clock)().max(self.observed_at);
+        if !self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attempts WHERE project_id=?1
+             AND ended_at IS NULL AND expires_at<=?2)",
+            params![project, now],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(now);
+        }
+        let tx = self.db.transaction()?;
+        let now = observe_time(&tx, now)?;
+        let expired = expire(&tx, project, now)?;
+        tx.commit()?;
+        self.observed_at = now;
+        let schedule = self
+            .schedules
+            .get_mut(project)
+            .expect("expired task has a project");
+        for update in expired {
+            update.publish(project, schedule);
+        }
+        Ok(now)
+    }
+
     pub fn claim_task(&mut self, call: Call<'_>) -> Result<Claim> {
         let policy = self.policy;
         let result = self.write(call, Role::Slave, "ClaimTask", &(), |db, schedule, now| {
@@ -107,9 +150,11 @@ impl Store {
             Claim::Wait { retry_after_ms } => Ok(Claim::Wait { retry_after_ms }),
             Claim::Blocked {
                 blockers,
+                failed_requirements,
                 retry_after_ms,
             } => Ok(Claim::Blocked {
                 blockers,
+                failed_requirements,
                 retry_after_ms,
             }),
         }
@@ -262,7 +307,8 @@ pub(super) fn expire(db: &Connection, project: &str, now: i64) -> Result<Vec<fai
 
 fn empty_queue(db: &Connection, project: &str) -> Result<Claim<Binding>> {
     let running = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM attempts WHERE project_id=?1 AND ended_at IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM attempts WHERE project_id=?1 AND ended_at IS NULL)
+         OR EXISTS(SELECT 1 FROM current_requirements WHERE project_id=?1 AND state IN ('PENDING_PLAN','PLANNING'))",
         [project],
         |r| r.get::<_, bool>(0),
     )?;
@@ -270,6 +316,9 @@ fn empty_queue(db: &Connection, project: &str) -> Result<Claim<Binding>> {
         return Ok(Claim::Wait {
             retry_after_ms: 1000,
         });
+    }
+    if status::complete(db, project)? {
+        return Ok(Claim::Complete);
     }
     let blockers = db
         .prepare(
@@ -284,12 +333,24 @@ fn empty_queue(db: &Connection, project: &str) -> Result<Claim<Binding>> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if blockers.is_empty() {
-        Ok(Claim::Complete)
-    } else {
-        Ok(Claim::Blocked {
-            blockers,
-            retry_after_ms: 10_000,
-        })
-    }
+    let failed_requirements = db
+        .prepare(
+            "SELECT requirement_id, version, conflicts FROM current_requirements WHERE project_id=?1
+         AND state='PLAN_FAILED' ORDER BY creation_order",
+        )?
+        .query_map([project], |r| Ok(PlanningBlocker {
+            requirement_id: r.get(0)?,
+            version: r.get(1)?,
+            reason: if r.get::<_,u32>(2)? >= 3 {
+                PlanningBlockReason::ConsecutiveConflicts
+            } else {
+                PlanningBlockReason::AttemptsExhausted
+            },
+        }))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Claim::Blocked {
+        blockers,
+        failed_requirements,
+        retry_after_ms: 10_000,
+    })
 }

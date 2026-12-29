@@ -139,6 +139,7 @@ fn retries_exhaust_across_restarts_and_wait_replays_do_not_claim() {
     assert_eq!(
         blocked,
         Claim::Blocked {
+            failed_requirements: vec![],
             blockers: vec![Blocker {
                 task_id: root.clone(),
                 reason: "Lease expired".into()

@@ -12,6 +12,37 @@ CREATE TABLE IF NOT EXISTS projects (
     graph_version INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS requirements (
+    creation_order INTEGER PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects,
+    requirement_id TEXT NOT NULL,
+    submitter TEXT NOT NULL,
+    current_version INTEGER NOT NULL,
+    UNIQUE (project_id,requirement_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS requirement_versions (
+    project_id TEXT NOT NULL,
+    requirement_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    goal TEXT NOT NULL,
+    author TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'PENDING_PLAN'
+        CHECK (state IN ('PENDING_PLAN','PLANNING','PLAN_FAILED','PLANNED')),
+    failures INTEGER NOT NULL DEFAULT 0,
+    conflicts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    failure_id TEXT,
+    next_retry_at INTEGER,
+    invocation_id TEXT,
+    PRIMARY KEY (project_id,requirement_id,version),
+    FOREIGN KEY (project_id,requirement_id) REFERENCES requirements(project_id,requirement_id)
+) STRICT;
+CREATE VIEW IF NOT EXISTS current_requirements AS
+    SELECT r.creation_order,r.submitter,v.* FROM requirements r JOIN requirement_versions v
+      ON r.project_id=v.project_id AND r.requirement_id=v.requirement_id AND r.current_version=v.version;
+
 CREATE TABLE IF NOT EXISTS tasks (
     creation_order INTEGER PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects,
@@ -30,6 +61,17 @@ CREATE TABLE IF NOT EXISTS dependencies (
     PRIMARY KEY (project_id, task_id, depends_on),
     FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, task_id),
     FOREIGN KEY (project_id, depends_on) REFERENCES tasks(project_id, task_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS plan_tasks (
+    project_id TEXT NOT NULL,
+    requirement_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    task_id TEXT NOT NULL,
+    PRIMARY KEY (project_id,requirement_id,version,task_id),
+    FOREIGN KEY (project_id,requirement_id,version)
+        REFERENCES requirement_versions(project_id,requirement_id,version),
+    FOREIGN KEY (project_id,task_id) REFERENCES tasks(project_id,task_id)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS artifacts (
