@@ -10,11 +10,15 @@ use crate::{
     writer::WriterError,
 };
 
+mod maintenance;
 mod planner;
+pub use maintenance::start_maintainer;
 pub use planner::start_planner;
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("maintenance period must be positive and fit the monotonic clock")]
+    InvalidPeriod,
     #[error(transparent)]
     Writer(#[from] WriterError),
     #[error("project background task failed: {0}")]

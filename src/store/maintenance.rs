@@ -72,6 +72,21 @@ pub enum MaintenanceResult {
 }
 
 impl Store {
+    /// A single cadence per project, including between reviews. Dropping
+    /// the driver's guard lets a replacement timer register after shutdown.
+    pub(crate) fn register_timer(&mut self, project: &str) -> Result<std::sync::Arc<()>> {
+        if !self.schedules.contains_key(project) {
+            return Err(Error::UnknownProject);
+        }
+        let timer = self.maintenance_timers.entry(project.into()).or_default();
+        if timer.upgrade().is_some() {
+            return Err(Error::TimerActive);
+        }
+        let guard = std::sync::Arc::new(());
+        *timer = std::sync::Arc::downgrade(&guard);
+        Ok(guard)
+    }
+
     /// Called only by the maintenance timer. An overlapping tick is skipped.
     pub fn start_maintenance(&mut self, project: &str) -> Result<Option<MaintenanceJob>> {
         let now = self.reclaim_due(project)?;

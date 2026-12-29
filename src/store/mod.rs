@@ -152,6 +152,10 @@ pub enum Error {
     InvalidPolicy,
     #[error("a Planner is already running for this project")]
     PlannerActive,
+    #[error("a maintenance timer is already running for this project")]
+    TimerActive,
+    #[error("the project has not been configured")]
+    UnknownProject,
     #[error("permission denied")]
     Forbidden,
     #[error("missing project, caller or request ID")]
@@ -182,6 +186,7 @@ pub struct Store {
     db: Connection,
     schedules: HashMap<String, Schedule>,
     planning_events: HashMap<String, tokio::sync::watch::Sender<()>>,
+    maintenance_timers: HashMap<String, std::sync::Weak<()>>,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
     observed_at: i64,
     policy: LeasePolicy,
@@ -272,6 +277,7 @@ impl Store {
             storage: None,
             schedules,
             planning_events: HashMap::new(),
+            maintenance_timers: HashMap::new(),
             policy,
             clock: Box::new(clock),
             observed_at,
