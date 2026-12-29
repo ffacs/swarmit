@@ -67,6 +67,27 @@ struct Submission<'a> {
 }
 
 impl Store {
+    /// The transport could not express this envelope as exactly one Outcome.
+    /// Keep a receipt for all fields, even conflicting or unknown values.
+    pub(crate) fn reject_delivery(
+        &mut self,
+        call: Call<'_>,
+        binding: &Binding,
+        digest: [u8; 32],
+        reason: Rejection,
+    ) -> Result<Delivered> {
+        self.write::<_, fn(&mut Schedule)>(
+            call,
+            Role::Slave,
+            "DeliverTask",
+            &digest,
+            |db, _, now| {
+                leases::live_expiry(db, call, binding, now)?;
+                Err(reason.into())
+            },
+        )
+    }
+
     pub fn deliver_task(
         &mut self,
         call: Call<'_>,

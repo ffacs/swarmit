@@ -1,5 +1,7 @@
 //! Authenticated gRPC handlers. Transport fields never choose a caller.
 //! The same gateway and Store operations are available to the Web UI.
+use std::{num::NonZeroU16, sync::Arc};
+use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status, metadata::MetadataMap};
 
 use crate::{
@@ -8,6 +10,7 @@ use crate::{
     store::{self, Role},
 };
 
+mod delivery;
 mod error;
 mod leases;
 mod requirements;
@@ -18,6 +21,7 @@ pub use error::rejection;
 #[derive(Clone)]
 pub struct Master {
     gateway: Gateway,
+    verification: Arc<Semaphore>,
 }
 
 fn credential(metadata: &MetadataMap) -> Result<Credential, AccessError> {
@@ -40,7 +44,16 @@ async fn rejected_digest<T: prost::Message + Send + 'static>(body: T) -> Result<
 
 impl Master {
     pub fn new(gateway: Gateway) -> Self {
-        Self { gateway }
+        Self::with_verification_limit(gateway, NonZeroU16::new(4).unwrap())
+    }
+
+    /// All clones share the same limit. Busy callers can retry with the same
+    /// request ID without parking entire delivery bodies in a waiting queue.
+    pub fn with_verification_limit(gateway: Gateway, limit: NonZeroU16) -> Self {
+        Self {
+            gateway,
+            verification: Arc::new(Semaphore::new(limit.get().into())),
+        }
     }
 
     fn request<T>(

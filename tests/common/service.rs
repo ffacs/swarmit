@@ -45,3 +45,24 @@ pub fn request<T>(caller: &str, message: T) -> Request<T> {
     );
     req
 }
+
+pub async fn assigned(server: &Master, who: &str, key: &str) -> swarmit::rpc::Assignment {
+    use swarmit::rpc::{ClaimTaskRequest, claim_task_response::Result as Poll};
+    let poll = server
+        .claim_task(request(
+            who,
+            ClaimTaskRequest {
+                project_id: "survey".into(),
+                request_id: key.into(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .result
+        .unwrap();
+    match poll {
+        Poll::Assigned(task) => *task,
+        other => panic!("expected an assignment, got {other:?}"),
+    }
+}
