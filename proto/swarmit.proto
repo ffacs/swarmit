@@ -269,6 +269,9 @@ message Assignment {
   repeated PinnedArtifact artifacts = 10;
   Failure last_failure = 11;
   optional string guidance = 12;
+  // Master clock at the lease check, refreshed on replay. The Slave can
+  // bound its local deadline without assuming synchronized wall clocks.
+  int64 observed_at = 13;
 }
 
 enum ArtifactKind {
@@ -328,6 +331,7 @@ message RenewLeaseRequest {
 message RenewLeaseResponse {
   string lease_id = 1;
   int64 expires_at = 2;
+  int64 observed_at = 3;
 }
 
 enum Outcome {

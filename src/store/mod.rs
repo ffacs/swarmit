@@ -294,6 +294,12 @@ impl Store {
         self.schedules.get(project)
     }
 
+    /// Read in the same writer operation as a successful claim or renewal.
+    /// Replays observe time as well, even when they leave the deadline alone.
+    pub(crate) fn observed_at(&self) -> i64 {
+        self.observed_at
+    }
+
     /// A deterministic rejection rolls back the operation but keeps its
     /// receipt. System errors roll back both, so the same request can retry.
     fn write<R: Serialize + DeserializeOwned, Publish: FnOnce(&mut Schedule)>(
