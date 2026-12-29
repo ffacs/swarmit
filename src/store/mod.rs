@@ -14,6 +14,7 @@ use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 
 mod adoption;
 mod artifacts;
+mod attachments;
 mod conflicts;
 mod delivery;
 mod failures;
@@ -27,6 +28,7 @@ mod status;
 mod tasks;
 pub use adoption::{ArtifactView, GraphView, Plan, TaskView};
 pub use artifacts::{Artifact, ArtifactKind, PinnedArtifact};
+pub use attachments::{Attachment, PreparedUpload, Upload, UploadHeader};
 pub use conflicts::{Conflict, ConflictReport};
 pub use delivery::{Delivered, DeliveryExtras, Outcome};
 pub use failures::{FailedTask, Failure, TaskRetried};
@@ -109,6 +111,10 @@ pub enum Rejection {
     InvalidRevision,
     #[error("only success may publish outputs, attachments or revisions")]
     InvalidDelivery,
+    #[error("invalid attachment name, size or digest")]
+    InvalidAttachment,
+    #[error("attachment exceeds the configured size limit")]
+    AttachmentTooLarge,
     #[error("the replacement must contain at least one task")]
     EmptySplit,
     #[error("invalid or duplicate local task ID: {0}")]
@@ -150,6 +156,12 @@ pub enum Error {
     MissingSnapshot,
     #[error("provide the original file or Git configuration for {project}/{id} before recovery")]
     MissingSource { project: String, id: String },
+    #[error("attachment storage is not available")]
+    StorageUnavailable,
+    #[error("the attachment store is incomplete or inconsistent")]
+    InconsistentStorage,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     #[error(transparent)]
     Rejected(#[from] Rejection),
     #[error(transparent)]
@@ -168,6 +180,7 @@ pub struct Store {
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
     observed_at: i64,
     policy: LeasePolicy,
+    storage: Option<std::sync::Arc<attachments::Storage>>,
 }
 
 impl Store {
@@ -251,6 +264,7 @@ impl Store {
         }
         Ok(Self {
             db,
+            storage: None,
             schedules,
             policy,
             clock: Box::new(clock),

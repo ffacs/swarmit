@@ -256,6 +256,48 @@ CREATE TABLE IF NOT EXISTS artifact_publications (
 CREATE INDEX IF NOT EXISTS published_revisions ON artifact_publications(project_id,artifact_id,result_revision);
 CREATE INDEX IF NOT EXISTS published_locations ON artifact_publications(project_id,artifact_id,uri);
 
+CREATE TABLE IF NOT EXISTS attachment_storage (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    directory_id TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS upload_headers (
+    project_id TEXT NOT NULL,
+    caller_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    method TEXT NOT NULL DEFAULT 'UploadAttachment' CHECK(method='UploadAttachment'),
+    fingerprint BLOB NOT NULL,
+    PRIMARY KEY (project_id,caller_id,request_id),
+    FOREIGN KEY (project_id,caller_id,method,request_id)
+        REFERENCES receipts(project_id,caller_id,method,request_id) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS attachments (
+    project_id TEXT NOT NULL,
+    attachment_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK(size_bytes>=0),
+    sha256 TEXT NOT NULL,
+    storage_key TEXT NOT NULL UNIQUE,
+    PRIMARY KEY (project_id,attachment_id),
+    FOREIGN KEY (project_id,task_id,lease_id) REFERENCES attempts(project_id,task_id,lease_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS staged_files ON attachments(project_id,lease_id);
+
+CREATE TABLE IF NOT EXISTS delivery_attachments (
+    project_id TEXT NOT NULL,
+    delivery_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    attachment_id TEXT NOT NULL,
+    PRIMARY KEY (project_id,delivery_id,position),
+    UNIQUE (project_id,attachment_id),
+    FOREIGN KEY (project_id,delivery_id) REFERENCES deliveries(project_id,delivery_id),
+    FOREIGN KEY (project_id,attachment_id) REFERENCES attachments(project_id,attachment_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS input_refs (
     project_id TEXT NOT NULL,
     consumer_id TEXT NOT NULL,
