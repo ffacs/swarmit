@@ -16,6 +16,15 @@ use anyhow::{Context, Result};
 use tracing_subscriber::{filter, layer::SubscriberExt, util::SubscriberInitExt};
 
 pub fn run(command: impl Future<Output = Result<()>>) -> Result<ExitCode> {
+    run_with_completion(command, std::convert::identity)
+}
+
+/// Finalize process resources after Tokio has dropped the remaining tasks
+/// but while the nonblocking diagnostic queue is still available.
+pub fn run_with_completion<T>(
+    command: impl Future<Output = T>,
+    complete: impl FnOnce(T) -> Result<()>,
+) -> Result<ExitCode> {
     let runtime = tokio::runtime::Runtime::new()?;
     let (logs, finished) = start(io::stderr())?;
     let sender = logs.sender.clone();
@@ -35,7 +44,7 @@ pub fn run(command: impl Future<Output = Result<()>>) -> Result<ExitCode> {
     drop(runtime);
     // Even the final diagnostic must use the queue. A direct eprintln
     // could block forever on stderr's lock if the pipe is already full.
-    let code = match result {
+    let code = match complete(result) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error:#}");

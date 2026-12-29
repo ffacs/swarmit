@@ -27,6 +27,8 @@ enum Command {
     Artifact(artifact::Command),
     /// Validate a Master configuration, access list and initial artifacts offline.
     Check(master::MasterFile),
+    /// Recover local project state and serve the Master.
+    Master(master::MasterFile),
     /// Submit and revise goals or restart failed planning.
     #[command(subcommand)]
     Requirement(requirement::Command),
@@ -45,6 +47,7 @@ enum Command {
 pub fn run() -> Result<std::process::ExitCode> {
     match Cli::parse().command {
         Command::Check(command) => command.check(),
+        Command::Master(command) => return command.run(),
         Command::Artifact(command) => {
             return tokio::runtime::Runtime::new()?.block_on(command.run());
         }
