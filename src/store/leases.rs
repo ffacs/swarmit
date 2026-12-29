@@ -308,6 +308,7 @@ pub(super) fn expire(db: &Connection, project: &str, now: i64) -> Result<Vec<fai
 fn empty_queue(db: &Connection, project: &str) -> Result<Claim<Binding>> {
     let running = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM attempts WHERE project_id=?1 AND ended_at IS NULL)
+         OR EXISTS(SELECT 1 FROM maintenance_runs WHERE project_id=?1 AND result IS NULL)
          OR EXISTS(SELECT 1 FROM current_requirements WHERE project_id=?1 AND state IN ('PENDING_PLAN','PLANNING'))",
         [project],
         |r| r.get::<_, bool>(0),

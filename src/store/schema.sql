@@ -21,6 +21,15 @@ CREATE TABLE IF NOT EXISTS requirements (
     UNIQUE (project_id,requirement_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS maintenance_runs (
+    project_id TEXT NOT NULL REFERENCES projects,
+    invocation_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    result BLOB,
+    PRIMARY KEY (project_id,invocation_id)
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS active_review ON maintenance_runs(project_id) WHERE result IS NULL;
+
 CREATE TABLE IF NOT EXISTS requirement_versions (
     project_id TEXT NOT NULL,
     requirement_id TEXT NOT NULL,
@@ -80,6 +89,7 @@ CREATE TABLE IF NOT EXISTS dependencies (
     FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, task_id),
     FOREIGN KEY (project_id, depends_on) REFERENCES tasks(project_id, task_id)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS successors ON dependencies(project_id,depends_on,task_id);
 
 CREATE TABLE IF NOT EXISTS plan_tasks (
     project_id TEXT NOT NULL,
@@ -91,6 +101,7 @@ CREATE TABLE IF NOT EXISTS plan_tasks (
         REFERENCES requirement_versions(project_id,requirement_id,version),
     FOREIGN KEY (project_id,task_id) REFERENCES tasks(project_id,task_id)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS task_plans ON plan_tasks(project_id,task_id,requirement_id,version);
 
 CREATE TABLE IF NOT EXISTS adopted_plans (
     project_id TEXT NOT NULL,

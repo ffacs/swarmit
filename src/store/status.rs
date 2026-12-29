@@ -66,6 +66,7 @@ pub struct TaskStatus {
 pub(super) fn complete(db: &Connection, project: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM current_requirements WHERE project_id=?1 AND state<>'PLANNED')
+         AND NOT EXISTS(SELECT 1 FROM maintenance_runs WHERE project_id=?1 AND result IS NULL)
          AND NOT EXISTS(SELECT 1 FROM tasks WHERE project_id=?1 AND status NOT IN ('DONE','DELETED','REPLACED'))",
         [project], |r|r.get(0),
     )?)
@@ -89,18 +90,12 @@ impl Store {
             )
             .optional()?
             .unwrap_or(0);
-        let mut requirements = requirements(&db, call, selected)?;
-        let tasks = tasks(&db, call.project)?;
-        let by_id: HashMap<_, _> = tasks.iter().map(|t| (t.task_id.as_str(), t)).collect();
-        for requirement in &mut requirements {
-            for revision in requirement
-                .history
-                .iter_mut()
-                .chain([&mut requirement.current])
-            {
-                revision.active_task_ids = active_ids(&revision.task_ids, &by_id);
-            }
-        }
+        let (requirements, tasks) = records(
+            &db,
+            call.project,
+            call.role == Role::Admin,
+            History::Selected(selected),
+        )?;
         let mut pending_decisions = Vec::new();
         for requirement in &requirements {
             if requirement.current.state == PlanningState::PlanFailed {
@@ -148,11 +143,22 @@ fn active_ids(planned: &[String], by_id: &HashMap<&str, &TaskStatus>) -> Vec<Str
     active.into_iter().collect()
 }
 
-fn requirements(
+pub(super) enum History<'a> {
+    All,
+    Selected(Option<&'a str>),
+}
+
+pub(super) fn records(
     db: &Connection,
-    call: Call<'_>,
-    selected: Option<&str>,
-) -> Result<Vec<RequirementStatus>> {
+    project: &str,
+    admin: bool,
+    include: History<'_>,
+) -> Result<(Vec<RequirementStatus>, Vec<TaskStatus>)> {
+    let all = matches!(include, History::All);
+    let selected = match include {
+        History::All => None,
+        History::Selected(id) => id,
+    };
     let mut links = db.prepare_cached(
         "SELECT task_id FROM plan_tasks WHERE project_id=?1 AND requirement_id=?2 AND version=?3 ORDER BY task_id",
     )?;
@@ -160,10 +166,10 @@ fn requirements(
         "SELECT r.requirement_id,r.submitter,r.current_version,v.version,v.goal,v.author,v.created_at,
                 v.state,v.next_retry_at,v.last_error,v.failure_id
          FROM requirements r JOIN requirement_versions v USING(project_id,requirement_id)
-         WHERE r.project_id=?1 AND (v.version=r.current_version OR r.requirement_id=?2)
+         WHERE r.project_id=?1 AND (v.version=r.current_version OR r.requirement_id=?2 OR ?3)
          ORDER BY r.creation_order,v.version",
     )?;
-    let mut rows = query.query(params![call.project, selected])?;
+    let mut rows = query.query(params![project, selected, all])?;
     let mut result = Vec::new();
     let mut history = Vec::new();
     while let Some(row) = rows.next()? {
@@ -178,21 +184,13 @@ fn requirements(
             created_at: row.get(6)?,
             state: row.get(7)?,
             next_retry_at: if current { row.get(8)? } else { None },
-            last_error: if call.role == Role::Admin {
-                row.get(9)?
-            } else {
-                None
-            },
-            failure_id: if current && call.role == Role::Admin {
-                row.get(10)?
-            } else {
-                None
-            },
+            last_error: if admin { row.get(9)? } else { None },
+            failure_id: if current && admin { row.get(10)? } else { None },
             task_ids: links
-                .query_map(params![call.project, id, version], |r| r.get(0))?
+                .query_map(params![project, id, version], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?,
         };
-        if selected == Some(id.as_str()) {
+        if all || selected == Some(id.as_str()) {
             history.push(revision.clone());
         }
         if current {
@@ -207,7 +205,18 @@ fn requirements(
     if selected.is_some_and(|id| !result.iter().any(|r| r.requirement_id == id)) {
         return Err(Rejection::MissingRequirement.into());
     }
-    Ok(result)
+    let tasks = tasks(db, project)?;
+    let by_id: HashMap<_, _> = tasks.iter().map(|t| (t.task_id.as_str(), t)).collect();
+    for requirement in &mut result {
+        for revision in requirement
+            .history
+            .iter_mut()
+            .chain([&mut requirement.current])
+        {
+            revision.active_task_ids = active_ids(&revision.task_ids, &by_id);
+        }
+    }
+    Ok((result, tasks))
 }
 
 fn tasks(db: &Connection, project: &str) -> Result<Vec<TaskStatus>> {

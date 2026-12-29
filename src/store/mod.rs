@@ -16,6 +16,7 @@ mod adoption;
 mod delivery;
 mod failures;
 mod leases;
+mod maintenance;
 mod planning;
 mod requirements;
 mod split;
@@ -26,6 +27,9 @@ pub use delivery::{Delivered, Outcome};
 pub use failures::{FailedTask, Failure, TaskRetried};
 pub use leases::{
     Assignment, Binding, Blocker, Claim, LeasePolicy, PlanningBlockReason, PlanningBlocker, Renewal,
+};
+pub use maintenance::{
+    Execution, MaintenanceInput, MaintenanceJob, MaintenanceProposal, MaintenanceResult, Operation,
 };
 pub use planning::{PlanFailure, PlanningInput, PlanningJob, PlanningResult};
 pub use requirements::{AcceptedRequirement, PlanningState};
@@ -99,6 +103,12 @@ pub enum Rejection {
     MissingTask,
     #[error("task version changed")]
     StaleNode,
+    #[error("graph changed during maintenance")]
+    StaleGraph,
+    #[error("maintenance can only edit a pending task")]
+    NotPending,
+    #[error("dependency does not exist")]
+    MissingEdge,
     #[error("artifact revision changed")]
     StaleArtifact,
     #[error("task still has direct successors: {0:?}")]
@@ -171,6 +181,8 @@ impl Store {
              WHERE state='PLANNING'",
             [],
         )?;
+        // An interrupted review must wait for the next timer tick.
+        tx.execute("DELETE FROM maintenance_runs WHERE result IS NULL", [])?;
         let projects = tx
             .prepare("SELECT project_id FROM projects")?
             .query_map([], |row| row.get::<_, String>(0))?
