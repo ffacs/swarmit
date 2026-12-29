@@ -1,15 +1,10 @@
 use crate::cli::connect::{Project, json, text};
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use clap::{ArgGroup, Args};
 use serde_json::json;
-use std::{
-    fs::File,
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
-};
+use std::{io::Write, path::PathBuf};
 use swarmit::{
     rpc::{self, TaskState},
-    service::MAX_REQUEST_BYTES,
     store::Grant,
 };
 
@@ -54,7 +49,7 @@ impl Add {
         // the receipt, including whitespace and integers above 2^53.
         let payload = match (self.payload, self.payload_file) {
             (Some(value), None) => value.into_bytes(),
-            (None, Some(path)) => payload_file(&path)?,
+            (None, Some(path)) => crate::cli::request_file(&path, "payload")?,
             _ => bail!("supply one of --payload and --payload-file"),
         };
         let body = rpc::AddTaskRequest {
@@ -78,24 +73,6 @@ impl Add {
         )
         .await
     }
-}
-
-fn payload_file(path: &Path) -> Result<Vec<u8>> {
-    let input: Box<dyn Read> = if path == Path::new("-") {
-        Box::new(io::stdin().lock())
-    } else {
-        Box::new(File::open(path).context("cannot open payload file")?)
-    };
-    let mut bytes = vec![];
-    input
-        .take(MAX_REQUEST_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .context("cannot read payload")?;
-    ensure!(
-        bytes.len() <= MAX_REQUEST_BYTES,
-        "payload exceeds the {MAX_REQUEST_BYTES} byte gRPC limit"
-    );
-    Ok(bytes)
 }
 
 #[derive(Args)]

@@ -1,8 +1,9 @@
 mod connect;
+mod requirement;
 mod task;
 mod token;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 
 /// Coordinate stateless agents around a shared project.
@@ -15,6 +16,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Submit and revise goals or restart failed planning.
+    #[command(subcommand)]
+    Requirement(requirement::Command),
     /// Review and administer project tasks.
     #[command(subcommand)]
     Task(task::Command),
@@ -26,8 +30,34 @@ enum Command {
 pub fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Token(command) => command.run(),
+        Command::Requirement(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
         Command::Task(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
     }
+}
+
+fn request_file(path: &std::path::Path, field: &str) -> Result<Vec<u8>> {
+    use std::{
+        fs::File,
+        io::{self, Read},
+        path::Path,
+    };
+    use swarmit::service::MAX_REQUEST_BYTES;
+
+    let input: Box<dyn Read> = if path == Path::new("-") {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(File::open(path).with_context(|| format!("cannot open {field} file"))?)
+    };
+    let mut bytes = vec![];
+    input
+        .take(MAX_REQUEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {field}"))?;
+    ensure!(
+        bytes.len() <= MAX_REQUEST_BYTES,
+        "{field} exceeds the {MAX_REQUEST_BYTES} byte gRPC limit"
+    );
+    Ok(bytes)
 }
 
 #[cfg(test)]
