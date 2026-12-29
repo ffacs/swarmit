@@ -24,6 +24,7 @@ pub struct Master {
     gateway: Gateway,
     verification: Arc<Semaphore>,
     uploads: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
 }
 
 fn credential(metadata: &MetadataMap) -> Result<Credential, AccessError> {
@@ -56,6 +57,7 @@ impl Master {
             gateway,
             verification: Arc::new(Semaphore::new(limit.get().into())),
             uploads: Arc::new(Semaphore::new(64)),
+            reads: Arc::new(Semaphore::new(64)),
         }
     }
 

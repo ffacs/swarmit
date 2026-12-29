@@ -182,3 +182,99 @@ impl Master {
         Ok(Response::new(saved.into()))
     }
 }
+
+/// Fixed by the Master so a client cannot drive authorization checks by
+/// requesting arbitrarily small slices. There is no plaintext read-ahead.
+const DOWNLOAD_CHUNK: u64 = 256 * 1024;
+
+struct Reader {
+    download: store::Download,
+    offset: u64,
+    hash: sha2::Sha256,
+}
+
+impl Reader {
+    fn next(mut self) -> store::Result<(rpc::AttachmentChunk, Option<Self>)> {
+        use sha2::Digest;
+        let expected = self.download.descriptor();
+        let bytes = DOWNLOAD_CHUNK.min(expected.size_bytes - self.offset);
+        let mut data = vec![0; bytes as usize];
+        // Also open and validate a declared zero-length object.
+        self.download.read_at(self.offset, &mut data)?;
+        self.offset += bytes;
+        self.hash.update(&data);
+        let next = if self.offset == expected.size_bytes {
+            if crate::hex(&self.hash.finalize()) != expected.sha256 {
+                return Err(store::Error::InconsistentStorage);
+            }
+            None
+        } else {
+            Some(self)
+        };
+        Ok((rpc::AttachmentChunk { data }, next))
+    }
+}
+
+struct Outgoing {
+    auth: Authorized,
+    binding: store::Binding,
+    reads: Arc<Semaphore>,
+    reader: Option<Reader>,
+}
+
+impl Outgoing {
+    async fn next(mut self) -> Result<Option<(rpc::AttachmentChunk, Self)>, Status> {
+        let Some(reader) = self.reader.take() else {
+            return Ok(None);
+        };
+        self.auth.check()?;
+        // Queue without a file or buffer. Brief contention must not force
+        // an in-progress consumer to start over from byte zero.
+        let slot = time::timeout(IDLE, self.reads.clone().acquire_owned())
+            .await
+            .map_err(|_| Status::unavailable("attachment downloads busy"))?
+            .map_err(|_| Status::unavailable("attachment downloads busy"))?;
+        self.auth.check()?;
+        // Keep the permit with the buffer until the last check completes.
+        // A busy writer must not turn finished reads into an unbounded queue.
+        let result = file_io(move || Ok((reader.next()?, slot))).await;
+        // A client can pause before polling or lose its lease during disk I/O.
+        // Check the live binding immediately before releasing each chunk.
+        check_transfer(&self.auth, &self.binding, false).await?;
+        let ((chunk, next), _slot) = result?;
+        self.reader = next;
+        Ok((!chunk.data.is_empty()).then_some((chunk, self)))
+    }
+}
+
+impl Master {
+    pub async fn download_attachment(
+        &self,
+        request: Request<rpc::DownloadAttachmentRequest>,
+    ) -> Result<Response<tonic::codegen::BoxStream<rpc::AttachmentChunk>>, Status> {
+        let (auth, body) =
+            self.request(request, Role::Slave, |r| (&r.project_id, &r.request_id))?;
+        let binding = store::Binding {
+            task_id: body.task_id,
+            lease_id: body.lease_id,
+        };
+        let key = binding.clone();
+        let download = auth
+            .execute(move |s, c| s.download_attachment(c, &key, &body.attachment_id))
+            .await?;
+        let stream = Outgoing {
+            auth,
+            binding,
+            reads: self.reads.clone(),
+            reader: Some(Reader {
+                download,
+                offset: 0,
+                hash: Default::default(),
+            }),
+        };
+        Ok(Response::new(Box::pin(futures_util::stream::try_unfold(
+            stream,
+            Outgoing::next,
+        ))))
+    }
+}

@@ -99,6 +99,20 @@ impl Download {
     }
 
     pub fn open(self) -> Result<File> {
+        self.open_checked()
+    }
+
+    /// The demand-driven transport holds no file descriptor while an
+    /// authenticated consumer is stalled between chunks.
+    pub(crate) fn read_at(&self, offset: u64, data: &mut [u8]) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = self.open_checked()?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(data)?;
+        Ok(())
+    }
+
+    fn open_checked(&self) -> Result<File> {
         let path = self
             .storage
             .checked_path(&self.key, self.descriptor.size_bytes)?;
