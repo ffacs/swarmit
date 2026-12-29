@@ -143,7 +143,7 @@ fn status_redacts_planning_errors_and_shows_unresolved_work() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut store = Store::open(&file).unwrap();
     let r = store
-        .submit_requirement(member("alice", "new"), "Plan")
+        .submit_requirement(member("alice", "new"), "Plan for f-1")
         .unwrap();
     drop(store);
     rusqlite::Connection::open(&file).unwrap().execute_batch(
@@ -151,16 +151,43 @@ fn status_redacts_planning_errors_and_shows_unresolved_work() {
     ).unwrap();
     let mut store = Store::open(&file).unwrap();
     let privileged = store.project_status(admin("read"), None).unwrap();
-    assert_eq!(
-        privileged.requirements[0].current.last_error.as_deref(),
-        Some("admin detail")
-    );
+    let admin_view = serde_json::to_value(&privileged).unwrap();
+    let current = &admin_view["requirements"][0]["current"];
+    assert_eq!(current["last_error"], "admin detail");
+    assert_eq!(current["failure_id"], "f-1");
     let demoted = store
         .project_status(member("owner", "read"), Some(&r.requirement_id))
         .unwrap();
-    let json = serde_json::to_string(&demoted).unwrap();
-    assert!(!json.contains("admin detail") && !json.contains("f-1"));
-    assert_eq!(demoted.pending_decisions.len(), 1);
+    // A UUID or a member's goal may legitimately contain the same text as a
+    // failure ID. Check the restricted fields on every serialized revision.
+    let check_member = |status: &ProjectStatus, goals: &[&str]| {
+        let json = serde_json::to_value(status).unwrap();
+        let requirement = &json["requirements"][0];
+        let history = requirement["history"].as_array().unwrap();
+        assert_eq!(history.len(), goals.len());
+        for (revision, goal) in history.iter().zip(goals) {
+            assert_eq!(revision["goal"], *goal);
+        }
+        assert_eq!(requirement["current"], *history.last().unwrap());
+        for revision in history.iter().chain([&requirement["current"]]) {
+            assert!(revision.get("last_error").is_none());
+            assert!(revision.get("failure_id").is_none());
+        }
+        assert!(!json.to_string().contains("admin detail"));
+        assert!(
+            !json["pending_decisions"]
+                .to_string()
+                .contains(r#""failure_id":"#)
+        );
+    };
+    check_member(&demoted, &["Plan for f-1"]);
+    assert_eq!(
+        demoted.pending_decisions,
+        [Decision::Planning {
+            requirement_id: r.requirement_id.clone(),
+            version: 1
+        }]
+    );
     assert!(!demoted.project_complete);
     let blocked = store.claim_task(slave("s", "blocked")).unwrap();
     assert!(matches!(&blocked, Claim::Blocked{failed_requirements,..} if
@@ -180,6 +207,10 @@ fn status_redacts_planning_errors_and_shows_unresolved_work() {
     let prior = &revised.requirements[0].history[0];
     assert_eq!(prior.last_error.as_deref(), Some("admin detail"));
     assert_eq!(prior.failure_id, None);
+    let after_edit = store
+        .project_status(member("owner", "read"), Some(&r.requirement_id))
+        .unwrap();
+    check_member(&after_edit, &["Plan for f-1", "Again"]);
 }
 
 #[test]
