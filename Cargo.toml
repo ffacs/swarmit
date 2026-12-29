@@ -5,7 +5,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false }
+getrandom = { version = "0.4", features = ["std"] }
 git2 = { version = "0.22", default-features = false }
 prost = "0.14"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
