@@ -252,6 +252,49 @@ impl Schedule {
         }
     }
 
+    pub(crate) fn leaves(&self) -> impl Iterator<Item = &str> {
+        self.nodes
+            .keys()
+            .filter(|id| !self.dependents.contains_key(*id))
+            .map(String::as_str)
+    }
+
+    /// Splice a validated all-PENDING subgraph into the current indexes.
+    /// Every entry is ready because the parent's prerequisites were DONE.
+    pub(crate) fn apply_split(&mut self, parent: &str, mut children: Schedule) {
+        let original = self.nodes.remove(parent).expect("split parent exists");
+        debug_assert_eq!(original.status, Status::Running);
+        for dep in original.dependencies {
+            let targets = self.dependents.get_mut(&dep).expect("parent edge exists");
+            targets.retain(|id| id != parent);
+            for Reverse((_, entry)) in &children.ready {
+                targets.push(entry.clone());
+                children
+                    .nodes
+                    .get_mut(entry)
+                    .expect("entry exists")
+                    .dependencies
+                    .insert(dep.clone());
+            }
+        }
+        if let Some(successors) = self.dependents.remove(parent) {
+            // Each target loses one unfinished input and gains every exit.
+            let exits: Vec<_> = children.leaves().map(str::to_owned).collect();
+            for id in &successors {
+                let task = self.nodes.get_mut(id).expect("successor exists");
+                task.dependencies.remove(parent);
+                task.dependencies.extend(exits.iter().cloned());
+                task.remaining = task.remaining - 1 + exits.len();
+            }
+            for exit in exits {
+                children.dependents.insert(exit, successors.clone());
+            }
+        }
+        self.nodes.extend(children.nodes);
+        self.dependents.extend(children.dependents);
+        self.ready.append(&mut children.ready);
+    }
+
     /// Publish a newly committed claim. A rolled-back claim needs no action.
     pub fn apply_claim(&mut self, id: &str) -> Result<(), ScheduleError> {
         let head = self.next_ready() == Some(id);

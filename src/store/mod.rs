@@ -15,11 +15,12 @@ use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 mod delivery;
 mod failures;
 mod leases;
+mod split;
 mod tasks;
 pub use delivery::{Delivered, Outcome};
 pub use failures::{FailedTask, Failure, TaskRetried};
 pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Renewal};
-pub use tasks::{Access, Grant, NewTask, TaskCreated, TaskDeleted};
+pub use tasks::{Access, Grant, NewTask, ProposedTask, TaskCreated, TaskDeleted};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -72,6 +73,12 @@ pub enum Rejection {
     DuplicatePrerequisite(String),
     #[error("invalid artifact scope")]
     InvalidScope,
+    #[error("the replacement must contain at least one task")]
+    EmptySplit,
+    #[error("invalid or duplicate local task ID: {0}")]
+    InvalidLocalId(String),
+    #[error("the proposed graph contains a cycle")]
+    Cycle,
     #[error("task does not exist in the active graph")]
     MissingTask,
     #[error("task version changed")]

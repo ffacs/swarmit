@@ -16,12 +16,23 @@ pub enum Outcome {
         reason: String,
         help_request: Option<String>,
     },
+    Split {
+        tasks: Vec<ProposedTask>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delivered {
     pub delivery_id: String,
     pub status: Status,
+    #[serde(default)]
+    pub replacements: BTreeMap<String, String>,
+}
+
+enum Publication {
+    Success,
+    Release(failures::Release),
+    Replace(Schedule),
 }
 
 impl Store {
@@ -36,10 +47,11 @@ impl Store {
             Role::Slave,
             "DeliverTask",
             &(binding, outcome),
-            |db, _, now| {
+            |db, schedule, now| {
                 leases::live_expiry(db, call, binding, now)?;
                 let delivery_id = uuid::Uuid::new_v4().to_string();
-                let (outputs, release) = match outcome {
+                let mut replacements = BTreeMap::new();
+                let (outputs, publication) = match outcome {
                     Outcome::Success { outputs } => {
                         if !tasks::valid_json(outputs) {
                             return Err(Rejection::InvalidOutputs.into());
@@ -54,27 +66,36 @@ impl Store {
                              WHERE project_id=?1 AND task_id=?2",
                             [call.project, &binding.task_id],
                         )?;
-                        (Some(outputs), None)
+                        split::finish_branch(db, call.project, &binding.task_id)?;
+                        (Some(outputs), Publication::Success)
                     }
                     Outcome::Failure { reason, help_request } => {
                         let update = failures::report(db, call.project, binding, now, reason, help_request.as_deref())?;
-                        (None, Some(update))
+                        (None, Publication::Release(update))
+                    }
+                    Outcome::Split { tasks } => {
+                        let (mapping, next) = split::replace(
+                            db, call.project, schedule.ok_or(Rejection::MissingTask)?, binding, tasks, now,
+                        )?;
+                        replacements = mapping;
+                        (None, Publication::Replace(next))
                     }
                 };
-                let status = release.as_ref().map_or(Status::Done, |change| change.status);
-                db.execute(
+                let status = db.query_row(
                     "INSERT INTO deliveries(project_id, delivery_id, task_id, lease_id, status, outputs)
-                     SELECT project_id,?2,task_id,?4,status,?5 FROM tasks WHERE project_id=?1 AND task_id=?3",
+                     SELECT project_id,?2,task_id,?4,status,?5 FROM tasks WHERE project_id=?1 AND task_id=?3
+                     RETURNING status",
                     params![call.project, delivery_id, binding.task_id, binding.lease_id, outputs],
+                    |r| r.get(0),
                 )?;
                 Ok((
-                    Delivered { delivery_id, status },
-                    move |schedule: &mut Schedule| {
-                        if let Some(update) = release {
-                            update.publish(call.project, schedule);
-                        } else {
+                    Delivered { delivery_id, status, replacements },
+                    move |schedule: &mut Schedule| match publication {
+                        Publication::Success => {
                             schedule.apply_success(&binding.task_id).expect("committed task was running");
                         }
+                        Publication::Release(update) => update.publish(call.project, schedule),
+                        Publication::Replace(children) => schedule.apply_split(&binding.task_id, children),
                     },
                 ))
             },
@@ -131,15 +152,26 @@ pub(super) fn try_cleanup_inputs(db: &Connection, project: &str, consumer: Optio
 
 fn cleanup_inputs(db: &Connection, project: &str, consumer: Option<&str>) -> Result<()> {
     if let Some(id) = consumer {
+        // Keep the recursive row on the outside of the join so SQLite looks
+        // up a single (project_id, child_id) at each level of a deep split.
         db.execute(
-            "DELETE FROM input_refs WHERE project_id=?1 AND consumer_id=?2
-             AND EXISTS (SELECT 1 FROM tasks WHERE project_id=?1 AND task_id=?2 AND status='DONE')",
-            [project, id],
+            "WITH RECURSIVE finished(id) AS (
+                SELECT ?2
+                UNION ALL SELECT r.parent_id FROM finished f CROSS JOIN replacements r ON r.child_id=f.id
+                WHERE r.project_id=?1 AND r.branch_done=1 AND NOT EXISTS (
+                    SELECT 1 FROM replacements s WHERE s.project_id=?1
+                    AND s.parent_id=r.parent_id AND s.branch_done=0)
+             )
+             DELETE FROM input_refs WHERE project_id=?1 AND consumer_id IN (SELECT id FROM finished)",
+            [project,id],
         )?;
     } else {
         db.execute(
-            "DELETE FROM input_refs WHERE project_id=?1 AND consumer_id IN
-                (SELECT task_id FROM tasks WHERE project_id=?1 AND status='DONE')",
+            "DELETE FROM input_refs WHERE project_id=?1 AND consumer_id IN (
+                SELECT task_id FROM tasks WHERE project_id=?1 AND status='DONE'
+                UNION SELECT parent_id FROM replacements WHERE project_id=?1
+                      GROUP BY parent_id HAVING min(branch_done)=1
+             )",
             [project],
         )?;
     }

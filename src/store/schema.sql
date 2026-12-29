@@ -117,4 +117,17 @@ CREATE TABLE IF NOT EXISTS input_refs (
     FOREIGN KEY (project_id, producer_id, delivery_id) REFERENCES deliveries(project_id, task_id, delivery_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS replacements (
+    project_id TEXT NOT NULL,
+    parent_id TEXT NOT NULL,
+    local_id TEXT NOT NULL,
+    child_id TEXT NOT NULL,
+    branch_done INTEGER NOT NULL DEFAULT 0 CHECK (branch_done IN (0,1)),
+    PRIMARY KEY (project_id, parent_id, local_id),
+    UNIQUE (project_id, child_id),
+    FOREIGN KEY (project_id, parent_id) REFERENCES tasks(project_id, task_id),
+    FOREIGN KEY (project_id, child_id) REFERENCES tasks(project_id, task_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS unfinished_children ON replacements(project_id, parent_id) WHERE branch_done=0;
+
 COMMIT;

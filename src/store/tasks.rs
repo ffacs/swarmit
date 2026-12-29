@@ -17,12 +17,21 @@ pub struct Grant {
     pub paths: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewTask {
     pub depends_on: Vec<String>,
     /// The original Protobuf bytes. Empty means absent, b"null" is a value.
     pub payload: Vec<u8>,
+    #[serde(default)]
     pub scope: Vec<Grant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProposedTask {
+    pub id: String,
+    #[serde(flatten)]
+    pub task: NewTask,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,13 +63,16 @@ pub(super) fn valid_json(bytes: &[u8]) -> bool {
 fn check_scope(db: &Connection, project: &str, grants: &[Grant]) -> Result<()> {
     let mut seen = HashSet::new();
     for grant in grants {
-        if !seen.insert((&grant.id, grant.access))
-            || grant.id.trim().is_empty()
+        if grant.id.trim().is_empty()
             || grant.paths.iter().any(|path| {
                 path.contains(['\\', '\0'])
                     || path.split('/').any(|part| matches!(part, "" | "." | ".."))
             })
-            || !db.query_row(
+        {
+            return Err(Rejection::InvalidScope.into());
+        }
+        if seen.insert(&grant.id)
+            && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM artifacts WHERE project_id=?1 AND artifact_id=?2)",
                 [project, &grant.id],
                 |r| r.get::<_, bool>(0),
@@ -72,41 +84,53 @@ fn check_scope(db: &Connection, project: &str, grants: &[Grant]) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn validate(db: &Connection, project: &str, task: &NewTask) -> Result<()> {
+    if !valid_json(&task.payload) {
+        return Err(Rejection::InvalidPayload.into());
+    }
+    check_scope(db, project, &task.scope)?;
+    let mut seen = HashSet::new();
+    for id in &task.depends_on {
+        if !seen.insert(id) {
+            return Err(Rejection::DuplicatePrerequisite(id.clone()).into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn insert_node(db: &Connection, project: &str, task: &NewTask) -> Result<(String, u64)> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let order = db.query_row(
+        "INSERT INTO tasks(project_id, task_id, payload, scope, status)
+         VALUES (?1,?2,?3,?4,'PENDING') RETURNING creation_order",
+        params![project, id, task.payload, serde_json::to_vec(&task.scope)?],
+        |row| row.get(0),
+    )?;
+    Ok((id, order))
+}
+
+pub(super) fn connect(db: &Connection, project: &str, source: &str, target: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO dependencies(project_id, task_id, depends_on) VALUES (?1,?2,?3)",
+        [project, target, source],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn add_task(&mut self, call: Call<'_>, task: &NewTask) -> Result<TaskCreated> {
         self.write(call, Role::Admin, "AddTask", task, |db, schedule, _| {
-            if !valid_json(&task.payload) {
-                return Err(Rejection::InvalidPayload.into());
-            }
-            check_scope(db, call.project, &task.scope)?;
-            let mut seen = HashSet::new();
+            validate(db, call.project, task)?;
             for id in &task.depends_on {
-                if !seen.insert(id) {
-                    return Err(Rejection::DuplicatePrerequisite(id.clone()).into());
-                }
                 // The scheduling index excludes DELETED and REPLACED history.
                 if schedule.and_then(|s| s.node(id)).is_none() {
                     return Err(Rejection::MissingPrerequisite(id.clone()).into());
                 }
             }
-            let id = uuid::Uuid::new_v4().to_string();
             bump_graph(db, call.project)?;
-            let order = db.query_row(
-                "INSERT INTO tasks(project_id, task_id, payload, scope, status)
-                 VALUES (?1,?2,?3,?4,'PENDING') RETURNING creation_order",
-                params![
-                    call.project,
-                    id,
-                    task.payload,
-                    serde_json::to_vec(&task.scope)?
-                ],
-                |row| row.get(0),
-            )?;
+            let (id, order) = insert_node(db, call.project, task)?;
             for dep in &task.depends_on {
-                db.execute(
-                    "INSERT INTO dependencies(project_id, task_id, depends_on) VALUES (?1,?2,?3)",
-                    [call.project, &id, dep],
-                )?;
+                connect(db, call.project, dep, &id)?;
             }
             Ok((
                 TaskCreated {
