@@ -92,6 +92,18 @@ CREATE TABLE IF NOT EXISTS plan_tasks (
     FOREIGN KEY (project_id,task_id) REFERENCES tasks(project_id,task_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS adopted_plans (
+    project_id TEXT NOT NULL,
+    requirement_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    invocation_id TEXT NOT NULL,
+    adopted_at INTEGER NOT NULL,
+    mapping BLOB NOT NULL,
+    PRIMARY KEY (project_id,requirement_id,version),
+    FOREIGN KEY (project_id,requirement_id,version)
+        REFERENCES requirement_versions(project_id,requirement_id,version)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS artifacts (
     project_id TEXT NOT NULL REFERENCES projects,
     artifact_id TEXT NOT NULL,

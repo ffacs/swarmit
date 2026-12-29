@@ -12,6 +12,7 @@ use thiserror::Error;
 
 use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 
+mod adoption;
 mod delivery;
 mod failures;
 mod leases;
@@ -20,6 +21,7 @@ mod requirements;
 mod split;
 mod status;
 mod tasks;
+pub use adoption::{ArtifactView, GraphView, Plan, TaskView};
 pub use delivery::{Delivered, Outcome};
 pub use failures::{FailedTask, Failure, TaskRetried};
 pub use leases::{
@@ -97,6 +99,8 @@ pub enum Rejection {
     MissingTask,
     #[error("task version changed")]
     StaleNode,
+    #[error("artifact revision changed")]
+    StaleArtifact,
     #[error("task still has direct successors: {0:?}")]
     HasDependents(Vec<String>),
     #[error("cannot delete a {status:?} task with successors {successors:?}")]

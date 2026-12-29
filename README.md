@@ -2,7 +2,7 @@
 
 Swarmit is a general-purpose framework for coordinating multiple AI agents. Given a goal, agents plan the work, tackle independent tasks in parallel and pass their results to one another.
 
-**Status** — The Rust library supports creating tasks, [claiming and renewing leases](src/store/leases.rs) and [delivering JSON results](src/store/delivery.rs). Run `cargo test` to exercise the SQLite-backed workflow, including [the survey example](tests/delivery.rs) and crash recovery. The Master service, Slave, CLI and Web UI are still in development.
+**Status** — The Rust library supports versioned requirements, [plan adoption](src/store/adoption.rs), [leases](src/store/leases.rs), [JSON results and splits](src/store/delivery.rs) and [administrator retries](src/store/failures.rs). Run `cargo test` to exercise the SQLite-backed workflow, including [the survey example](tests/adoption.rs) and crash recovery. The Master service, Slave, CLI and Web UI are still in development.
 
 ## From survey responses to a research brief
 

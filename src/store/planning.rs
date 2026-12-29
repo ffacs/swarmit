@@ -20,6 +20,7 @@ pub struct PlanningInput {
     pub last_error: Option<String>,
     pub failures: u32,
     pub conflicts: u32,
+    pub graph: GraphView,
 }
 
 impl PlanningJob {
@@ -46,8 +47,13 @@ pub enum PlanFailure {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlanningResult {
+    Planned {
+        mapping: std::collections::BTreeMap<String, String>,
+    },
     RetryAt(i64),
-    Failed { failure_id: String },
+    Failed {
+        failure_id: String,
+    },
     Superseded,
 }
 
@@ -64,11 +70,14 @@ impl Store {
              ORDER BY COALESCE(v.next_retry_at,v.created_at), v.creation_order LIMIT 1",
             params![project,now],
             |r| Ok(PlanningInput {
-                project_id:project.to_owned(),requirement_id:r.get(0)?,version:r.get(1)?,
+                project_id:project.to_owned(),requirement_id:r.get(0)?,version:r.get(1)?,graph:GraphView::default(),
                 goal:r.get(2)?,previous_goal:r.get(3)?,last_error:r.get(4)?,failures:r.get(5)?,conflicts:r.get(6)?,
             }),
         ).optional()?;
-        let Some(input) = input else { return Ok(None) };
+        let Some(mut input) = input else {
+            return Ok(None);
+        };
+        input.graph = GraphView::capture(&tx, project)?;
         let invocation_id = uuid::Uuid::new_v4().to_string();
         let now = observe_time(&tx, now)?;
         tx.execute(
