@@ -1,5 +1,6 @@
 mod connect;
 mod requirement;
+mod status;
 mod task;
 mod token;
 
@@ -19,6 +20,8 @@ enum Command {
     /// Submit and revise goals or restart failed planning.
     #[command(subcommand)]
     Requirement(requirement::Command),
+    /// Read live planning and task progress for one project.
+    Status(status::Status),
     /// Review and administer project tasks.
     #[command(subcommand)]
     Task(task::Command),
@@ -31,6 +34,7 @@ pub fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Token(command) => command.run(),
         Command::Requirement(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
+        Command::Status(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
         Command::Task(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
     }
 }

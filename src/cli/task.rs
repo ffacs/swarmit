@@ -3,7 +3,7 @@ use clap::Subcommand;
 use serde_json::json;
 use swarmit::rpc::{ListFailedTasksRequest, ListFailedTasksResponse, RetryTaskRequest, TaskState};
 
-use super::connect::{Project, json, text};
+use super::connect::{Project, json, text, utc};
 
 mod edit;
 
@@ -138,11 +138,11 @@ fn failures(
         }
         writeln!(
             out,
-            "  {}  (attempt {}/{}, failed at {} ms UTC)",
+            "  {}  (attempt {}/{}, failed at {})",
             text(&failure.reason),
             task.attempts_used,
             task.attempts_allowed,
-            task.failed_at
+            utc(task.failed_at)
         )?;
         if let Some(guidance) = task.guidance {
             writeln!(out, "  Previous guidance  {}", text(&guidance))?;

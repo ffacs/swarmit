@@ -223,6 +223,17 @@ fn diagnostic(status: Status) -> anyhow::Error {
     anyhow!(diagnostic)
 }
 
+/// JSON retains the exact signed Unix millisecond count. Terminal users
+/// get UTC dates when the timestamp falls within the RFC 3339 range.
+pub fn utc(ms: i64) -> String {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .ok()
+        .and_then(|date| date.format(&Rfc3339).ok())
+        .unwrap_or_else(|| format!("{ms} ms UTC"))
+}
+
 pub fn json(out: &mut dyn Write, value: impl serde::Serialize) -> Result<()> {
     serde_json::to_writer(&mut *out, &value)?;
     writeln!(out)?;
@@ -232,6 +243,13 @@ pub fn json(out: &mut dyn Write, value: impl serde::Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_preserve_milliseconds_and_out_of_range_dates() {
+        assert_eq!(utc(1), "1970-01-01T00:00:00.001Z");
+        assert_eq!(utc(-1), "1969-12-31T23:59:59.999Z");
+        assert_eq!(utc(i64::MAX), format!("{} ms UTC", i64::MAX));
+    }
 
     #[test]
     fn terminal_output_preserves_quotes_and_escapes_controls() {
