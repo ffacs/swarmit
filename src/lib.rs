@@ -2,6 +2,7 @@
 
 pub mod schedule;
 pub mod store;
+pub mod writer;
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
