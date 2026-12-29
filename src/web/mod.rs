@@ -208,8 +208,16 @@ impl Session {
             limit,
             include_caller,
         } = self;
+        // A refused deletion can contain a large list of successors. Bind
+        // the same permit to these receipts as to successful results.
         let (result, slot) = auth
-            .execute(move |s, c| operation(s, c).map(|result| (result, slot)))
+            .execute(move |s, c| match operation(s, c) {
+                Ok(result) => Ok((Ok(result), slot)),
+                Err(store::Error::Rejected(reason)) => {
+                    Ok((Err(wire::Blocked::try_from(reason)?), slot))
+                }
+                Err(other) => Err(other),
+            })
             .await?;
         let user = auth.clone();
         let output = tokio::task::spawn_blocking(move || {
@@ -218,22 +226,32 @@ impl Session {
                 Role::Admin => "admin",
                 Role::Slave => return Err(Error::FORBIDDEN),
             };
-            let bytes = wire::encode(
-                &Reply {
-                    caller_id: include_caller.then(|| user.caller()),
-                    role,
-                    result,
-                },
-                limit,
-            )?;
-            Ok(Bytes::from_owner(ResponseData { bytes, _slot: slot }))
+            let (status, bytes) = match result {
+                Ok(result) => (
+                    StatusCode::OK,
+                    wire::encode(
+                        &Reply {
+                            caller_id: include_caller.then(|| user.caller()),
+                            role,
+                            result,
+                        },
+                        limit,
+                    )?,
+                ),
+                Err(blocked) => (StatusCode::CONFLICT, wire::encode(&blocked, limit)?),
+            };
+            Ok((
+                status,
+                Bytes::from_owner(ResponseData { bytes, _slot: slot }),
+            ))
         })
         .await
         .map_err(|_| Error::UNAVAILABLE)?;
         // A large history can take time to serialize. Never leak admin
         // fields if the caller has been demoted during encoding.
         auth.check()?;
-        Ok(([(header::CONTENT_TYPE, "application/json")], output?).into_response())
+        let (status, bytes) = output?;
+        Ok((status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response())
     }
 }
 

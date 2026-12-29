@@ -115,6 +115,35 @@ impl From<AccessError> for Error {
     }
 }
 
+/// Never include arbitrary submitted values in errors. The only variable
+/// fields here are the recorded state and permanent IDs from the graph.
+#[derive(Serialize)]
+pub(super) struct Blocked {
+    code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_state: Option<crate::schedule::Status>,
+    related_task_ids: Vec<String>,
+}
+
+impl TryFrom<store::Rejection> for Blocked {
+    type Error = store::Rejection;
+
+    fn try_from(reason: store::Rejection) -> Result<Self, Self::Error> {
+        let code = reason.code();
+        let (task_state, related_task_ids) = match reason {
+            store::Rejection::HasDependents(ids) => (None, ids),
+            store::Rejection::StaleDeletion { status, successors }
+            | store::Rejection::NotDeletable { status, successors } => (Some(status), successors),
+            other => return Err(other),
+        };
+        Ok(Self {
+            code,
+            task_state,
+            related_task_ids,
+        })
+    }
+}
+
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         // Only static codes cross this boundary. Never echo credentials or

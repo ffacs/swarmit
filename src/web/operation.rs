@@ -21,6 +21,22 @@ pub(super) enum Operation {
         expected_requirement_version: Version,
         failure_id: String,
     },
+    ListFailedTasks {},
+    RetryTask {
+        task_id: String,
+        expected_node_version: Version,
+        guidance: Option<String>,
+    },
+    DeleteTask {
+        task_id: String,
+        #[serde(default, deserialize_with = "optional_version")]
+        expected_node_version: Option<Version>,
+    },
+}
+
+#[derive(Serialize)]
+struct FailureList {
+    tasks: Vec<store::FailedTask>,
 }
 
 impl Operation {
@@ -29,7 +45,10 @@ impl Operation {
             Self::GetProjectStatus { .. }
             | Self::SubmitRequirement { .. }
             | Self::ReviseRequirement { .. } => Role::Member,
-            Self::RetryPlanning { .. } => Role::Admin,
+            Self::RetryPlanning { .. }
+            | Self::ListFailedTasks {}
+            | Self::RetryTask { .. }
+            | Self::DeleteTask { .. } => Role::Admin,
         }
     }
 
@@ -63,8 +82,40 @@ impl Operation {
                     .execute(move |s, c| s.retry_planning(c, &requirement_id, version, &failure_id))
                     .await
             }
+            Self::ListFailedTasks {} => {
+                session
+                    .execute(|s, c| s.list_failed_tasks(c).map(|tasks| FailureList { tasks }))
+                    .await
+            }
+            Self::RetryTask {
+                task_id,
+                expected_node_version: Version(version),
+                guidance,
+            } => {
+                session
+                    .execute(move |s, c| s.retry_task(c, &task_id, version, guidance.as_deref()))
+                    .await
+            }
+            Self::DeleteTask {
+                task_id,
+                expected_node_version,
+            } => {
+                session
+                    .execute(move |s, c| {
+                        s.delete_task(c, &task_id, expected_node_version.map(|v| v.0))
+                    })
+                    .await
+            }
         }
     }
+}
+
+// An omitted precondition is valid for a pending leaf. An explicitly
+// supplied null must never turn a checked deletion into an unchecked one.
+fn optional_version<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Version>, D::Error> {
+    Version::deserialize(input).map(Some)
 }
 
 /// Accept the exact decimal strings emitted by the workspace and JSON
