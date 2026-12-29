@@ -61,7 +61,7 @@ fn refused(reason: Rejection) -> Status {
     let (code, message) = match &reason {
         RequestConflict => (Code::AlreadyExists, reason.to_string()),
         MissingTask | MissingRequirement | MissingEdge => (Code::NotFound, reason.to_string()),
-        AttachmentTooLarge => (Code::ResourceExhausted, reason.to_string()),
+        AttachmentTooLarge | SplitTooLarge => (Code::ResourceExhausted, reason.to_string()),
         BlankGoal | InvalidPayload | InvalidOutputs | InvalidFailure | InvalidGuidance
         | InvalidScope | InvalidArtifact | InvalidRevision | InvalidDelivery
         | InvalidAttachment | InvalidConflict | EmptySplit | Cycle => {

@@ -129,22 +129,63 @@ impl Store {
         extras: &DeliveryExtras,
         revisions: Result<()>,
     ) -> Result<Delivered> {
-        let request = if extras == &DeliveryExtras::default() {
-            Request::Basic(binding, outcome)
-        } else {
-            Request::Extended(binding, outcome, extras)
-        };
         let files = if matches!(outcome, Outcome::Success { .. }) {
             self.inspect_uploads(call, binding, &extras.attachment_ids)
         } else {
             Ok(())
         };
-        let submission = Submission {
+        self.record_delivery(
+            call,
+            Submission {
+                binding,
+                outcome,
+                extras,
+                files,
+                revisions,
+            },
+            |_| Ok(()),
+        )
+    }
+
+    /// A split can have a small request and a much larger permanent ID
+    /// mapping. Validate its actual receipt inside the delivery savepoint.
+    pub(crate) fn deliver_split(
+        &mut self,
+        call: Call<'_>,
+        binding: &Binding,
+        tasks: Vec<ProposedTask>,
+        extras: &DeliveryExtras,
+        check: impl FnOnce(&Delivered) -> Result<()>,
+    ) -> Result<Delivered> {
+        self.record_delivery(
+            call,
+            Submission {
+                binding,
+                outcome: &Outcome::Split { tasks },
+                extras,
+                files: Ok(()),
+                revisions: Ok(()),
+            },
+            check,
+        )
+    }
+
+    fn record_delivery(
+        &mut self,
+        call: Call<'_>,
+        submission: Submission<'_>,
+        check: impl FnOnce(&Delivered) -> Result<()>,
+    ) -> Result<Delivered> {
+        let Submission {
             binding,
             outcome,
             extras,
-            files,
-            revisions,
+            ..
+        } = submission;
+        let request = if extras == &DeliveryExtras::default() {
+            Request::Basic(binding, outcome)
+        } else {
+            Request::Extended(binding, outcome, extras)
         };
         let receipt = self.write(
             call,
@@ -153,6 +194,7 @@ impl Store {
             &request,
             |db, schedule, now| {
                 let (receipt, publication) = stage(db, schedule, call, submission, now)?;
+                check(&receipt)?;
                 Ok((receipt, move |schedule: &mut Schedule| match publication {
                     Publication::Success => {
                         schedule

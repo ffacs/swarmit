@@ -6,7 +6,9 @@ use tonic::Status;
 use crate::{rpc, service, store};
 
 mod assignment;
+mod delivery;
 mod leases;
+pub use delivery::Submission;
 pub use leases::{Lease, Renewal};
 
 #[derive(Debug, Error)]
@@ -17,6 +19,8 @@ pub enum Error {
     LeaseLost,
     #[error("invalid Master response ({0})")]
     InvalidReply(&'static str),
+    #[error("cannot prepare delivery ({0})")]
+    InvalidDelivery(&'static str),
     #[error("Master request failed with {0}")]
     Rpc(#[source] Status),
     #[error("Slave background task stopped unexpectedly")]

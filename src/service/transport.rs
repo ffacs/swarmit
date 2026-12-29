@@ -110,9 +110,20 @@ pub(super) fn receive_limit(headers: &MetadataMap) -> Result<usize, Status> {
 }
 
 impl Master {
+    pub(super) fn require_capacity(&self, capacity: Result<usize, Status>) -> Result<(), Status> {
+        let limit = self.response_limit;
+        if capacity? < limit {
+            return Err(Status::resource_exhausted(format!(
+                "configure the Slave to receive at least {limit} bytes and advertise swarmit-response-bytes"
+            )));
+        }
+        Ok(())
+    }
+
     /// Project-wide ceiling for gRPC replies. Fresh assignments beyond this
     /// limit fail preparation and are listed for administrative intervention.
     /// A smaller per-client receive limit never causes a task to fail.
+    /// Keep this high enough for all previously accepted split mappings.
     pub fn with_response_limit(mut self, limit: ResponseLimit) -> Self {
         self.response_limit = limit.get() as usize;
         self
@@ -219,7 +230,8 @@ impl MasterService for Master {
         &self,
         request: Request<rpc::DeliverTaskRequest>,
     ) -> Result<Response<rpc::DeliverTaskResponse>, Status> {
-        Master::deliver_task(self, request).await
+        let capacity = receive_limit(request.metadata());
+        self.deliver_with_capacity(request, capacity).await
     }
 
     async fn renew_lease(

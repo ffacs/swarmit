@@ -118,6 +118,8 @@ pub enum Rejection {
     InvalidRevision,
     #[error("only success may publish outputs, attachments or revisions")]
     InvalidDelivery,
+    #[error("split mapping exceeds the response size limit")]
+    SplitTooLarge,
     #[error("invalid attachment name, size or digest")]
     InvalidAttachment,
     #[error("unknown, unassigned or duplicate attachment")]

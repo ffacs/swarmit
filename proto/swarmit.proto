@@ -19,6 +19,9 @@ service MasterService {
   // accept the Master ceiling, which defaults to 256 MiB. Configuration
   // mismatches fail before looking at the queue or issuing a lease.
   rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
+  // SPLIT uses the same receive-limit contract as ClaimTask. A mapping
+  // exceeding the Master limit is rejected with SPLIT_TOO_LARGE. The
+  // original lease can still submit a smaller proposal with a new ID.
   rpc DeliverTask(DeliverTaskRequest) returns (DeliverTaskResponse);
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
   rpc UploadAttachment(stream UploadAttachmentRequest) returns (Attachment);

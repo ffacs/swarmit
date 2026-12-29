@@ -20,12 +20,8 @@ impl Master {
         // Reject an incompatible Slave before it joins the queue, even
         // when the first task happens to be small. All admitted Slaves
         // must be able to take the oldest task in creation order.
+        self.require_capacity(capacity)?;
         let limit = self.response_limit;
-        if capacity? < limit {
-            return Err(Status::resource_exhausted(format!(
-                "configure the Slave to receive at least {limit} bytes and advertise swarmit-response-bytes"
-            )));
-        }
         let claim = auth
             .execute(move |s, c| claim_response(s, c, limit))
             .await?;
