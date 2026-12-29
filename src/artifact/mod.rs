@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod file;
+mod git;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -28,6 +29,10 @@ pub enum Error {
     MissingRevision,
     #[error("expected a regular file")]
     InvalidFile,
+    #[error("expected a Git tree of regular files with safe UTF-8 paths")]
+    InvalidTree,
+    #[error("Git storage operation failed")]
+    Git(#[source] git2::Error),
     #[error("shared storage I/O failed: {0}")]
     Io(#[from] io::Error),
 }

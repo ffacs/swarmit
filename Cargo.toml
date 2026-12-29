@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+git2 = { version = "0.22", default-features = false }
 prost = "0.14"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
