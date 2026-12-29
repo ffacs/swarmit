@@ -2,7 +2,7 @@
 
 Swarmit is a general-purpose framework for coordinating multiple AI agents. Given a goal, agents plan the work, tackle independent tasks in parallel and pass their results to one another.
 
-**Status** — The [Rust scheduling library](src/schedule.rs) rebuilds one project's in-memory task graph and ready queue, then updates them as claims and successful deliveries commit. Run `cargo test` to exercise the [scheduling scenarios](tests/schedule.rs). The rest of the [first release](DESIGN.md#5-first-release-scenarios), including SQLite persistence, the Master service, Slave, CLI and Web UI, is still in design.
+**Status** — The Rust library supports [SQLite-backed task creation and request replay](src/store/tasks.rs) and an [in-memory scheduler](src/schedule.rs). Run `cargo test` to exercise persistence, recovery and scheduling. The Master service, Slave, CLI and Web UI are still in development.
 
 ## From survey responses to a research brief
 

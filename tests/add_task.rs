@@ -1,0 +1,263 @@
+use rusqlite::Connection;
+use swarmit::schedule::Status;
+use swarmit::store::*;
+
+fn admin(request_id: &str) -> Call<'_> {
+    Call {
+        project: "survey",
+        caller: "owner",
+        role: Role::Admin,
+        request_id,
+    }
+}
+
+fn task(payload: &[u8]) -> NewTask {
+    NewTask {
+        payload: payload.into(),
+        depends_on: vec![],
+        scope: vec![],
+    }
+}
+
+#[test]
+fn json_is_opaque_and_retained_byte_for_byte() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut store = Store::open(file.path()).unwrap();
+    let values: &[&[u8]] = &[
+        br#"{"status":"DONE","depends_on":["x"],"scope":true}"#,
+        b" [1, 2] ",
+        br#""hello""#,
+        b"9007199254740993",
+        b"1e1000",
+        b"true",
+        b"null",
+    ];
+    for (i, value) in values.iter().enumerate() {
+        let created = store.add_task(admin(&i.to_string()), &task(value)).unwrap();
+        assert_eq!(created.status, Status::Pending);
+        assert!(
+            store
+                .schedule("survey")
+                .unwrap()
+                .node(&created.task_id)
+                .unwrap()
+                .dependencies
+                .is_empty()
+        );
+    }
+    drop(store);
+    let db = Connection::open(file.path()).unwrap();
+    let stored = db
+        .prepare("SELECT payload FROM tasks ORDER BY creation_order")
+        .unwrap()
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(stored, values);
+}
+
+#[test]
+fn replay_survives_restart_and_checks_current_permissions_first() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut store = Store::open(file.path()).unwrap();
+    let root = store.add_task(admin("root"), &task(b"null")).unwrap();
+    let mut child = task(b"true");
+    child.depends_on.push(root.task_id.clone());
+    let created = store.add_task(admin("child"), &child).unwrap();
+    drop(store);
+    let mut store = Store::open(file.path()).unwrap();
+    assert_eq!(store.add_task(admin("child"), &child).unwrap(), created);
+    let demoted = Call {
+        role: Role::Member,
+        ..admin("child")
+    };
+    assert!(matches!(
+        store.add_task(demoted, &child),
+        Err(Error::Forbidden)
+    ));
+    child.payload.push(b' ');
+    assert!(matches!(
+        store.add_task(admin("child"), &child),
+        Err(Error::Rejected(Rejection::RequestConflict))
+    ));
+    let schedule = store.schedule("survey").unwrap();
+    assert_eq!(schedule.next_ready(), Some(root.task_id.as_str()));
+    assert_eq!(schedule.node(&created.task_id).unwrap().remaining, 1);
+    drop(store);
+    let db = Connection::open(file.path()).unwrap();
+    let versions: (i64, i64) = db
+        .query_row(
+            "SELECT graph_version, (SELECT count(*) FROM tasks) FROM projects",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(versions, (2, 2));
+}
+
+#[test]
+fn bad_json_is_rejected_and_rejections_are_durable() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut store = Store::open(file.path()).unwrap();
+    let invalid: &[&[u8]] = &[
+        b"",
+        b"  ",
+        b"{} []",
+        b"[1,]",
+        b"\"\xff\"",
+        b"01",
+        b"1.",
+        b"{",
+        b"\0",
+    ];
+    for (i, value) in invalid.iter().enumerate() {
+        assert!(matches!(
+            store.add_task(admin(&i.to_string()), &task(value)),
+            Err(Error::Rejected(Rejection::InvalidPayload))
+        ));
+    }
+    drop(store);
+    let mut store = Store::open(file.path()).unwrap();
+    assert!(matches!(
+        store.add_task(admin("0"), &task(b"null")),
+        Err(Error::Rejected(Rejection::RequestConflict))
+    ));
+    assert!(store.schedule("survey").is_none());
+}
+
+#[test]
+fn projects_callers_and_dependencies_are_isolated() {
+    let mut store = Store::open(":memory:").unwrap();
+    let root = store.add_task(admin("a"), &task(b"0")).unwrap();
+    let other = Call {
+        project: "other",
+        ..admin("a")
+    };
+    let mut child = task(b"1");
+    child.depends_on.push(root.task_id.clone());
+    assert!(matches!(
+        store.add_task(other, &child),
+        Err(Error::Rejected(Rejection::MissingPrerequisite(_)))
+    ));
+    assert!(store.schedule("other").is_none());
+    let second = Call {
+        caller: "another",
+        ..admin("a")
+    };
+    assert_ne!(store.add_task(second, &task(b"0")).unwrap(), root);
+    child.depends_on.push(root.task_id);
+    assert!(matches!(
+        store.add_task(admin("dup"), &child),
+        Err(Error::Rejected(Rejection::DuplicatePrerequisite(_)))
+    ));
+    let mut unknown = task(b"null");
+    unknown.scope.push(Grant {
+        id: "missing".into(),
+        access: Access::Read,
+        paths: vec![],
+    });
+    assert!(matches!(
+        store.add_task(admin("scope"), &unknown),
+        Err(Error::Rejected(Rejection::InvalidScope))
+    ));
+}
+
+#[test]
+fn receipt_write_failure_rolls_back_everything_and_allows_retry() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    drop(Store::open(file.path()).unwrap());
+    Connection::open(file.path()).unwrap().execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT, 'disk failure'); END;"
+    ).unwrap();
+    let mut store = Store::open(file.path()).unwrap();
+    assert!(matches!(
+        store.add_task(admin("r"), &task(b"1")),
+        Err(Error::Database(_))
+    ));
+    assert!(store.schedule("survey").is_none());
+    drop(store);
+    let db = Connection::open(file.path()).unwrap();
+    db.execute_batch("DROP TRIGGER fail").unwrap();
+    drop(db);
+    let mut store = Store::open(file.path()).unwrap();
+    assert!(store.schedule("survey").is_none());
+    let root = store.add_task(admin("r"), &task(b"1")).unwrap();
+    assert_eq!(
+        store.schedule("survey").unwrap().next_ready(),
+        Some(root.task_id.as_str())
+    );
+}
+
+#[test]
+fn rejected_request_stays_rejected_after_an_artifact_is_registered() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut store = Store::open(file.path()).unwrap();
+    let mut scoped = task(b"null");
+    scoped.scope.push(Grant {
+        id: "responses".into(),
+        access: Access::Read,
+        paths: vec!["raw/data.csv".into()],
+    });
+    scoped.scope.push(Grant {
+        id: "responses".into(),
+        access: Access::Write,
+        paths: vec!["clean/data.csv".into()],
+    });
+    assert!(matches!(
+        store.add_task(admin("first"), &scoped),
+        Err(Error::Rejected(Rejection::InvalidScope))
+    ));
+    drop(store);
+    Connection::open(file.path())
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO projects(project_id) VALUES ('survey');
+         INSERT INTO artifacts(project_id,artifact_id) VALUES ('survey','responses');",
+        )
+        .unwrap();
+    let mut store = Store::open(file.path()).unwrap();
+    assert!(matches!(
+        store.add_task(admin("first"), &scoped),
+        Err(Error::Rejected(Rejection::InvalidScope))
+    ));
+    let added = store.add_task(admin("fresh"), &scoped).unwrap();
+    assert_eq!(
+        store.schedule("survey").unwrap().next_ready(),
+        Some(added.task_id.as_str())
+    );
+    scoped.scope[1].paths = vec!["../other".into()];
+    assert!(matches!(
+        store.add_task(admin("bad-path"), &scoped),
+        Err(Error::Rejected(Rejection::InvalidScope))
+    ));
+}
+
+#[test]
+fn retired_tasks_cannot_be_used_as_prerequisites_after_restart() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut store = Store::open(file.path()).unwrap();
+    let a = store.add_task(admin("a"), &task(b"0")).unwrap();
+    let b = store.add_task(admin("b"), &task(b"1")).unwrap();
+    drop(store);
+    let db = Connection::open(file.path()).unwrap();
+    db.execute(
+        "UPDATE tasks SET status='DELETED' WHERE task_id=?1",
+        [&a.task_id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE tasks SET status='REPLACED' WHERE task_id=?1",
+        [&b.task_id],
+    )
+    .unwrap();
+    drop(db);
+    let mut store = Store::open(file.path()).unwrap();
+    for id in [a.task_id, b.task_id] {
+        let mut child = task(b"2");
+        child.depends_on.push(id.clone());
+        assert!(matches!(store.add_task(admin(&id), &child),
+            Err(Error::Rejected(Rejection::MissingPrerequisite(missing))) if missing == id));
+    }
+    assert_eq!(store.schedule("survey").unwrap().next_ready(), None);
+}

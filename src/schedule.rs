@@ -7,7 +7,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Status {
     Pending,
     Running,
@@ -88,7 +89,7 @@ impl Node {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Schedule {
     nodes: HashMap<String, Node>,
     dependents: HashMap<String, Vec<String>>,
@@ -205,6 +206,30 @@ impl Schedule {
     /// O(1), without reserving work. An empty queue alone does not imply completion.
     pub fn next_ready(&self) -> Option<&str> {
         self.ready.peek().map(|Reverse((_, id))| id.as_str())
+    }
+
+    /// A new leaf with validated, existing prerequisites cannot create a cycle.
+    /// Only the serialized writer may publish it after a successful INSERT.
+    pub(crate) fn apply_add(&mut self, id: String, creation_order: u64, deps: &[String]) {
+        let node = Node {
+            creation_order,
+            status: Status::Pending,
+            dependencies: deps.iter().cloned().collect(),
+            remaining: deps
+                .iter()
+                .filter(|p| self.nodes[*p].status != Status::Done)
+                .count(),
+        };
+        for dep in deps {
+            self.dependents
+                .entry(dep.clone())
+                .or_default()
+                .push(id.clone());
+        }
+        if node.is_ready() {
+            self.ready.push(Reverse((creation_order, id.clone())));
+        }
+        self.nodes.insert(id, node);
     }
 
     /// Publish a newly committed claim. A rolled-back claim needs no action.
