@@ -8,6 +8,7 @@ use super::*;
 use crate::store::{Access, Grant, allows, valid_component, valid_path};
 
 mod checkout;
+mod stage;
 
 impl From<git2::Error> for Error {
     fn from(e: git2::Error) -> Self {

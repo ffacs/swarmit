@@ -118,6 +118,20 @@ pub(crate) fn regular(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Worker-selected outputs must belong to the attempt. In particular a
+/// hard link to a file outside the attempt is still a regular file.
+pub(crate) fn output_file(path: &Path) -> Result<File> {
+    let file = regular(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.nlink() != 1 {
+            return Err(Error::InvalidFile);
+        }
+    }
+    Ok(file)
+}
+
 // File::try_clone shares a cursor with the original handle. Seek + read
 // would let concurrent transfers skip chunks and hash partial content.
 fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
