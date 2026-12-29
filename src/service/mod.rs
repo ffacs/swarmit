@@ -10,6 +10,7 @@ use crate::{
 
 mod error;
 mod requirements;
+mod tasks;
 
 pub use error::rejection;
 
@@ -25,6 +26,15 @@ fn credential(metadata: &MetadataMap) -> Result<Credential, AccessError> {
             .iter()
             .map(|header| header.as_bytes()),
     )
+}
+
+// Fingerprint a complete Protobuf request that cannot be represented by
+// the typed Store input. Keep even unknown enum numbers and presence bits.
+async fn rejected_digest<T: prost::Message + Send + 'static>(body: T) -> Result<[u8; 32], Status> {
+    use sha2::{Digest, Sha256};
+    tokio::task::spawn_blocking(move || Sha256::digest(body.encode_to_vec()).into())
+        .await
+        .map_err(|_| Status::unavailable("could not fingerprint request"))
 }
 
 impl Master {

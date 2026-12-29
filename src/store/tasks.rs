@@ -130,6 +130,19 @@ pub(super) fn connect(db: &Connection, project: &str, source: &str, target: &str
 }
 
 impl Store {
+    /// A complete but unrepresentable envelope still consumes its replay
+    /// key. A digest array never aliases the ordinary NewTask object.
+    pub(crate) fn reject_add_task(
+        &mut self,
+        call: Call<'_>,
+        digest: [u8; 32],
+        reason: Rejection,
+    ) -> Result<TaskCreated> {
+        self.write::<_, fn(&mut Schedule)>(call, Role::Admin, "AddTask", &digest, |_, _, _| {
+            Err(reason.into())
+        })
+    }
+
     pub fn add_task(&mut self, call: Call<'_>, task: &NewTask) -> Result<TaskCreated> {
         self.write(call, Role::Admin, "AddTask", task, |db, schedule, _| {
             validate(db, call.project, task)?;
@@ -170,6 +183,8 @@ impl Store {
             |db, schedule, _| {
                 let schedule = schedule.ok_or(Rejection::MissingTask)?;
                 let node = schedule.node(task).ok_or(Rejection::MissingTask)?;
+                let mut blockers: Vec<_> = schedule.dependents(task).map(str::to_owned).collect();
+                blockers.sort_unstable();
                 if let Some(expected) = expected_node_version {
                     let version: u64 = db.query_row(
                         "SELECT node_version FROM tasks WHERE project_id=?1 AND task_id=?2",
@@ -177,6 +192,13 @@ impl Store {
                         |r| r.get(0),
                     )?;
                     if version != expected {
+                        if !blockers.is_empty() {
+                            return Err(Rejection::StaleDeletion {
+                                status: node.status,
+                                successors: blockers,
+                            }
+                            .into());
+                        }
                         return Err(if node.status == Status::Failed {
                             Rejection::StaleFailure
                         } else {
@@ -185,8 +207,6 @@ impl Store {
                         .into());
                     }
                 }
-                let mut blockers: Vec<_> = schedule.dependents(task).map(str::to_owned).collect();
-                blockers.sort_unstable();
                 if !matches!(node.status, Status::Pending | Status::Failed) {
                     return Err(Rejection::NotDeletable {
                         status: node.status,

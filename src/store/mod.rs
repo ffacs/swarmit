@@ -128,6 +128,11 @@ pub enum Rejection {
     MissingTask,
     #[error("task version changed")]
     StaleNode,
+    #[error("task version changed and the task has direct successors")]
+    StaleDeletion {
+        status: Status,
+        successors: Vec<String>,
+    },
     #[error("graph changed during maintenance")]
     StaleGraph,
     #[error("maintenance can only edit a pending task")]

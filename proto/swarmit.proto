@@ -22,7 +22,8 @@ service MasterService {
 }
 
 // A deterministic business rejection includes this Protobuf message in
-// the custom binary gRPC trailing metadata field swarmit-rejection-bin.
+// the custom binary gRPC trailing metadata field swarmit-rejection-bin,
+// except for the deletion refusals carried in DeleteTaskResponse.
 // The code is stable across retries, independent of the human-readable text.
 message Rejection {
   string code = 1;
@@ -194,7 +195,12 @@ message DeleteTaskRequest {
 
 message DeleteTaskResponse {
   string task_id = 1;
+  // DELETED on success. Unspecified when refusal is present.
   TaskState status = 2;
+  // HAS_DEPENDENTS, NOT_DELETABLE, or a stale version with successors.
+  // Keep the entire list of successors
+  // in the response body so that it can exceed HTTP/2 header limits.
+  Rejection refusal = 3;
 }
 
 message ListFailedTasksRequest {

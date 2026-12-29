@@ -37,7 +37,8 @@ impl From<Rejection> for rpc::Rejection {
         };
         match reason {
             Rejection::HasDependents(ids) => detail.related_task_ids = ids,
-            Rejection::NotDeletable { status, successors } => {
+            Rejection::NotDeletable { status, successors }
+            | Rejection::StaleDeletion { status, successors } => {
                 detail.related_task_ids = successors;
                 detail.task_state = Some(rpc::TaskState::from(status).into());
             }
@@ -78,6 +79,7 @@ fn refused(reason: Rejection) -> Status {
         | WrongSnapshot
         | UnavailableAttachment
         | StaleNode
+        | StaleDeletion { .. }
         | StaleGraph
         | NotPending
         | StaleArtifact

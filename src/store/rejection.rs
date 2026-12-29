@@ -28,7 +28,11 @@ impl Rejection {
             Self::InvalidLocalId(..) => "INVALID_LOCAL_ID",
             Self::Cycle => "CYCLE",
             Self::MissingTask => "MISSING_TASK",
-            Self::StaleNode => "STALE_NODE",
+            Self::StaleDeletion {
+                status: crate::schedule::Status::Failed,
+                ..
+            } => "STALE_FAILURE",
+            Self::StaleNode | Self::StaleDeletion { .. } => "STALE_NODE",
             Self::StaleGraph => "STALE_GRAPH",
             Self::NotPending => "NOT_PENDING",
             Self::MissingEdge => "MISSING_EDGE",
