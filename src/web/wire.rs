@@ -70,7 +70,43 @@ impl From<AccessError> for Error {
             AccessError::Unauthenticated => Self(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
             AccessError::Forbidden => Self::FORBIDDEN,
             AccessError::InvalidIdentity => Self::BAD_INPUT,
-            AccessError::Rejected(reason) => Self(StatusCode::NOT_FOUND, reason.code()),
+            AccessError::Rejected(reason) => {
+                use store::Rejection::*;
+                let status = match reason {
+                    MissingRequirement | MissingTask | MissingEdge => StatusCode::NOT_FOUND,
+                    AttachmentTooLarge | SplitTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                    BlankGoal
+                    | InvalidPayload
+                    | InvalidOutputs
+                    | InvalidFailure
+                    | InvalidGuidance
+                    | InvalidScope
+                    | InvalidArtifact
+                    | InvalidRevision
+                    | InvalidDelivery
+                    | InvalidAttachment
+                    | InvalidConflict
+                    | EmptySplit
+                    | Cycle
+                    | DuplicatePrerequisite(_)
+                    | InvalidLocalId(_) => StatusCode::UNPROCESSABLE_ENTITY,
+                    RequestConflict
+                    | StaleRequirement
+                    | StaleFailure
+                    | WrongSnapshot
+                    | UnavailableAttachment
+                    | StaleNode
+                    | StaleDeletion { .. }
+                    | StaleGraph
+                    | NotPending
+                    | StaleArtifact
+                    | LeaseLost
+                    | MissingPrerequisite(_)
+                    | HasDependents(_)
+                    | NotDeletable { .. } => StatusCode::CONFLICT,
+                };
+                Self(status, reason.code())
+            }
             AccessError::Backend(cause) => {
                 tracing::error!(%cause,"web project operation failed");
                 Self::UNAVAILABLE

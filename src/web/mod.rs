@@ -24,7 +24,9 @@ use crate::{
     store::{self, Role},
 };
 
+mod operation;
 mod wire;
+use operation::Operation;
 use wire::Error;
 
 #[derive(Clone)]
@@ -58,12 +60,6 @@ struct Call {
     project_id: String,
     request_id: String,
     operation: Object<Operation>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "method", deny_unknown_fields)]
-enum Operation {
-    GetProjectStatus { requirement_id: Option<String> },
 }
 
 fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, Error> {
@@ -156,28 +152,27 @@ async fn dispatch(State(api): State<Api>, request: Request) -> Result<Response, 
     .await
     .map_err(|_| Error::UNAVAILABLE)?
     .map_err(|_| Error::BAD_INPUT)?;
-    let authorize = |role| -> Result<Session, Error> {
-        let auth = api
-            .gateway
-            .authorize(&token, &call.project_id, &call.request_id, role)?;
-        Ok(Session {
+    let operation = call.operation.0;
+    let auth =
+        api.gateway
+            .authorize(&token, &call.project_id, &call.request_id, operation.role())?;
+    // Status establishes the workspace identity. A committed write must
+    // always fit in the minimum response limit, even for a long caller ID.
+    let include_caller = matches!(operation, Operation::GetProjectStatus { .. });
+    operation
+        .run(Session {
             auth,
             slot,
             limit: api.limit,
+            include_caller,
         })
-    };
-    match call.operation.0 {
-        Operation::GetProjectStatus { requirement_id } => {
-            authorize(Role::Member)?
-                .execute(move |s, c| s.project_status(c, requirement_id.as_deref()))
-                .await
-        }
-    }
+        .await
 }
 
 #[derive(Serialize)]
 struct Reply<'a, T> {
-    caller_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller_id: Option<&'a str>,
     role: &'a str,
     result: T,
 }
@@ -188,6 +183,7 @@ struct Session {
     auth: Authorized,
     slot: OwnedSemaphorePermit,
     limit: usize,
+    include_caller: bool,
 }
 
 struct ResponseData {
@@ -206,7 +202,12 @@ impl Session {
         self,
         operation: impl FnOnce(&mut store::Store, store::Call<'_>) -> store::Result<T> + Send + 'static,
     ) -> Result<Response, Error> {
-        let Self { auth, slot, limit } = self;
+        let Self {
+            auth,
+            slot,
+            limit,
+            include_caller,
+        } = self;
         let (result, slot) = auth
             .execute(move |s, c| operation(s, c).map(|result| (result, slot)))
             .await?;
@@ -219,7 +220,7 @@ impl Session {
             };
             let bytes = wire::encode(
                 &Reply {
-                    caller_id: user.caller(),
+                    caller_id: include_caller.then(|| user.caller()),
                     role,
                     result,
                 },
@@ -275,6 +276,7 @@ mod tests {
                 auth,
                 slot: slots.clone().try_acquire_owned().unwrap(),
                 limit: 4096,
+                include_caller: true,
             };
             let (started, encoding) = oneshot::channel();
             let (release, blocked) = mpsc::channel();
