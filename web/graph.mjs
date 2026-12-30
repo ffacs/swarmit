@@ -65,6 +65,17 @@ function svg(tag, attrs, text) {
   return node;
 }
 
+export function nodeCaption({ name, task_id: id }) {
+  if (!name) return id.length > 14 ? id.slice(0, 8) + "…" + id.slice(-4) : id;
+  let caption = "", units = 0;
+  for (const char of name) {
+    units += char.codePointAt(0) < 128 ? 1 : 2;
+    if (units > 12) return caption + "…";
+    caption += char;
+  }
+  return caption;
+}
+
 export function drawGraph(tasks, label, select) {
   const graph = layout(tasks);
   const canvas = svg("svg", {
@@ -87,17 +98,18 @@ export function drawGraph(tasks, label, select) {
   const buttons = new Map();
   for (const { task, x, y } of graph.nodes.values()) {
     const id = task.task_id, status = label(task);
+    const title = [task.name, id, status].filter(Boolean).join(" · ");
     const node = svg("g", {
       transform: `translate(${x} ${y})`, role: "button", tabindex: 0,
       class: "dag-node " + state(task).toLowerCase(),
-      "aria-pressed": "false", "aria-label": id + " " + status,
+      "aria-pressed": "false", "aria-label": title,
     });
     node.append(
-      svg("title", {}, id + " · " + status),
+      svg("title", {}, title),
       svg("rect", { width, height, rx: 9 }),
       svg("circle", { cx: 17, cy: 20, r: 4 }),
       svg("text", { x: 28, y: 25, class: "dag-status" }, status),
-      svg("text", { x: 13, y: 49, class: "dag-id" }, id.length > 14 ? id.slice(0, 8) + "…" + id.slice(-4) : id),
+      svg("text", { x: 13, y: 49, class: "dag-id" }, nodeCaption(task)),
     );
     node.onclick = () => select(task, node, true);
     node.onkeydown = event => {

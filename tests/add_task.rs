@@ -292,3 +292,59 @@ fn retired_tasks_cannot_be_used_as_prerequisites_after_restart() {
     }
     assert_eq!(store.schedule("survey").unwrap().next_ready(), None);
 }
+
+#[test]
+fn optional_names_are_public_bounded_and_do_not_change_legacy_receipts() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut s = Store::open(file.path()).unwrap();
+    let body = task(br#"{"private":"sensitive instructions"}"#);
+    let original = s.add_task(admin("original"), &body).unwrap();
+    drop(s);
+    // Reopen a database without the optional names table.
+    Connection::open(file.path())
+        .unwrap()
+        .execute("DROP TABLE task_names", [])
+        .unwrap();
+    let mut s = Store::open(file.path()).unwrap();
+    assert_eq!(s.add_task(admin("original"), &body).unwrap(), original);
+    for (i, name) in ["", "  ", "one\ntwo", &"项".repeat(121)]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(matches!(
+            s.add_named_task(admin(&i.to_string()), &body, Some(name)),
+            Err(Error::Rejected(Rejection::InvalidName))
+        ));
+    }
+    let name = "项".repeat(120);
+    let named = s
+        .add_named_task(admin("named"), &body, Some(&name))
+        .unwrap();
+    assert!(matches!(
+        s.add_task(admin("named"), &body),
+        Err(Error::Rejected(Rejection::RequestConflict))
+    ));
+    s.delete_task(admin("remove"), &named.task_id, None)
+        .unwrap();
+    drop(s);
+    let mut s = Store::open(file.path()).unwrap();
+    let status = s
+        .project_status(Call {
+            role: Role::Member,
+            ..admin("read")
+        })
+        .unwrap();
+    assert_eq!(status.tasks.len(), 2);
+    assert!(status.tasks[0].name.is_none());
+    assert_eq!(status.tasks[1].status, Status::Deleted);
+    assert_eq!(status.tasks[1].name.as_ref(), Some(&name));
+    assert!(
+        !serde_json::to_string(&status)
+            .unwrap()
+            .contains("sensitive")
+    );
+    assert_eq!(
+        s.get_task(admin("show"), &named.task_id).unwrap().name,
+        Some(name)
+    );
+}

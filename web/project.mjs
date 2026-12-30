@@ -8,11 +8,12 @@ export async function readProject(api, previous) {
   const { result, role, caller_id } = await api.prepare({ method: "GetProjectStatus" }).send();
   const view = {
     status: result, role, caller: caller_id,
-    current: [], history: [], successors: new Map(), failures: new Map(),
+    current: [], history: [], byId: new Map(), successors: new Map(), failures: new Map(),
     counts: { DONE: 0, RUNNING: 0, READY: 0, WAITING: 0, FAILED: 0 },
   };
   const failed = new Map();
   for (const task of result.tasks) {
+    view.byId.set(task.task_id, task);
     if (task.status === "REPLACED" || task.status === "DELETED") {
       view.history.push(task);
       continue;
@@ -107,7 +108,8 @@ export function elapsed(attempt, observed) {
 export function matchingTasks(view, query) {
   const key = query.trim().toLowerCase();
   if (!key) return [];
-  return view.status.tasks.filter(task => task.task_id.toLowerCase().includes(key));
+  return view.status.tasks.filter(task => task.task_id.toLowerCase().includes(key)
+    || task.name?.toLowerCase().includes(key));
 }
 
 export function blockedTasks(view, task) {

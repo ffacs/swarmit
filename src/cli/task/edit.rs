@@ -11,6 +11,9 @@ use swarmit::{
 #[derive(Args)]
 #[command(group(ArgGroup::new("data").required(true).args(["payload","payload_file"])))]
 pub struct Add {
+    /// Short name visible to project members.
+    #[arg(long)]
+    name: Option<String>,
     /// Inline JSON value, including explicit null.
     #[arg(long, allow_hyphen_values = true)]
     payload: Option<String>,
@@ -53,6 +56,7 @@ impl Add {
             _ => bail!("supply one of --payload and --payload-file"),
         };
         let body = rpc::AddTaskRequest {
+            name: self.name,
             project_id: s.project.clone(),
             request_id: s.request_id.clone(),
             depends_on: self.depends_on,

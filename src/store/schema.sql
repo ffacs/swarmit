@@ -32,6 +32,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     UNIQUE (project_id, task_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS task_names (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (project_id, task_id),
+    FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, task_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS dependencies (
     project_id TEXT NOT NULL,
     task_id TEXT NOT NULL,

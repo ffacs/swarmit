@@ -73,7 +73,8 @@ impl Master {
                     depends_on: body.depends_on,
                     scope,
                 };
-                auth.execute(move |s, c| s.add_task(c, &task)).await?
+                auth.execute(move |s, c| s.add_named_task(c, &task, body.name.as_deref()))
+                    .await?
             }
             Err(reason) => {
                 let digest = rejected_digest(body).await?;
@@ -134,6 +135,7 @@ impl From<store::TaskDetails> for rpc::GetTaskResponse {
     fn from(task: store::TaskDetails) -> Self {
         Self {
             task_id: task.task_id,
+            name: task.name,
             node_version: task.node_version,
             status: rpc::TaskState::from(task.status).into(),
             depends_on: task.depends_on,
@@ -164,6 +166,7 @@ impl TryFrom<rpc::GetTaskResponse> for store::TaskDetails {
         }
         Ok(Self {
             task_id: reply.task_id,
+            name: reply.name,
             node_version: reply.node_version,
             status,
             depends_on: reply.depends_on,

@@ -78,6 +78,7 @@ impl From<AccessError> for Error {
                         StatusCode::PAYLOAD_TOO_LARGE
                     }
                     InvalidPayload
+                    | InvalidName
                     | InvalidBatch
                     | InvalidOutputs
                     | InvalidFailure

@@ -17,6 +17,7 @@ fn parse(tasks: &mut Vec<rpc::BatchTask>) -> Result<Vec<store::BatchTask>, store
         .zip(scopes)
         .map(|(node, scope)| store::BatchTask {
             id: node.id,
+            name: node.name,
             task: store::NewTask {
                 payload: node.payload.expect("checked presence"),
                 scope,

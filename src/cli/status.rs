@@ -94,6 +94,9 @@ fn report(out: &mut dyn Write, view: &ProjectStatus) -> Result<()> {
 }
 
 fn task(out: &mut dyn Write, t: &TaskStatus) -> Result<()> {
+    if let Some(name) = &t.name {
+        write!(out, "  {}", text(name))?;
+    }
     write!(
         out,
         "  {}  version {}  {}",

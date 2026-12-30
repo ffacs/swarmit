@@ -122,6 +122,7 @@ fn task(mut fields: JsonFields<'_>, id: String, exported: bool) -> Result<rpc::B
     );
     let node = rpc::BatchTask {
         id,
+        name: fields.optional("name")?,
         payload: Some(fields.take("payload")?.as_bytes().to_vec()),
         depends_on: deps.unwrap_or_default(),
         scope: scope

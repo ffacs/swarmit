@@ -90,6 +90,8 @@ pub enum Rejection {
     InstanceConflict,
     #[error("expected one UTF-8 JSON payload")]
     InvalidPayload,
+    #[error("expected a nonblank task name of at most 120 characters without control characters")]
+    InvalidName,
     #[error("expected one UTF-8 JSON result")]
     InvalidOutputs,
     #[error("failure reason and any help request must be nonblank")]

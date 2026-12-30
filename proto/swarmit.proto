@@ -83,6 +83,7 @@ message TaskStatus {
   repeated string unfinished = 5;
   map<string, string> replacements = 6;
   bool needs_answer = 7;
+  optional string name = 8;
 }
 
 message Decision {
@@ -124,6 +125,7 @@ message GetTaskResponse {
   // The original UTF-8 JSON bytes and explicit artifact grants.
   bytes payload = 5;
   repeated Grant scope = 6;
+  optional string name = 7;
 }
 
 message ExportTaskRequest {
@@ -185,6 +187,8 @@ message AddTaskRequest {
   repeated string depends_on = 3;
   optional bytes payload = 4;
   repeated Grant scope = 5;
+  // Visible to all members. Never inferred from the private payload.
+  optional string name = 6;
 }
 
 message AddTaskResponse {
@@ -197,6 +201,7 @@ message BatchTask {
   repeated string depends_on = 2;
   optional bytes payload = 3;
   repeated Grant scope = 4;
+  optional string name = 5;
 }
 
 message AddTasksRequest {

@@ -14,6 +14,7 @@ use swarmit::{rpc, service, store::*};
 fn node(id: &str, deps: &[&str]) -> BatchTask {
     BatchTask {
         id: id.into(),
+        name: None,
         task: NewTask {
             depends_on: deps.iter().copied().map(String::from).collect(),
             payload: b"null".to_vec(),
@@ -182,7 +183,7 @@ async fn cli_batch_preserves_opaque_json_and_enforces_permissions() {
     .unwrap();
     failure(as_user("owner").args(args), "duplicate field").await;
     let raw = r#"{"$serde_json::private::RawValue": 1e1000, "n": 18446744073709551616000}"#;
-    fs::write(&file,format!(r#"{{"tasks":[{{"id":"join","depends_on":["a"],"payload":null}},{{"id":"a","payload":{raw}}}]}}"#)).unwrap();
+    fs::write(&file,format!(r#"{{"tasks":[{{"id":"join","name":"Brief","depends_on":["a"],"payload":null}},{{"id":"a","payload":{raw}}}]}}"#)).unwrap();
     failure(as_user("member").args(args), "PermissionDenied").await;
     let created = json(as_user("owner").args(args)).await;
     assert_eq!(created, json(as_user("owner").args(args)).await);
@@ -193,6 +194,7 @@ async fn cli_batch_preserves_opaque_json_and_enforces_permissions() {
     let joined = json(as_user("owner").args(["task", "show", join])).await;
     assert_eq!(joined["depends_on"], serde_json::json!([id]));
     assert!(joined["payload"].is_null());
+    assert_eq!(joined["name"], "Brief");
     live.close().await;
     thread.shutdown().await.unwrap();
 }

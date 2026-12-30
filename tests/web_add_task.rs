@@ -131,6 +131,7 @@ async fn only_named_fields_define_permissions_and_active_dependencies() {
             "owner",
             rpc::AddTaskRequest {
                 request_id: "new".into(),
+                name: None,
                 project_id: "survey".into(),
                 payload: Some(b"42".to_vec()),
                 depends_on: vec![id.into()],

@@ -148,6 +148,7 @@ impl From<store::ProjectStatus> for rpc::GetProjectStatusResponse {
                 .into_iter()
                 .map(|t| rpc::TaskStatus {
                     task_id: t.task_id,
+                    name: t.name,
                     node_version: t.node_version,
                     status: rpc::TaskState::from(t.status).into(),
                     depends_on: t.depends_on,

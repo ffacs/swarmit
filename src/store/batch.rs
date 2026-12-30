@@ -6,6 +6,8 @@ use super::*;
 pub struct BatchTask {
     pub id: String,
     pub task: NewTask,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +166,7 @@ fn stage(
         }
         tasks::validate(db, project, &node.task)?;
         let (id, order) = tasks::insert_node(db, project, &node.task)?;
+        tasks::insert_name(db, project, &id, node.name.as_deref())?;
         mapping.insert(node.id.clone(), id);
         orders.push(order);
     }

@@ -65,8 +65,9 @@ fn active_details(
     order: &[String],
 ) -> Result<Vec<TaskDetails>> {
     let mut query = db.prepare_cached(
-        "SELECT ids.key,t.node_version,t.payload,t.scope
+        "SELECT ids.key,t.node_version,t.payload,t.scope,n.name
          FROM json_each(?2) ids CROSS JOIN tasks t
+         LEFT JOIN task_names n ON n.project_id=t.project_id AND n.task_id=t.task_id
          WHERE t.project_id=?1 AND t.task_id=ids.value",
     )?;
     let mut rows = query.query(params![project, serde_json::to_string(order)?])?;
@@ -77,6 +78,7 @@ fn active_details(
         let node = graph.node(id).ok_or(Rejection::MissingTask)?;
         tasks[index] = Some(TaskDetails {
             task_id: id.clone(),
+            name: row.get(4)?,
             node_version: row.get(1)?,
             status: node.status,
             depends_on: node.dependencies.iter().cloned().collect(),

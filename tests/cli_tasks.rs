@@ -335,3 +335,34 @@ async fn a_private_tls_master_requires_the_matching_trust_anchor() {
     serving.await.unwrap().unwrap();
     thread.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn names_are_visible_in_cli_status_and_show_without_exposing_the_payload() {
+    let (master, _, _, thread) = support::setup(|| Store::open(":memory:")).await;
+    let live = grpc::Running::start(master).await;
+    let dir = tempfile::tempdir().unwrap();
+    let as_user = |who| client(dir.path(), &live.endpoint, who);
+    let result = json(as_user("owner").args([
+        "task",
+        "add",
+        "--name",
+        "筛选引文",
+        "--payload",
+        r#""private""#,
+    ]))
+    .await;
+    let id = result["task_id"].as_str().unwrap();
+    let report = success(as_user("member").arg("status")).await;
+    assert!(report.contains("筛选引文") && report.contains(id));
+    assert!(!report.contains("private"));
+    assert_eq!(
+        json(as_user("member").arg("status")).await["tasks"][0]["name"],
+        "筛选引文"
+    );
+    assert_eq!(
+        json(as_user("owner").args(["task", "show", id])).await["name"],
+        "筛选引文"
+    );
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { layout } from "../../web/graph.mjs";
+import { layout, nodeCaption } from "../../web/graph.mjs";
 import { matchingTasks } from "../../web/project.mjs";
 
 const task = (task_id, ...depends_on) => ({ task_id, depends_on });
@@ -38,4 +38,15 @@ test("the ID lookup finds partial, uppercase and historical matches without sear
   assert.deepEqual(matchingTasks(view, " 23E9379 "), [live, old]);
   assert.deepEqual(matchingTasks(view, old.task_id), [old]);
   for (const key of [" ", "DELETED", ".*", "missing"]) assert.deepEqual(matchingTasks(view, key), []);
+});
+
+test("names are searchable across history and long captions retain a readable prefix", () => {
+  const live = { task_id: "live", name: "Review 文稿" };
+  const old = { task_id: "old", name: "REVIEW 引文", status: "DELETED" };
+  const view = { status: { tasks: [live, old] } };
+  assert.deepEqual(matchingTasks(view, "review"), [live, old]);
+  assert.deepEqual(matchingTasks(view, "引文"), [old]);
+  assert.equal(nodeCaption(live), live.name);
+  assert.equal(nodeCaption({ task_id: "legacy" }), "legacy");
+  assert.equal(nodeCaption({ name: "这是一个非常长的任务名称" }), "这是一个非常…");
 });

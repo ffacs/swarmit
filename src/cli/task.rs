@@ -133,6 +133,9 @@ fn show(out: &mut dyn std::io::Write, task: TaskDetails, machine: bool) -> Resul
     };
     let payload = std::str::from_utf8(&task.payload)?;
     let scope = serde_json::to_string(&task.scope)?;
+    if let Some(name) = &task.name {
+        writeln!(out, "{}", text(name))?;
+    }
     writeln!(
         out,
         "{}  version {}  {}",

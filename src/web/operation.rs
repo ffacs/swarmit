@@ -11,6 +11,7 @@ pub(super) enum Operation {
         task_id: String,
     },
     AddTask {
+        name: Option<String>,
         depends_on: Vec<String>,
         // Transport the editor's text verbatim, including whitespace
         // and numbers beyond JavaScript's safe integer range.
@@ -52,6 +53,7 @@ impl Operation {
                     .await
             }
             Self::AddTask {
+                name,
                 depends_on,
                 payload_json,
                 scope,
@@ -61,7 +63,9 @@ impl Operation {
                     payload: payload_json.into_bytes(),
                     scope,
                 };
-                session.execute(move |s, c| s.add_task(c, &task)).await
+                session
+                    .execute(move |s, c| s.add_named_task(c, &task, name.as_deref()))
+                    .await
             }
             Self::ListFailedTasks {} => {
                 session

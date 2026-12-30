@@ -302,6 +302,7 @@ async fn claim(client: &mut Client, who: &str, key: &str) -> Assignment {
 
 async fn add(client: &mut Client, key: &str, data: Vec<u8>, depends_on: Vec<String>) -> String {
     let body = AddTaskRequest {
+        name: None,
         project_id: project(),
         request_id: key.into(),
         payload: Some(data),

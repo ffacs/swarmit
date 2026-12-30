@@ -52,6 +52,7 @@ fn task(t: rpc::TaskStatus) -> Result<TaskStatus> {
     };
     Ok(TaskStatus {
         task_id: t.task_id,
+        name: t.name,
         node_version: t.node_version,
         status,
         depends_on: t.depends_on,

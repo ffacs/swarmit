@@ -77,12 +77,14 @@ swarmit task add --project survey --json \
   --payload '"Write a short brief using the counts and approved quotes. Cite each source ID."'
 ```
 
+Use `task add --name "Select approved quotes"` or the optional `name` field in a batch to label a task. Names are visible to all project members. Keep them free of private instructions. Unnamed tasks keep their ID as the label.
+
 To submit a whole graph in one transaction, give each task a unique local ID. A prerequisite can be another ID in the same document, including a later entry, or an active task ID in the project. Supply `scope` as an array of grants when needed.
 
 ```sh
 swarmit task add-batch --project survey --file - --json <<'JSON'
 {"tasks":[
-  {"id":"brief","depends_on":["count"],"payload":{"action":"brief"}},
+  {"id":"brief","name":"Write brief","depends_on":["count"],"payload":{"action":"brief"}},
   {"id":"count","payload":{"action":"count","responses":[["r1","email"]]}}
 ]}
 JSON
@@ -92,7 +94,7 @@ The receipt contains one `graph_version` and a `mapping` from local IDs to perma
 
 The Master schedules these tasks directly. By default, it serves a read-only dashboard at [http://127.0.0.1:7330](http://127.0.0.1:7330). Enter the project ID (`survey`) and your access token. The dashboard refreshes automatically. Project members can inspect dependencies, see what blocks each task and review the history of deleted and replaced tasks.
 
-Open **依赖图** to follow the arrows from prerequisites to successors. Select a node to highlight its direct connections and inspect the full ID. Enter a complete or partial task ID and choose **定位** to find it across current tasks and history. Use **下一项** to cycle through matches.
+Open **依赖图** to follow the arrows from prerequisites to successors. Select a node to highlight its direct connections and inspect the full ID. Enter a name or a complete or partial task ID and choose **定位** to find it across current tasks and history. Use **下一项** to cycle through matches.
 
 The **Slave 状态** row counts idle connections waiting for an assignment and active leases. A lease can stay active through a disconnect. Administrators can select a current or historical task to see each attempt's executor, times, outcome and any failure or question. Older attempts may have no recorded start time.
 
@@ -136,7 +138,7 @@ swarmit task export "$pick_id" --project survey --json > rebuild.json
 
 The export gives the graph version, root failure and one entry per affected task. Each entry includes `task_id`, `node_version`, `status`, the direct prerequisites in `depends_on`, the original JSON `payload` and resource grants in `scope`. To inspect one task, including a historical task, use `swarmit task show "$pick_id" --project survey --json`.
 
-Edit the reviewed payloads, grants or prerequisites in a copy of the export. Keep the project, root, versions, states, task IDs and order intact. To apply the entire revision at once, run
+Edit the reviewed names, payloads, grants or prerequisites in a copy of the export. Keep the project, root, versions, states, task IDs and order intact. To apply the entire revision at once, run
 
 ```sh
 swarmit task rebuild --project survey --file rebuild.json --json

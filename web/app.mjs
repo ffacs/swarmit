@@ -178,7 +178,10 @@ function showTasks(tab, target) {
     const row = element("button", "", "row");
     const pending = task.unfinished.length;
     const dependencies = pending ? `等待 ${pending} 项` : `${task.depends_on.length} 项`;
-    row.append(element("code", task.task_id), badge(task), element("span", dependencies));
+    const identity = element("span", "", "identity");
+    if (task.name) identity.append(element("strong", task.name));
+    identity.append(element("code", task.task_id));
+    row.append(identity, badge(task), element("span", dependencies));
     row.setAttribute("aria-pressed", "false");
     row.onclick = () => selectTask(task, row, true);
     list.append(row);
@@ -201,6 +204,7 @@ function follow(id) {
 
 function taskLink(id, name) {
   const link = element("button", "", "link");
+  name ??= view.byId.get(id)?.name;
   if (name) link.append(element("span", name));
   link.append(element("code", id));
   link.onclick = () => follow(id);
@@ -250,7 +254,9 @@ function selectTask(task, row, clicked = false) {
   }
   const meta = element("div", "", "meta");
   meta.append(badge(task), element("span", "版本 " + task.node_version));
-  detail.append(meta, element("code", task.task_id, "task-id"));
+  detail.append(meta);
+  if (task.name) detail.append(element("h3", task.name, "task-name"));
+  detail.append(element("code", task.task_id, "task-id"));
   if (task.status === "FAILED") showFailure(task);
   if (task.status === "REPLACED") {
     detail.append(links("拆分后的任务", Object.values(task.replacements), Object.keys(task.replacements)));

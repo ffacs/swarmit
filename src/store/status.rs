@@ -19,6 +19,8 @@ pub enum Decision {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskStatus {
     pub task_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub node_version: u64,
     pub status: Status,
     pub depends_on: Vec<String>,
@@ -32,6 +34,8 @@ pub struct TaskStatus {
 #[derive(Debug, Serialize)]
 pub struct TaskDetails {
     pub task_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub node_version: u64,
     pub status: Status,
     pub depends_on: Vec<String>,
@@ -46,13 +50,20 @@ impl TaskDetails {
     }
 
     pub(super) fn load(db: &Connection, project: &str, task: &str) -> Result<Self> {
-        let (node_version, status, payload, scope) = db
+        let (node_version, status, payload, scope, name) = db
             .prepare_cached(
-                "SELECT node_version,status,payload,scope FROM tasks
+                "SELECT node_version,status,payload,scope,name FROM tasks
+                 LEFT JOIN task_names USING(project_id,task_id)
                  WHERE project_id=?1 AND task_id=?2",
             )?
             .query_row([project, task], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, Vec<u8>>(3)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get(4)?,
+                ))
             })
             .optional()?
             .ok_or(Rejection::MissingTask)?;
@@ -69,6 +80,7 @@ impl TaskDetails {
             .collect::<rusqlite::Result<_>>()?;
         Ok(TaskDetails {
             task_id: task.to_owned(),
+            name,
             node_version,
             status,
             depends_on,
@@ -140,7 +152,7 @@ pub(super) fn tasks(db: &Connection, project: &str) -> Result<Vec<TaskStatus>> {
         "SELECT t.task_id,t.node_version,t.status,t.status='FAILED' AND COALESCE((
             SELECT a.help_request IS NOT NULL FROM attempts a
             WHERE a.project_id=t.project_id AND a.task_id=t.task_id ORDER BY a.node_version DESC LIMIT 1
-         ),0) FROM tasks t
+         ),0),n.name FROM tasks t LEFT JOIN task_names n USING(project_id,task_id)
          WHERE t.project_id=?1 ORDER BY t.creation_order",
     )?;
     let mut tasks = rows
@@ -150,6 +162,7 @@ pub(super) fn tasks(db: &Connection, project: &str) -> Result<Vec<TaskStatus>> {
                 node_version: r.get(1)?,
                 status: r.get(2)?,
                 needs_answer: r.get(3)?,
+                name: r.get(4)?,
                 depends_on: Vec::new(),
                 unfinished: Vec::new(),
                 replacements: BTreeMap::new(),

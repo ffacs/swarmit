@@ -7,6 +7,7 @@ impl Rejection {
             Self::RequestConflict => "REQUEST_CONFLICT",
             Self::InstanceConflict => "INSTANCE_CONFLICT",
             Self::InvalidPayload => "INVALID_PAYLOAD",
+            Self::InvalidName => "INVALID_NAME",
             Self::InvalidOutputs => "INVALID_OUTPUTS",
             Self::InvalidFailure => "INVALID_FAILURE",
             Self::StaleFailure => "STALE_FAILURE",

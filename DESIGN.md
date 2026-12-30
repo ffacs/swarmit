@@ -198,7 +198,7 @@ The graph determines **when** D can start. The snapshot determines **which revis
 
 ### 2.1 Adding tasks, changing dependencies and deleting tasks
 
-- **Add a task.** Supply `depends_on` and `payload`, plus `scope` if the task needs shared artifacts. The Master checks that referenced artifacts and prerequisites belong to the same project. A deleted or replaced node cannot be used as a prerequisite. `AddTask` refers to existing nodes. An `AddTasks` batch or maintenance proposal may also refer to nodes created in the same batch.
+- **Add a task.** Supply `depends_on` and `payload`, plus `scope` if the task needs shared artifacts. An optional public `name` accepts 1–120 Unicode characters, excluding control characters and whitespace-only names. The Master checks that referenced artifacts and prerequisites belong to the same project. A deleted or replaced node cannot be used as a prerequisite. `AddTask` refers to existing nodes. An `AddTasks` batch or maintenance proposal may also refer to nodes created in the same batch.
 - **Change dependencies.** The Maintainer may propose adding or removing incoming edges only for a `PENDING` target, even if it has successors. Preserve the target's ID, payload, scope and unrelated edges. Section 2.4 defines the separate rewiring rules for splits.
 - **Delete a task.** Only a `PENDING` or `FAILED` leaf can be deleted. Only a project administrator can delete a failed leaf. Keep the record for history and remove it from scheduling. If active successors exist, reject the deletion and return their IDs. Never silently drop their prerequisites or count deletion as successful execution.
 - **Resolve races.** Adding a successor to A and deleting A are serialized. If addition wins, deletion reports the dependency conflict. If deletion wins, addition reports a missing prerequisite. Claims and deletions use the same serialization rule.
@@ -375,7 +375,7 @@ Every call carries `project_id` and `request_id`. The Master derives the caller 
 | `ExportTask` | Failed `task_id` | [Rebuild snapshot](#rebuild-snapshot) of the failed node and its current downstream tasks |
 | `GetTaskResult` | `task_id` | [Published results](#published-results) of a completed task |
 | `DownloadTaskAttachment` | Producer's `task_id` and `attachment_id` | Published attachment streamed in order |
-| `AddTask` | `depends_on`, `payload` and optional `scope` | New `task_id` and state |
+| `AddTask` | `depends_on`, `payload` and optional `name` and `scope` | New `task_id` and state |
 | `AddTasks` | Nonempty `tasks`, each with a local `id`, payload, prerequisites and grants | One new `graph_version` and a local ID to task ID `mapping` |
 | `RebuildTasks` | Reviewed root, graph version, node versions and edited tasks in export order | One new `graph_version` and an old ID to new ID `mapping` |
 | `DeleteTask` | `task_id` and an optional `expected_node_version`, required for a failed leaf | `task_id` and `DELETED` |
@@ -411,7 +411,7 @@ Protobuf carries `attachment_ids` as repeated strings and `input_attachments` as
 | List | What the UI can show |
 | --- | --- |
 | Pending decisions | Each failed task ID and a `needs_answer` flag indicating whether the Worker included a `help_request`. |
-| Tasks | ID, node version, state, direct prerequisites, replacement IDs after a split and the same `needs_answer` flag for failed tasks. For `PENDING`, show the unfinished prerequisites or **Ready** if there are none. |
+| Tasks | ID, optional public name, node version, state, direct prerequisites, replacement IDs after a split and the same `needs_answer` flag for failed tasks. For `PENDING`, show the unfinished prerequisites or **Ready** if there are none. |
 
 Follow split mappings from historical tasks to their replacements. Count each current project task once, excluding `REPLACED` and `DELETED`. Administrators use `ListFailedTasks` for failure reasons and questions.
 
@@ -421,7 +421,7 @@ A status read never calls `ClaimTask`, reserves work or starts an agent. Refresh
 
 `GetTask` reads one task in the requested project, including a `DELETED` or `REPLACED` task in history. Only project administrators can use this gRPC call or its CLI command, `swarmit task show <ID> --project <project>`. A missing ID in that project returns `MISSING_TASK`. The Web dashboard and member status response expose neither payloads nor grants.
 
-The Master reads `task_id`, `node_version`, `status`, `depends_on`, `payload` and `scope` from one snapshot. As in `GetProjectStatus`, direct prerequisites include completed tasks and exclude deleted or replaced tasks. After a split, a successor lists the new exit tasks. Even for a historical task, the list reflects which prerequisites remain active at query time.
+The Master reads `task_id`, optional `name`, `node_version`, `status`, `depends_on`, `payload` and `scope` from one snapshot. As in `GetProjectStatus`, direct prerequisites include completed tasks and exclude deleted or replaced tasks. After a split, a successor lists the new exit tasks. Even for a historical task, the list reflects which prerequisites remain active at query time.
 
 The CLI's `--json` output embeds the original payload bytes as a JSON value, preserving whitespace, large numbers and explicit `null`. The separate `scope` array preserves grant order, access modes and paths. Each grant uses the same form as `task add --grant`.
 

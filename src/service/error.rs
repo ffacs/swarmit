@@ -67,9 +67,9 @@ fn refused(reason: Rejection) -> Status {
         AttachmentTooLarge | SplitTooLarge | BatchTooLarge => {
             (Code::ResourceExhausted, reason.to_string())
         }
-        InvalidPayload | InvalidBatch | InvalidOutputs | InvalidFailure | InvalidScope
-        | InvalidArtifact | InvalidRevision | InvalidDelivery | InvalidAttachment | EmptySplit
-        | Cycle => (Code::InvalidArgument, reason.to_string()),
+        InvalidPayload | InvalidName | InvalidBatch | InvalidOutputs | InvalidFailure
+        | InvalidScope | InvalidArtifact | InvalidRevision | InvalidDelivery
+        | InvalidAttachment | EmptySplit | Cycle => (Code::InvalidArgument, reason.to_string()),
         DuplicatePrerequisite(_) => (Code::InvalidArgument, "duplicate prerequisite".into()),
         InvalidLocalId(_) => (
             Code::InvalidArgument,

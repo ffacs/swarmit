@@ -11,7 +11,18 @@ use std::fs;
 use swarmit::{schedule::Status, store::*};
 
 fn failed_diamond(s: &mut Store) -> (Rebuild, String) {
-    let root = add(s, "root", b"null", &[]);
+    let root = s
+        .add_named_task(
+            admin("root"),
+            &NewTask {
+                depends_on: vec![],
+                payload: b"null".to_vec(),
+                scope: vec![],
+            },
+            Some("Collect quotes"),
+        )
+        .unwrap()
+        .task_id;
     let a = add(s, "a", b"0", &[&root]);
     let b = add(s, "b", b"1", &[&root]);
     let external = add(s, "external", b"2", &[]);
@@ -40,6 +51,7 @@ fn failed_diamond(s: &mut Store) -> (Rebuild, String) {
             .into_iter()
             .map(|detail| BatchTask {
                 id: detail.task_id,
+                name: detail.name,
                 task: NewTask {
                     depends_on: detail.depends_on,
                     payload: detail.payload,
@@ -203,6 +215,10 @@ async fn cli_round_trips_a_reviewed_export_and_checks_project_and_role() {
         success(owner().args(["task", "show", new]))
             .await
             .contains("1234567890123456789012345")
+    );
+    assert_eq!(
+        json(owner().args(["task", "show", new])).await["name"],
+        "Collect quotes"
     );
     assert_eq!(
         json(owner().args(["task", "show", root])).await["status"],

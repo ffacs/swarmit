@@ -139,6 +139,25 @@ pub(super) fn connect(db: &Connection, project: &str, source: &str, target: &str
     Ok(())
 }
 
+pub(super) fn insert_name(
+    db: &Connection,
+    project: &str,
+    task: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    if let Some(name) = name {
+        if name.trim().is_empty()
+            || name.chars().count() > 120
+            || name.chars().any(char::is_control)
+        {
+            return Err(Rejection::InvalidName.into());
+        }
+        db.prepare_cached("INSERT INTO task_names(project_id,task_id,name) VALUES (?1,?2,?3)")?
+            .execute([project, task, name])?;
+    }
+    Ok(())
+}
+
 impl Store {
     /// A complete but unrepresentable envelope still consumes its replay
     /// key. A digest array never aliases the ordinary NewTask object.
@@ -154,27 +173,51 @@ impl Store {
     }
 
     pub fn add_task(&mut self, call: Call<'_>, task: &NewTask) -> Result<TaskCreated> {
-        self.write(call, Role::Admin, "AddTask", task, |db, schedule, _| {
-            validate(db, call.project, task)?;
-            for id in &task.depends_on {
-                // The scheduling index excludes DELETED and REPLACED history.
-                if schedule.and_then(|s| s.node(id)).is_none() {
-                    return Err(Rejection::MissingPrerequisite(id.clone()).into());
+        self.add_named_task(call, task, None)
+    }
+
+    pub fn add_named_task(
+        &mut self,
+        call: Call<'_>,
+        task: &NewTask,
+        name: Option<&str>,
+    ) -> Result<TaskCreated> {
+        // Unnamed requests keep the original NewTask fingerprint.
+        #[derive(Serialize)]
+        struct Creation<'a> {
+            #[serde(flatten)]
+            task: &'a NewTask,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            name: Option<&'a str>,
+        }
+        self.write(
+            call,
+            Role::Admin,
+            "AddTask",
+            &Creation { task, name },
+            |db, schedule, _| {
+                validate(db, call.project, task)?;
+                for id in &task.depends_on {
+                    // The scheduling index excludes DELETED and REPLACED history.
+                    if schedule.and_then(|s| s.node(id)).is_none() {
+                        return Err(Rejection::MissingPrerequisite(id.clone()).into());
+                    }
                 }
-            }
-            bump_graph(db, call.project)?;
-            let (id, order) = insert_node(db, call.project, task)?;
-            for dep in &task.depends_on {
-                connect(db, call.project, dep, &id)?;
-            }
-            Ok((
-                TaskCreated {
-                    task_id: id.clone(),
-                    status: Status::Pending,
-                },
-                move |schedule: &mut Schedule| schedule.apply_add(id, order, &task.depends_on),
-            ))
-        })
+                bump_graph(db, call.project)?;
+                let (id, order) = insert_node(db, call.project, task)?;
+                insert_name(db, call.project, &id, name)?;
+                for dep in &task.depends_on {
+                    connect(db, call.project, dep, &id)?;
+                }
+                Ok((
+                    TaskCreated {
+                        task_id: id.clone(),
+                        status: Status::Pending,
+                    },
+                    move |schedule: &mut Schedule| schedule.apply_add(id, order, &task.depends_on),
+                ))
+            },
+        )
     }
 
     /// Retain task history, original edges and any unfinished input bindings.
