@@ -38,8 +38,13 @@ fn failed_diamond(s: &mut Store) -> (Rebuild, String) {
     )
     .unwrap();
     let export = s.export_task(admin("export"), &root).unwrap();
-    let plan = Rebuild {
-        root_task_id: root,
+    assert_eq!(export.root_task_id, root);
+    (review(export), external)
+}
+
+fn review(export: TaskExport) -> Rebuild {
+    Rebuild {
+        root_task_id: export.root_task_id,
         graph_version: export.graph_version,
         node_versions: export
             .tasks
@@ -59,8 +64,101 @@ fn failed_diamond(s: &mut Store) -> (Rebuild, String) {
                 },
             })
             .collect(),
+    }
+}
+
+#[test]
+fn deep_chain_and_wide_join_survive_export_rebuild_and_restart() {
+    const DEPTH: usize = 5_000;
+    const WIDTH: usize = 5_000;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("large.db");
+    let clock = Clock::default();
+    let mut s = clock.open(&db);
+    let node = |id: usize, depends_on| BatchTask {
+        id: id.to_string(),
+        name: None,
+        task: NewTask {
+            depends_on,
+            payload: id.to_string().into_bytes(),
+            scope: vec![],
+        },
     };
-    (plan, external)
+    let mut batch = vec![node(0, vec![])];
+    for id in 1..DEPTH + WIDTH {
+        batch.push(node(id, vec![(id.min(DEPTH) - 1).to_string()]));
+    }
+    let leaves = (DEPTH..DEPTH + WIDTH).map(|id| id.to_string()).collect();
+    batch.push(node(DEPTH + WIDTH, leaves));
+    batch.reverse(); // Every edge points to a later entry in the document.
+    let created = s.add_tasks(admin("graph"), &batch).unwrap();
+    assert_eq!(created.graph_version, 1);
+    assert_eq!(created.mapping.len(), batch.len());
+    let work = claim(&mut s, "worker", "first");
+    assert_eq!(work.binding.task_id, created.mapping["0"]);
+    s.deliver_task(
+        slave("worker", "fail"),
+        &work.binding,
+        &Outcome::Failure {
+            reason: "review".into(),
+            help_request: Some("retry?".into()),
+        },
+    )
+    .unwrap();
+    let export = s
+        .export_task(admin("export"), &work.binding.task_id)
+        .unwrap();
+    assert_eq!(export.tasks.len(), batch.len());
+    assert!(export.delete_order.iter().rev().eq(&export.add_order));
+    let mut seen = std::collections::HashSet::new();
+    for (task, id) in export.tasks.iter().zip(&export.add_order) {
+        assert_eq!(&task.task_id, id);
+        let local = std::str::from_utf8(&task.payload).unwrap();
+        assert_eq!(id, &created.mapping[local]);
+        let source = &batch[batch.len() - 1 - local.parse::<usize>().unwrap()];
+        let mut expected: Vec<_> = source
+            .task
+            .depends_on
+            .iter()
+            .map(|dep| created.mapping[dep].clone())
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(task.depends_on, expected);
+        assert!(task.depends_on.iter().all(|dep| seen.contains(dep)));
+        assert!(seen.insert(id));
+    }
+    assert_eq!(seen.len(), batch.len());
+    assert_eq!(export.tasks.last().unwrap().depends_on.len(), WIDTH);
+    let plan = review(export);
+    let rebuilt = s.rebuild_tasks(admin("replace"), &plan).unwrap();
+    assert_eq!(rebuilt.graph_version, 2);
+    assert_eq!(rebuilt.mapping.len(), batch.len());
+    drop(s);
+
+    let mut s = clock.open(&db);
+    assert_eq!(s.rebuild_tasks(admin("replace"), &plan).unwrap(), rebuilt);
+    let status = s.project_status(admin("check")).unwrap();
+    assert_eq!(status.tasks.len(), 2 * batch.len());
+    let (old, fresh) = status.tasks.split_at(batch.len());
+    assert!(old.iter().all(|task| task.status == Status::Deleted));
+    for (task, source) in fresh.iter().zip(&plan.tasks) {
+        assert_eq!(task.status, Status::Pending);
+        assert_eq!(task.task_id, rebuilt.mapping[&source.id]);
+        let mut parents: Vec<_> = source
+            .task
+            .depends_on
+            .iter()
+            .map(|dep| rebuilt.mapping[dep].clone())
+            .collect();
+        parents.sort_unstable();
+        assert_eq!(task.unfinished, parents);
+    }
+    let root = claim(&mut s, "worker", "restarted");
+    assert_eq!(root.binding.task_id, rebuilt.mapping[&plan.root_task_id]);
+    success(&mut s, "worker", "pass", &root, b"42");
+    let next = claim(&mut s, "worker", "second");
+    assert_eq!(next.payload, b"1");
+    assert_eq!(next.inputs[&root.binding.task_id], b"42");
 }
 
 #[test]

@@ -22,6 +22,45 @@ async fn updates(app: &axum::Router, since: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn large_project_idle_and_single_change_polls_fit_in_one_kib() {
+    use swarmit::{access::Gateway, service::ResponseLimit};
+    let (_, auth, writer, thread) = support::setup(|| {
+        let mut s = Clock::default().open(":memory:");
+        let tasks: Vec<_> = (0..10_000)
+            .map(|id| BatchTask {
+                id: id.to_string(),
+                name: None,
+                task: NewTask {
+                    depends_on: vec![],
+                    payload: b"null".to_vec(),
+                    scope: vec![],
+                },
+            })
+            .collect();
+        s.add_tasks(admin("seed"), &tasks)?;
+        Ok(s)
+    })
+    .await;
+    let baseline = updates(&api(&auth, &writer), &Value::Null).await;
+    assert_eq!(baseline["tasks"].as_array().unwrap().len(), 10_000);
+    let small = swarmit::web::router(
+        Gateway::new(writer.clone(), auth),
+        ResponseLimit::new(1024).unwrap(),
+    );
+    let idle = updates(&small, &baseline["cursor"]).await;
+    assert_eq!(idle["tasks"], json!([]));
+    let id = writer
+        .call(|s| Ok(claim(s, "worker", "start").binding.task_id))
+        .await
+        .unwrap();
+    let change = updates(&small, &idle["cursor"]).await;
+    assert_eq!(change["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(change["tasks"][0]["task_id"], id);
+    assert_eq!(change["tasks"][0]["status"], "RUNNING");
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn polls_are_independent_and_completion_updates_children_without_changing_graph_version() {
     let clock = Clock::default();
     let time = clock.clone();
