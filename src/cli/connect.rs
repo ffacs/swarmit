@@ -161,6 +161,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub(super) fn wants_json(&self) -> bool {
+        self.json
+    }
+
     pub(super) async fn request<
         I: Clone + prost::Message,
         O,

@@ -537,6 +537,37 @@ export const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "swarmit_task_results",
+    readOnly: true,
+    description:
+      "Inspect results for multiple completed tasks in one call (requires admin role). Returns per-task {task_id, ok, result | error} entries without aborting the batch if one task is not DONE yet.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_ids"],
+      properties: {
+        task_ids: {
+          type: "array",
+          minItems: 1,
+          items: { type: "string" },
+          description: "List of task IDs to fetch results for.",
+        },
+        max_output_bytes: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional per-task byte cap for outputs; larger outputs are truncated into outputs_preview.",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
     name: "swarmit_task_read_attachment",
     readOnly: true,
     description:
@@ -611,7 +642,7 @@ export const TOOL_DEFINITIONS = [
     name: "swarmit_task_add_batch",
     readOnly: false,
     description:
-      "Atomically submit a DAG of tasks in one transaction and receive the graph_version and local-to-permanent ID mapping (requires admin role).",
+      "Atomically submit a DAG of tasks in one transaction and receive the graph_version and local-to-permanent ID mapping (requires admin role). Set dry_run=true to validate cycles, prerequisites, and artifact grants without writing tasks.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -623,6 +654,10 @@ export const TOOL_DEFINITIONS = [
       additionalProperties: false,
       required: ["tasks"],
       properties: {
+        dry_run: {
+          type: "boolean",
+          description: "When true, validate the batch DAG against live project status and artifacts without creating any tasks.",
+        },
         tasks: {
           type: "array",
           minItems: 1,
@@ -1001,6 +1036,26 @@ export function buildCliInvocation(toolName, rawArgs, config) {
       return { argv, stdin: undefined };
     }
 
+    case "swarmit_task_results": {
+      const ids = optionalStringArray(args.task_ids, "task_ids");
+      if (ids.length === 0) {
+        throw new ValidationError("task_ids must be a non-empty array of strings");
+      }
+      const argv = ["task", "results"];
+      if (args.max_output_bytes !== undefined) {
+        if (
+          typeof args.max_output_bytes !== "number" ||
+          !Number.isSafeInteger(args.max_output_bytes) ||
+          args.max_output_bytes < 1
+        ) {
+          throw new ValidationError("max_output_bytes must be a positive safe integer");
+        }
+        argv.push("--max-output-bytes", String(args.max_output_bytes));
+      }
+      argv.push(...common, "--", ...ids);
+      return { argv, stdin: undefined };
+    }
+
     case "swarmit_task_read_attachment": {
       const taskId = assertNonBlankString(args.task_id, "task_id");
       const attachment = assertNonBlankString(args.attachment, "attachment");
@@ -1038,7 +1093,15 @@ export function buildCliInvocation(toolName, rawArgs, config) {
 
     case "swarmit_task_add_batch": {
       const stdin = encodeBatchDocument(args.tasks);
-      return { argv: ["task", "add-batch", "--file", "-", ...common], stdin };
+      const argv = ["task", "add-batch", "--file", "-"];
+      if (args.dry_run !== undefined) {
+        if (typeof args.dry_run !== "boolean") {
+          throw new ValidationError("dry_run must be a boolean");
+        }
+        if (args.dry_run) argv.push("--dry-run");
+      }
+      argv.push(...common);
+      return { argv, stdin };
     }
 
     case "swarmit_task_rebuild": {

@@ -227,8 +227,8 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
   const all = listTools({ readOnly: false });
   const ro = listTools({ readOnly: true });
   assert.equal(all.length, TOOL_DEFINITIONS.length);
-  assert.equal(all.length, 18);
-  assert.equal(ro.length, 11);
+  assert.equal(all.length, 19);
+  assert.equal(ro.length, 12);
   assert.deepEqual(
     ro.map((t) => t.name),
     [
@@ -242,6 +242,7 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
       "swarmit_task_failures",
       "swarmit_task_export",
       "swarmit_task_result",
+      "swarmit_task_results",
       "swarmit_task_read_attachment",
     ],
   );
@@ -316,7 +317,7 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
 
     // 2. List tools
     const listed = await client.request(4, "tools/list");
-    assert.equal(listed.result.tools.length, 18);
+    assert.equal(listed.result.tools.length, 19);
 
     // 3. Status & metrics
     const statusRes = await client.request(5, "tools/call", {
@@ -433,6 +434,15 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     );
     assert.deepEqual(resultOut.argv.slice(0, 4), ["task", "result", "--max-output-bytes", "2048"]);
 
+    const resultsOut = JSON.parse(
+      (await client.request("10a", "tools/call", {
+        name: "swarmit_task_results",
+        arguments: { task_ids: ["done-1", "done-2"], max_output_bytes: 1024 },
+      })).result.content[0].text,
+    );
+    assert.deepEqual(resultsOut.argv.slice(0, 4), ["task", "results", "--max-output-bytes", "1024"]);
+    assert.deepEqual(resultsOut.argv.slice(-3), ["--", "done-1", "done-2"]);
+
     const readAttOut = JSON.parse(
       (await client.request("10b", "tools/call", {
         name: "swarmit_task_read_attachment",
@@ -478,6 +488,17 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
       batchOut.stdin_raw,
       '{"tasks":[{"id":"a","name":"Step A","payload":{"id":9007199254740993}},{"id":"b","depends_on":["a"],"payload":{"step":"B"}}]}',
     );
+
+    const dryBatchOut = JSON.parse(
+      (await client.request("12b", "tools/call", {
+        name: "swarmit_task_add_batch",
+        arguments: {
+          dry_run: true,
+          tasks: [{ id: "only", payload: { check: true } }],
+        },
+      })).result.content[0].text,
+    );
+    assert.ok(dryBatchOut.argv.includes("--dry-run"));
 
     // 8. task_rebuild with export_json
     const rebuildDoc = '{"project_id":"survey","root_task_id":"r1","graph_version":2,"big":9007199254740993}';
@@ -635,7 +656,7 @@ test("MCP server reports missing startup config as isError and honors --read-onl
   });
 
   const listed = await client.request(1, "tools/list");
-  assert.equal(listed.result.tools.length, 11);
+  assert.equal(listed.result.tools.length, 12);
 
   const denied = await client.request(2, "tools/call", {
     name: "swarmit_task_delete",

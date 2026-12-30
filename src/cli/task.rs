@@ -19,7 +19,7 @@ pub enum Command {
     /// Create a task from one JSON payload and its direct prerequisites.
     Add(edit::Add),
     /// Create a DAG in one transaction and print its local-to-permanent ID mapping.
-    AddBatch(batch::Batch),
+    AddBatch(batch::AddBatch),
     /// Atomically replace a failed task and its downstream tasks from a reviewed export.
     Rebuild(batch::Batch),
     /// Export a failed subgraph, apply targeted updates/removals/additions, and atomically rebuild it.
@@ -54,6 +54,8 @@ pub enum Command {
     },
     /// Inspect a completed task's JSON outputs, files and published revisions.
     Result(result::ResultArgs),
+    /// Inspect multiple completed tasks' results in a single command.
+    Results(result::ResultsBatchArgs),
     /// Read a bounded UTF-8 text preview of one published attachment without writing to disk.
     ReadAttachment(result::ReadAttachment),
     /// Download all published attachments without overwriting existing files.
@@ -72,11 +74,13 @@ impl Command {
     pub fn wants_json(&self) -> bool {
         match self {
             Self::Add(args) => args.project.json,
-            Self::AddBatch(args) | Self::Rebuild(args) => args.project.json,
+            Self::AddBatch(args) => args.project.json,
+            Self::Rebuild(args) => args.project.json,
             Self::PatchRebuild(args) => args.project.json,
             Self::Delete(args) => args.project.json,
             Self::Cancel(args) => args.project.json,
             Self::Result(args) => args.task.project.json,
+            Self::Results(args) => args.project.json,
             Self::ReadAttachment(args) => args.project.json,
             Self::Download { task, .. } => task.project.json,
             Self::Show { project, .. }
@@ -89,12 +93,13 @@ impl Command {
     pub async fn run(self) -> Result<()> {
         match self {
             Self::Add(args) => args.run().await,
-            Self::AddBatch(args) => args.add().await,
+            Self::AddBatch(args) => args.run().await,
             Self::Rebuild(args) => args.rebuild().await,
             Self::PatchRebuild(args) => args.run().await,
             Self::Delete(args) => args.run().await,
             Self::Cancel(args) => args.run().await,
             Self::Result(args) => args.run().await,
+            Self::Results(args) => args.run().await,
             Self::ReadAttachment(args) => args.run().await,
             Self::Download { task, output } => task.run(Some(output)).await,
             Self::Show { task_id, project } => {

@@ -345,6 +345,25 @@ async fn result_supports_output_truncation_and_read_attachment_previews_text_and
     )
     .await;
 
+    // Batch results handles mix of DONE and missing tasks without aborting
+    let batch = cli::json(owner().args([
+        "task",
+        "results",
+        id,
+        "absent-task",
+        "--max-output-bytes",
+        "20",
+    ]))
+    .await;
+    let items = batch["results"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["task_id"], id);
+    assert_eq!(items[0]["ok"], true);
+    assert_eq!(items[0]["result"]["outputs_truncated"], true);
+    assert_eq!(items[1]["task_id"], "absent-task");
+    assert_eq!(items[1]["ok"], false);
+    assert_eq!(items[1]["error"]["code"], "MISSING_TASK");
+
     live.close().await;
     f.thread.shutdown().await.unwrap();
 }

@@ -198,3 +198,83 @@ async fn cli_batch_preserves_opaque_json_and_enforces_permissions() {
     live.close().await;
     thread.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn add_batch_dry_run_validates_cycles_deps_and_scopes_without_writing() {
+    use cli::*;
+    let (master, _, writer, thread) = support::setup(|| {
+        let mut s = Store::open(":memory:")?;
+        s.configure_project(
+            "survey",
+            &[
+                Artifact {
+                    id: "report".into(),
+                    kind: ArtifactKind::File,
+                    revision: None,
+                    uri: None,
+                },
+                Artifact {
+                    id: "repo".into(),
+                    kind: ArtifactKind::Git,
+                    revision: None,
+                    uri: None,
+                },
+            ],
+        )?;
+        Ok(s)
+    })
+    .await;
+    let live = grpc::Running::start(master).await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = || client(dir.path(), &live.endpoint, "owner");
+
+    // Valid DAG dry-run writes nothing
+    let valid_file = dir.path().join("valid.json");
+    fs::write(
+        &valid_file,
+        r#"{"tasks":[
+            {"id":"b","depends_on":["a"],"payload":{"step":"b"},"scope":[{"id":"repo","access":"write","paths":["src"]}]},
+            {"id":"a","payload":{"step":"a"},"scope":[{"id":"report","access":"read"}]}
+        ]}"#,
+    )
+    .unwrap();
+    let ok = json(owner().args(["task", "add-batch", "--file", "valid.json", "--dry-run"])).await;
+    assert_eq!(ok["dry_run"], true);
+    assert_eq!(ok["valid"], true);
+    assert_eq!(ok["task_count"], 2);
+    assert_eq!(ok["issues"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        writer
+            .call(|s| s.project_status(admin("check")))
+            .await
+            .unwrap()
+            .tasks
+            .len(),
+        0
+    );
+
+    // Invalid DAG collects multiple issues in one pass (cycle + missing dep + file paths + unknown artifact)
+    let bad_file = dir.path().join("bad.json");
+    fs::write(
+        &bad_file,
+        r#"{"tasks":[
+            {"id":"x","depends_on":["y","missing-parent"],"payload":1,"scope":[{"id":"report","access":"read","paths":["sub"]}]},
+            {"id":"y","depends_on":["x"],"payload":2,"scope":[{"id":"ghost","access":"write"}]}
+        ]}"#,
+    )
+    .unwrap();
+    let report = json(owner().args(["task", "add-batch", "--file", "bad.json", "--dry-run"])).await;
+    assert_eq!(report["valid"], false);
+    let codes: std::collections::HashSet<&str> = report["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains("CYCLE"));
+    assert!(codes.contains("MISSING_PREREQUISITE"));
+    assert!(codes.contains("INVALID_SCOPE"));
+
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}

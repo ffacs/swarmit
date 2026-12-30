@@ -34,6 +34,18 @@ pub struct ResultArgs {
 }
 
 #[derive(Args)]
+pub struct ResultsBatchArgs {
+    /// One or more completed task IDs to inspect in a single call.
+    #[arg(value_name = "ID", required = true)]
+    pub(super) task_ids: Vec<String>,
+    /// Truncate inline outputs larger than this many bytes into an outputs_preview field.
+    #[arg(long, value_name = "BYTES")]
+    pub(super) max_output_bytes: Option<usize>,
+    #[command(flatten)]
+    pub(super) project: Project,
+}
+
+#[derive(Args)]
 pub struct ReadAttachment {
     /// Completed task ID.
     #[arg(value_name = "TASK_ID")]
@@ -63,6 +75,67 @@ impl ResultArgs {
             self.max_output_bytes,
             session.json,
         )
+    }
+}
+
+impl ResultsBatchArgs {
+    pub async fn run(self) -> Result<()> {
+        let session = self.project.open()?;
+        let mut entries = Vec::with_capacity(self.task_ids.len());
+        for task_id in &self.task_ids {
+            let req_id = uuid::Uuid::new_v4().to_string();
+            let outcome = fetch_result(&session, task_id, &req_id).await;
+            entries.push((task_id.clone(), outcome));
+        }
+        let mut out = io::stdout().lock();
+        if session.json {
+            out.write_all(b"{\"results\":[")?;
+            for (idx, (task_id, outcome)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.write_all(b",")?;
+                }
+                match outcome {
+                    Ok(result) => {
+                        let encoded = encode_result_json(result, self.max_output_bytes)?;
+                        write!(
+                            out,
+                            "{{\"task_id\":{},\"ok\":true,\"result\":",
+                            serde_json::to_string(task_id)?
+                        )?;
+                        out.write_all(&encoded)?;
+                        out.write_all(b"}")?;
+                    }
+                    Err(error) => {
+                        let err_val = crate::cli::connect::format_json_error(error);
+                        serde_json::to_writer(
+                            &mut out,
+                            &serde_json::json!({
+                                "task_id": task_id,
+                                "ok": false,
+                                "error": err_val["error"],
+                            }),
+                        )?;
+                    }
+                }
+            }
+            out.write_all(b"]}\n")?;
+            out.flush()?;
+            return Ok(());
+        }
+        for (task_id, outcome) in &entries {
+            match outcome {
+                Ok(result) => show_result(&mut out, result, self.max_output_bytes, false)?,
+                Err(error) => {
+                    writeln!(
+                        out,
+                        "{}  ERROR  {}",
+                        text(task_id),
+                        text(&format!("{error:#}"))
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
