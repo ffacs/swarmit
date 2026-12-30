@@ -28,6 +28,9 @@ impl From<AccessError> for Status {
             AccessError::Backend(crate::writer::WriterError::Store(
                 crate::store::Error::AssignmentTooLarge,
             )) => Status::resource_exhausted("assignment exceeds the response size limit"),
+            AccessError::Backend(crate::writer::WriterError::Store(
+                error @ crate::store::Error::BatchResponseTooLarge,
+            )) => Status::resource_exhausted(error.to_string()),
             AccessError::Backend(cause) => {
                 tracing::error!(%cause,"project operation failed");
                 Status::unavailable("project temporarily unavailable")
@@ -61,11 +64,12 @@ fn refused(reason: Rejection) -> Status {
     let (code, message) = match &reason {
         RequestConflict | InstanceConflict => (Code::AlreadyExists, reason.to_string()),
         MissingTask | MissingEdge => (Code::NotFound, reason.to_string()),
-        AttachmentTooLarge | SplitTooLarge => (Code::ResourceExhausted, reason.to_string()),
-        InvalidPayload | InvalidOutputs | InvalidFailure | InvalidScope | InvalidArtifact
-        | InvalidRevision | InvalidDelivery | InvalidAttachment | EmptySplit | Cycle => {
-            (Code::InvalidArgument, reason.to_string())
+        AttachmentTooLarge | SplitTooLarge | BatchTooLarge => {
+            (Code::ResourceExhausted, reason.to_string())
         }
+        InvalidPayload | InvalidBatch | InvalidOutputs | InvalidFailure | InvalidScope
+        | InvalidArtifact | InvalidRevision | InvalidDelivery | InvalidAttachment | EmptySplit
+        | Cycle => (Code::InvalidArgument, reason.to_string()),
         DuplicatePrerequisite(_) => (Code::InvalidArgument, "duplicate prerequisite".into()),
         InvalidLocalId(_) => (
             Code::InvalidArgument,

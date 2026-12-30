@@ -13,7 +13,10 @@ pub mod store;
 pub mod web;
 pub mod writer;
 
-pub use json::Object as ConfigObject;
+pub use json::{
+    Object as ConfigObject,
+    input::{Fields as JsonFields, InputError},
+};
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;

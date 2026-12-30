@@ -74,8 +74,11 @@ impl From<AccessError> for Error {
                 use store::Rejection::*;
                 let status = match reason {
                     MissingTask | MissingEdge => StatusCode::NOT_FOUND,
-                    AttachmentTooLarge | SplitTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                    AttachmentTooLarge | SplitTooLarge | BatchTooLarge => {
+                        StatusCode::PAYLOAD_TOO_LARGE
+                    }
                     InvalidPayload
+                    | InvalidBatch
                     | InvalidOutputs
                     | InvalidFailure
                     | InvalidScope

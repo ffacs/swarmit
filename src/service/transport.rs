@@ -221,6 +221,13 @@ impl MasterService for Master {
         Master::add_task(self, request).await
     }
 
+    async fn add_tasks(
+        &self,
+        request: Request<rpc::AddTasksRequest>,
+    ) -> Result<Response<rpc::AddTasksResponse>, Status> {
+        Master::add_tasks(self, request).await
+    }
+
     async fn delete_task(
         &self,
         request: Request<rpc::DeleteTaskRequest>,

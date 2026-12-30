@@ -17,6 +17,7 @@ use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 mod activity;
 mod artifacts;
 mod attachments;
+mod batch;
 mod delivery;
 mod export;
 mod failures;
@@ -32,6 +33,7 @@ mod tasks;
 pub use artifacts::{Artifact, ArtifactKind, PinnedArtifact};
 pub(crate) use attachments::valid_name as valid_attachment_name;
 pub use attachments::{Attachment, Download, PreparedUpload, Upload, UploadHeader};
+pub use batch::{BatchCreated, BatchTask};
 pub use delivery::{
     CheckedDelivery, Delivered, DeliveryExtras, DeliveryPreflight, Outcome, RevisionCheck,
 };
@@ -110,6 +112,10 @@ pub enum Rejection {
     InvalidDelivery,
     #[error("split mapping exceeds the response size limit")]
     SplitTooLarge,
+    #[error("batch mapping exceeds the Master response size limit")]
+    BatchTooLarge,
+    #[error("expected a nonempty batch of tasks")]
+    InvalidBatch,
     #[error("invalid attachment name, size or digest")]
     InvalidAttachment,
     #[error("unknown, unassigned or duplicate attachment")]
@@ -170,6 +176,8 @@ pub enum Error {
     MissingSnapshot,
     #[error("assignment exceeds the response size limit")]
     AssignmentTooLarge,
+    #[error("increase the client response limit to receive the batch mapping")]
+    BatchResponseTooLarge,
     #[error("provide the original file or Git configuration for {project}/{id} before recovery")]
     MissingSource { project: String, id: String },
     #[error("attachment storage is not available")]

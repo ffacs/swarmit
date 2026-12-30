@@ -11,6 +11,7 @@ use crate::{
     store::{self, Role},
 };
 
+mod batch;
 mod client;
 mod delivery;
 mod error;

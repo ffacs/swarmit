@@ -5,6 +5,8 @@ use serde::{Serialize, de::IgnoredAny};
 use serde_json::ser::{Formatter, Serializer};
 use std::io::{self, Write};
 
+pub(crate) mod input;
+
 pub(crate) fn valid(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok_and(|s| serde_json::from_str::<IgnoredAny>(s).is_ok())
 }

@@ -119,20 +119,23 @@ pub(super) fn validate(db: &Connection, project: &str, task: &NewTask) -> Result
 
 pub(super) fn insert_node(db: &Connection, project: &str, task: &NewTask) -> Result<(String, u64)> {
     let id = uuid::Uuid::new_v4().to_string();
-    let order = db.query_row(
-        "INSERT INTO tasks(project_id, task_id, payload, scope, status)
+    let order = db
+        .prepare_cached(
+            "INSERT INTO tasks(project_id, task_id, payload, scope, status)
          VALUES (?1,?2,?3,?4,'PENDING') RETURNING creation_order",
-        params![project, id, task.payload, serde_json::to_vec(&task.scope)?],
-        |row| row.get(0),
-    )?;
+        )?
+        .query_row(
+            params![project, id, task.payload, serde_json::to_vec(&task.scope)?],
+            |row| row.get(0),
+        )?;
     Ok((id, order))
 }
 
 pub(super) fn connect(db: &Connection, project: &str, source: &str, target: &str) -> Result<()> {
-    db.execute(
+    db.prepare_cached(
         "INSERT INTO dependencies(project_id, task_id, depends_on) VALUES (?1,?2,?3)",
-        [project, target, source],
-    )?;
+    )?
+    .execute([project, target, source])?;
     Ok(())
 }
 

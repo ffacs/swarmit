@@ -18,6 +18,8 @@ impl Rejection {
             Self::InvalidRevision => "INVALID_REVISION",
             Self::InvalidDelivery => "INVALID_DELIVERY",
             Self::SplitTooLarge => "SPLIT_TOO_LARGE",
+            Self::BatchTooLarge => "BATCH_TOO_LARGE",
+            Self::InvalidBatch => "INVALID_BATCH",
             Self::InvalidAttachment => "INVALID_ATTACHMENT",
             Self::UnavailableAttachment => "UNAVAILABLE_ATTACHMENT",
             Self::AttachmentTooLarge => "ATTACHMENT_TOO_LARGE",

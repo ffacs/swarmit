@@ -15,6 +15,8 @@ service MasterService {
   rpc GetTaskResult(GetTaskResultRequest) returns (GetTaskResultResponse);
   rpc DownloadTaskAttachment(DownloadTaskAttachmentRequest) returns (stream AttachmentChunk);
   rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
+  // Create the entire DAG or reject the whole batch. IDs can refer forward.
+  rpc AddTasks(AddTasksRequest) returns (AddTasksResponse);
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
   // Advertise the per-message receive limit as a decimal byte count in
@@ -186,6 +188,24 @@ message AddTaskRequest {
 message AddTaskResponse {
   string task_id = 1;
   TaskState status = 2;
+}
+
+message BatchTask {
+  string id = 1;
+  repeated string depends_on = 2;
+  optional bytes payload = 3;
+  repeated Grant scope = 4;
+}
+
+message AddTasksRequest {
+  string project_id = 1;
+  string request_id = 2;
+  repeated BatchTask tasks = 3;
+}
+
+message AddTasksResponse {
+  uint64 graph_version = 1;
+  map<string,string> mapping = 2;
 }
 
 message DeleteTaskRequest {

@@ -10,6 +10,7 @@ use swarmit::{
 
 use super::connect::{Project, json, text, utc};
 
+mod batch;
 mod edit;
 mod result;
 
@@ -17,6 +18,8 @@ mod result;
 pub enum Command {
     /// Create a task from one JSON payload and its direct prerequisites.
     Add(edit::Add),
+    /// Create a DAG in one transaction and print its local-to-permanent ID mapping.
+    AddBatch(batch::Batch),
     /// Delete a pending or failed task with no remaining successors.
     Delete(edit::Delete),
     /// Inspect a task's payload, grants and direct prerequisites as a project administrator.
@@ -53,6 +56,7 @@ impl Command {
     pub async fn run(self) -> Result<()> {
         match self {
             Self::Add(args) => args.run().await,
+            Self::AddBatch(args) => args.add().await,
             Self::Delete(args) => args.run().await,
             Self::Result(task) => task.run(None).await,
             Self::Download { task, output } => task.run(Some(output)).await,

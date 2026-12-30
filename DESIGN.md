@@ -24,7 +24,7 @@ Slave 1..N            ⇄ WaitForTask / ClaimTask ──────────
     └── starts a fresh Worker for each assignment
 ```
 
-The user agrees on the goal with their own agent outside Swarmit. That agent uses a project administrator credential to add one task at a time with `swarmit task add` or `AddTask`. The Master checks the caller's project role and has no access to the conversation.
+The user agrees on the goal with their own agent outside Swarmit. That agent uses a project administrator credential to submit a single task with `swarmit task add` or a DAG with `swarmit task add-batch`. The Master checks the caller's project role and has no access to the conversation.
 
 Each project has one writer. The Master supplies the agents' inputs and checks that the facts behind each proposal still hold at commit time. A batch of graph changes takes effect in full or leaves the graph unchanged. Other tasks can be claimed and delivered while agents prepare their proposals.
 
@@ -198,7 +198,7 @@ The graph determines **when** D can start. The snapshot determines **which revis
 
 ### 2.1 Adding tasks, changing dependencies and deleting tasks
 
-- **Add a task.** Supply `depends_on` and `payload`, plus `scope` if the task needs shared artifacts. The Master checks that referenced artifacts and prerequisites belong to the same project. A deleted or replaced node cannot be used as a prerequisite. `AddTask` refers to existing nodes. A maintenance proposal may also refer to nodes created in the same batch.
+- **Add a task.** Supply `depends_on` and `payload`, plus `scope` if the task needs shared artifacts. The Master checks that referenced artifacts and prerequisites belong to the same project. A deleted or replaced node cannot be used as a prerequisite. `AddTask` refers to existing nodes. An `AddTasks` batch or maintenance proposal may also refer to nodes created in the same batch.
 - **Change dependencies.** The Maintainer may propose adding or removing incoming edges only for a `PENDING` target, even if it has successors. Preserve the target's ID, payload, scope and unrelated edges. Section 2.4 defines the separate rewiring rules for splits.
 - **Delete a task.** Only a `PENDING` or `FAILED` leaf can be deleted. Only a project administrator can delete a failed leaf. Keep the record for history and remove it from scheduling. If active successors exist, reject the deletion and return their IDs. Never silently drop their prerequisites or count deletion as successful execution.
 - **Resolve races.** Adding a successor to A and deleting A are serialized. If addition wins, deletion reports the dependency conflict. If deletion wins, addition reports a missing prerequisite. Claims and deletions use the same serialization rule.
@@ -295,7 +295,7 @@ D's `Remaining` changes from 2 to 3. Only after Y, Z and C reach `DONE` can D en
 
 ### 2.5 Atomic graph mutations
 
-The Master applies each maintenance proposal or Worker split as one atomic graph mutation. Each `AddTask` or `DeleteTask` call commits separately. The following fields describe the checks and operations for one mutation.
+The Master applies each `AddTasks` batch, maintenance proposal or Worker split as one atomic graph mutation. Each `AddTask` or `DeleteTask` call commits separately. The following fields describe the checks and operations for one mutation.
 
 | Field | Value | Meaning |
 | --- | --- | --- |
@@ -349,6 +349,7 @@ service MasterService {
   rpc GetTaskResult(GetTaskResultRequest) returns (GetTaskResultResponse);
   rpc DownloadTaskAttachment(DownloadTaskAttachmentRequest) returns (stream AttachmentChunk);
   rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
+  rpc AddTasks(AddTasksRequest) returns (AddTasksResponse);
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
   rpc WaitForTask(WaitForTaskRequest) returns (stream WaitForTaskResponse);
@@ -363,7 +364,7 @@ service MasterService {
 Every call carries `project_id` and `request_id`. The Master derives the caller from the authenticated connection and checks access within that project.
 
 - Members can read project status.
-- Administrators have member access and can call `GetTask`, `ExportTask`, `GetTaskResult`, `DownloadTaskAttachment`, `AddTask`, `DeleteTask` and `ListFailedTasks`. The user's agent needs this role to inspect task contents and revise nodes.
+- Administrators have member access and can call `GetTask`, `ExportTask`, `GetTaskResult`, `DownloadTaskAttachment`, `AddTask`, `AddTasks`, `DeleteTask` and `ListFailedTasks`. The user's agent needs this role to inspect task contents and revise nodes.
 - Enrolled Slaves receive assignments, renew their own leases, transfer files for their assignments and deliver results. The Master handles Maintainer proposals internally.
 
 | Method | Additional request fields | Successful response |
@@ -374,6 +375,7 @@ Every call carries `project_id` and `request_id`. The Master derives the caller 
 | `GetTaskResult` | `task_id` | [Published results](#published-results) of a completed task |
 | `DownloadTaskAttachment` | Producer's `task_id` and `attachment_id` | Published attachment streamed in order |
 | `AddTask` | `depends_on`, `payload` and optional `scope` | New `task_id` and state |
+| `AddTasks` | Nonempty `tasks`, each with a local `id`, payload, prerequisites and grants | One new `graph_version` and a local ID to task ID `mapping` |
 | `DeleteTask` | `task_id` and an optional `expected_node_version`, required for a failed leaf | `task_id` and `DELETED` |
 | `ListFailedTasks` | None | Current failures with their node versions and [details for review](#42-human-intervention) |
 | `WaitForTask` | None | Status changes and, on assignment, `ASSIGNED` with `task_id` and `lease_id` |
@@ -382,6 +384,8 @@ Every call carries `project_id` and `request_id`. The Master derives the caller 
 | `RenewLease` | `task_id`, `lease_id` | Current `lease_id` and updated `expires_at` |
 | `UploadAttachment` | Producer's `task_id`, `lease_id`, `name`, `size_bytes` and `sha256` in the header, followed by file chunks | Verified file descriptor with a Master-issued `attachment_id` |
 | `DownloadAttachment` | Consumer's `task_id`, `lease_id` and an `attachment_id` from its assignment | Stream of file chunks in order |
+
+For `AddTasks`, local IDs must be nonblank, unique and distinct from existing task IDs including history. Forward references are allowed. The Master validates all grants and edges before publishing any work. The creation order follows the document. A response larger than the Master limit rejects the transaction with `BATCH_TOO_LARGE`. A smaller client limit permits retry with the same request ID after increasing the receive limit.
 
 For example, after confirming the translation with the user, their agent can send this `AddTask` request.
 

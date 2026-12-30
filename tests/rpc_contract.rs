@@ -30,6 +30,7 @@ fn contract_has_every_operation_and_only_four_streams_with_no_caller_claims() {
         "GetTaskResult",
         "DownloadTaskAttachment",
         "AddTask",
+        "AddTasks",
         "DeleteTask",
         "ListFailedTasks",
         "WaitForTask",
