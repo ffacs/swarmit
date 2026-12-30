@@ -73,10 +73,10 @@ pub(crate) fn valid_path(path: &str) -> bool {
 }
 
 pub(crate) fn valid_component(name: &str) -> bool {
-    !matches!(name, "" | "." | "..")
-        && !name.eq_ignore_ascii_case(".git")
-        && !name.contains(['/', '\\', '\0'])
-        && !(cfg!(windows) && name.contains(':'))
+    !(matches!(name, "" | "." | "..")
+        || name.eq_ignore_ascii_case(".git")
+        || name.contains(['/', '\\', '\0'])
+        || cfg!(windows) && name.contains(':'))
 }
 
 pub(super) fn check_scope(db: &Connection, project: &str, grants: &[Grant]) -> Result<()> {
