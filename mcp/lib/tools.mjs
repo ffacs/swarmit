@@ -1,0 +1,806 @@
+// Swarmit MCP tool definitions, input validation, and safe `swarmit` CLI execution.
+import { spawn } from "node:child_process";
+import { lstatSync, realpathSync } from "node:fs";
+import path from "node:path";
+
+export class ValidationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ValidationError";
+  }
+}
+
+export class ConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function assertPlainObject(value, label) {
+  if (!isPlainObject(value)) {
+    throw new ValidationError(`${label} must be a JSON object`);
+  }
+  return value;
+}
+
+function assertNonBlankString(value, label) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new ValidationError(`${label} must be a non-blank string`);
+  }
+  return value;
+}
+
+function optionalNonBlankString(value, label) {
+  if (value === undefined) return undefined;
+  return assertNonBlankString(value, label);
+}
+
+function optionalStringArray(value, label) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new ValidationError(`${label} must be an array of strings`);
+  }
+  return value.map((item, idx) => assertNonBlankString(item, `${label}[${idx}]`));
+}
+
+function assertValidJsonString(value, label) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new ValidationError(`${label} must be a non-empty JSON string`);
+  }
+  try {
+    JSON.parse(value);
+  } catch (error) {
+    throw new ValidationError(`${label} is not valid JSON: ${error.message}`);
+  }
+  return value;
+}
+
+function normalizeGrant(raw, label) {
+  const obj = assertPlainObject(raw, label);
+  for (const key of Object.keys(obj)) {
+    if (key !== "id" && key !== "access" && key !== "paths") {
+      throw new ValidationError(`Unexpected field "${key}" in ${label}`);
+    }
+  }
+  const id = assertNonBlankString(obj.id, `${label}.id`);
+  if (obj.access !== "read" && obj.access !== "write") {
+    throw new ValidationError(`${label}.access must be "read" or "write"`);
+  }
+  const grant = { id, access: obj.access };
+  if (obj.paths !== undefined) {
+    if (!Array.isArray(obj.paths)) {
+      throw new ValidationError(`${label}.paths must be an array of strings`);
+    }
+    grant.paths = obj.paths.map((p, idx) => {
+      if (typeof p !== "string") {
+        throw new ValidationError(`${label}.paths[${idx}] must be a string`);
+      }
+      return p;
+    });
+  }
+  return grant;
+}
+
+function normalizeScope(value, label) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new ValidationError(`${label} must be an array of grant objects`);
+  }
+  return value.map((grant, idx) => normalizeGrant(grant, `${label}[${idx}]`));
+}
+
+function encodeTaskPayload(args, label) {
+  const hasPayload = Object.prototype.hasOwnProperty.call(args, "payload") && args.payload !== undefined;
+  const hasPayloadJson =
+    Object.prototype.hasOwnProperty.call(args, "payload_json") && args.payload_json !== undefined;
+  if (hasPayload === hasPayloadJson) {
+    throw new ValidationError(`Provide exactly one of ${label}.payload or ${label}.payload_json`);
+  }
+  if (hasPayloadJson) {
+    return assertValidJsonString(args.payload_json, `${label}.payload_json`);
+  }
+  const encoded = JSON.stringify(args.payload);
+  if (encoded === undefined) {
+    throw new ValidationError(`${label}.payload is not JSON-serializable`);
+  }
+  return encoded;
+}
+
+function encodeBatchDocument(tasks) {
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    throw new ValidationError("tasks must be a non-empty array");
+  }
+  const allowed = new Set(["id", "name", "depends_on", "payload", "payload_json", "scope"]);
+  const encodedTasks = tasks.map((item, idx) => {
+    const label = `tasks[${idx}]`;
+    const obj = assertPlainObject(item, label);
+    for (const key of Object.keys(obj)) {
+      if (!allowed.has(key)) {
+        throw new ValidationError(`Unexpected field "${key}" in ${label}`);
+      }
+    }
+    const id = assertNonBlankString(obj.id, `${label}.id`);
+    const parts = [`"id":${JSON.stringify(id)}`];
+    if (obj.name !== undefined) {
+      parts.push(`"name":${JSON.stringify(assertNonBlankString(obj.name, `${label}.name`))}`);
+    }
+    if (obj.depends_on !== undefined) {
+      parts.push(`"depends_on":${JSON.stringify(optionalStringArray(obj.depends_on, `${label}.depends_on`))}`);
+    }
+    parts.push(`"payload":${encodeTaskPayload(obj, label)}`);
+    if (obj.scope !== undefined) {
+      parts.push(`"scope":${JSON.stringify(normalizeScope(obj.scope, `${label}.scope`))}`);
+    }
+    return `{${parts.join(",")}}`;
+  });
+  return `{"tasks":[${encodedTasks.join(",")}]}`;
+}
+
+function encodeRebuildDocument(args) {
+  const hasObj =
+    Object.prototype.hasOwnProperty.call(args, "export_document") && args.export_document !== undefined;
+  const hasJson =
+    Object.prototype.hasOwnProperty.call(args, "export_json") && args.export_json !== undefined;
+  if (hasObj === hasJson) {
+    throw new ValidationError("Provide exactly one of export_document or export_json");
+  }
+  if (hasJson) {
+    const raw = assertValidJsonString(args.export_json, "export_json");
+    const parsed = JSON.parse(raw);
+    assertPlainObject(parsed, "export_json");
+    return raw;
+  }
+  assertPlainObject(args.export_document, "export_document");
+  return JSON.stringify(args.export_document);
+}
+
+// Resolve `outputDir` and, when `downloadRoot` is configured, verify that the
+// target and every existing ancestor stay inside `downloadRoot` (including after
+// resolving symlinks).
+export function resolveDownloadDir(outputDir, downloadRoot) {
+  const raw = assertNonBlankString(outputDir, "output_dir");
+  if (!downloadRoot) {
+    return raw;
+  }
+  let rootReal;
+  try {
+    rootReal = realpathSync(downloadRoot);
+  } catch (error) {
+    throw new ConfigError(`Configured --download-root does not exist or is unreadable: ${error.message}`);
+  }
+  const candidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(rootReal, raw);
+  const relFromRoot = path.relative(rootReal, candidate);
+  if (relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
+    throw new ValidationError(`output_dir must stay within the configured download root (${rootReal})`);
+  }
+
+  // Walk up to the deepest existing ancestor to ensure no symlink points outside rootReal.
+  let probe = candidate;
+  const tail = [];
+  while (true) {
+    try {
+      lstatSync(probe);
+      break;
+    } catch (error) {
+      if (error && error.code === "ENOENT") {
+        const parent = path.dirname(probe);
+        if (parent === probe) break;
+        tail.unshift(path.basename(probe));
+        probe = parent;
+        continue;
+      }
+      throw new ValidationError(`Cannot inspect output_dir ancestor: ${error.message}`);
+    }
+  }
+  const existingReal = realpathSync(probe);
+  const resolvedTarget = path.resolve(existingReal, ...tail);
+  const relReal = path.relative(rootReal, resolvedTarget);
+  if (relReal.startsWith("..") || path.isAbsolute(relReal)) {
+    throw new ValidationError(`output_dir resolves outside the configured download root (${rootReal})`);
+  }
+  return resolvedTarget;
+}
+
+const GRANT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["id", "access"],
+  properties: {
+    id: { type: "string", description: "Shared file or Git repository artifact ID." },
+    access: { type: "string", enum: ["read", "write"] },
+    paths: {
+      type: "array",
+      items: { type: "string" },
+      description: "Optional case-sensitive path prefixes for Git artifacts; omit or empty for whole artifact (must be empty for file artifacts).",
+    },
+  },
+};
+
+const REQUEST_ID_PROP = {
+  type: "string",
+  description: "Optional idempotency key. Reuse the same value only to safely replay the exact same request after an uncertain failure.",
+};
+
+export const TOOL_DEFINITIONS = [
+  {
+    name: "swarmit_status",
+    readOnly: true,
+    description:
+      "Get live project status from Swarmit: graph version, completion state, pending decisions requiring attention, current tasks, and task history.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_metrics",
+    readOnly: true,
+    description:
+      "Get lifetime project queue wait, execution duration, failure rate, and retry rate metrics.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_show",
+    readOnly: true,
+    description:
+      "Inspect a single current or historical task's payload, resource grants, direct prerequisites, status, and node version (requires admin role).",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_id"],
+      properties: {
+        task_id: { type: "string", description: "Task ID to inspect." },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_failures",
+    readOnly: true,
+    description:
+      "List all currently failed tasks with their node versions, failure reasons, open help_request questions, attempt counts, and blocked successors (requires admin role).",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_export",
+    readOnly: true,
+    description:
+      "Export a failed task and all of its downstream blocked tasks as one JSON rebuild snapshot (requires admin role). Always call this before editing or rebuilding a failed subgraph.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_id"],
+      properties: {
+        task_id: { type: "string", description: "Failed root task ID to export." },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_result",
+    readOnly: true,
+    description:
+      "Inspect a completed (DONE) task's JSON outputs, delivery ID, published attachment descriptors, integration snapshot, and published artifact revisions (requires admin role).",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_id"],
+      properties: {
+        task_id: { type: "string", description: "Completed task ID." },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_add",
+    readOnly: false,
+    description:
+      "Add one task to the Swarmit project graph with a JSON payload, optional short public name, direct prerequisite IDs, and artifact grants (requires admin role).",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        name: {
+          type: "string",
+          description: "Optional short label visible to all project members. Keep free of private instructions.",
+        },
+        payload: {
+          description: "Any JSON value describing the task instructions and input data. Mutually exclusive with payload_json.",
+        },
+        payload_json: {
+          type: "string",
+          description: "Exact UTF-8 JSON text for payload (use to preserve integers > 2^53 or exact formatting). Mutually exclusive with payload.",
+        },
+        depends_on: {
+          type: "array",
+          items: { type: "string" },
+          description: "Direct prerequisite task IDs.",
+        },
+        scope: {
+          type: "array",
+          items: GRANT_SCHEMA,
+          description: "Shared file or Git repository grants for this task.",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_add_batch",
+    readOnly: false,
+    description:
+      "Atomically submit a DAG of tasks in one transaction and receive the graph_version and local-to-permanent ID mapping (requires admin role).",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["tasks"],
+      properties: {
+        tasks: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["id"],
+            properties: {
+              id: { type: "string", description: "Unique local ID within this batch." },
+              name: {
+                type: "string",
+                description: "Optional short label visible to all project members.",
+              },
+              depends_on: {
+                type: "array",
+                items: { type: "string" },
+                description: "Local IDs in this batch or existing active task IDs in the project.",
+              },
+              payload: {
+                description: "Any JSON value for this task. Mutually exclusive with payload_json.",
+              },
+              payload_json: {
+                type: "string",
+                description: "Exact JSON string for payload. Mutually exclusive with payload.",
+              },
+              scope: {
+                type: "array",
+                items: GRANT_SCHEMA,
+              },
+            },
+          },
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_rebuild",
+    readOnly: false,
+    description:
+      "Atomically replace a failed task and all its downstream tasks from a reviewed export snapshot produced by swarmit_task_export (requires admin role).",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        export_document: {
+          type: "object",
+          description: "Edited export JSON object from swarmit_task_export. Keep project_id, root_task_id, graph_version, failure, add_order, delete_order, task_id, status, and node_version intact.",
+        },
+        export_json: {
+          type: "string",
+          description: "Exact JSON text of the edited export document (use to preserve integers > 2^53). Mutually exclusive with export_document.",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_delete",
+    readOnly: false,
+    description:
+      "Delete a single PENDING or FAILED leaf task with no active successors (requires admin role). Pass expected_node_version when deleting a FAILED task.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_id"],
+      properties: {
+        task_id: { type: "string", description: "Task ID to delete." },
+        expected_node_version: {
+          type: "integer",
+          minimum: 1,
+          description: "Reviewed node_version of the task (required for FAILED tasks).",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_download",
+    readOnly: false,
+    description:
+      "Download all published attachments of a completed task into a local directory without overwriting existing files, verifying lengths and SHA-256 digests (requires admin role).",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_id", "output_dir"],
+      properties: {
+        task_id: { type: "string", description: "Completed task ID." },
+        output_dir: {
+          type: "string",
+          description: "Destination directory (use a fresh directory per task; existing files are never overwritten).",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+];
+
+export function listTools({ readOnly = false } = {}) {
+  return TOOL_DEFINITIONS
+    .filter((tool) => !readOnly || tool.readOnly)
+    .map(({ readOnly: _readOnly, ...publicDef }) => publicDef);
+}
+
+function buildCommonFlags(config, requestId) {
+  if (!config.project || config.project.trim().length === 0) {
+    throw new ConfigError("Missing Swarmit project: set --project or SWARMIT_PROJECT");
+  }
+  if (!config.tokenFile || config.tokenFile.trim().length === 0) {
+    throw new ConfigError("Missing Swarmit token file: set --token-file or SWARMIT_TOKEN_FILE");
+  }
+  const flags = [
+    "--project",
+    config.project,
+    "--token-file",
+    config.tokenFile,
+    "--json",
+  ];
+  if (config.master) {
+    flags.push("--master", config.master);
+  }
+  if (config.caCert) {
+    flags.push("--ca-cert", config.caCert);
+  }
+  if (config.responseBytes !== undefined) {
+    flags.push("--response-bytes", String(config.responseBytes));
+  }
+  if (requestId !== undefined) {
+    flags.push("--request-id", requestId);
+  }
+  return flags;
+}
+
+export function buildCliInvocation(toolName, rawArgs, config) {
+  const def = TOOL_DEFINITIONS.find((item) => item.name === toolName);
+  if (!def) {
+    throw new ValidationError(`Unknown tool: ${toolName}`);
+  }
+  if (config.readOnly && !def.readOnly) {
+    throw new ValidationError(`Tool "${toolName}" is disabled because the server is running in --read-only mode`);
+  }
+  const args = rawArgs === undefined ? {} : assertPlainObject(rawArgs, "arguments");
+  const allowedArgs = new Set(Object.keys(def.inputSchema.properties ?? {}));
+  for (const key of Object.keys(args)) {
+    if (!allowedArgs.has(key)) {
+      throw new ValidationError(`Unexpected argument "${key}" for tool "${toolName}"`);
+    }
+  }
+  const requestId = optionalNonBlankString(args.request_id, "request_id");
+  const common = buildCommonFlags(config, requestId);
+
+  switch (toolName) {
+    case "swarmit_status":
+      return { argv: ["status", ...common], stdin: undefined };
+
+    case "swarmit_metrics":
+      return { argv: ["status", "--metrics", ...common], stdin: undefined };
+
+    case "swarmit_task_show": {
+      const taskId = assertNonBlankString(args.task_id, "task_id");
+      return { argv: ["task", "show", ...common, "--", taskId], stdin: undefined };
+    }
+
+    case "swarmit_task_failures":
+      return { argv: ["task", "failures", ...common], stdin: undefined };
+
+    case "swarmit_task_export": {
+      const taskId = assertNonBlankString(args.task_id, "task_id");
+      return { argv: ["task", "export", ...common, "--", taskId], stdin: undefined };
+    }
+
+    case "swarmit_task_result": {
+      const taskId = assertNonBlankString(args.task_id, "task_id");
+      return { argv: ["task", "result", ...common, "--", taskId], stdin: undefined };
+    }
+
+    case "swarmit_task_add": {
+      const argv = ["task", "add", "--payload-file", "-"];
+      if (args.name !== undefined) {
+        argv.push("--name", assertNonBlankString(args.name, "name"));
+      }
+      for (const dep of optionalStringArray(args.depends_on, "depends_on")) {
+        argv.push("--depends-on", dep);
+      }
+      for (const grant of normalizeScope(args.scope, "scope")) {
+        argv.push("--grant", JSON.stringify(grant));
+      }
+      argv.push(...common);
+      const stdin = encodeTaskPayload(args, "arguments");
+      return { argv, stdin };
+    }
+
+    case "swarmit_task_add_batch": {
+      const stdin = encodeBatchDocument(args.tasks);
+      return { argv: ["task", "add-batch", "--file", "-", ...common], stdin };
+    }
+
+    case "swarmit_task_rebuild": {
+      const stdin = encodeRebuildDocument(args);
+      return { argv: ["task", "rebuild", "--file", "-", ...common], stdin };
+    }
+
+    case "swarmit_task_delete": {
+      const taskId = assertNonBlankString(args.task_id, "task_id");
+      const argv = ["task", "delete"];
+      if (args.expected_node_version !== undefined) {
+        if (
+          typeof args.expected_node_version !== "number" ||
+          !Number.isSafeInteger(args.expected_node_version) ||
+          args.expected_node_version < 1
+        ) {
+          throw new ValidationError("expected_node_version must be a positive safe integer");
+        }
+        argv.push("--expected-node-version", String(args.expected_node_version));
+      }
+      argv.push(...common, "--", taskId);
+      return { argv, stdin: undefined };
+    }
+
+    case "swarmit_task_download": {
+      const taskId = assertNonBlankString(args.task_id, "task_id");
+      const outputDir = resolveDownloadDir(args.output_dir, config.downloadRoot);
+      return {
+        argv: ["task", "download", "--output", outputDir, ...common, "--", taskId],
+        stdin: undefined,
+      };
+    }
+
+    default:
+      throw new ValidationError(`Unhandled tool: ${toolName}`);
+  }
+}
+
+export function runSwarmitCli({
+  bin = "swarmit",
+  argv,
+  stdin,
+  timeoutMs = 60_000,
+  signal,
+  env = process.env,
+}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("Request cancelled"));
+      return;
+    }
+
+    const child = spawn(bin, argv, {
+      stdio: ["pipe", "pipe", "pipe"],
+      shell: false,
+      env,
+    });
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let settled = false;
+    let timedOut = false;
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+
+    const killChild = () => {
+      if (!child.killed) {
+        child.kill("SIGTERM");
+        const force = setTimeout(() => {
+          if (!child.killed) child.kill("SIGKILL");
+        }, 2000);
+        force.unref();
+      }
+    };
+
+    const onAbort = () => {
+      killChild();
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(new Error("Request cancelled"));
+      }
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+          timedOut = true;
+          killChild();
+        }, timeoutMs)
+        : null;
+
+    child.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
+    child.stderr.on("data", (chunk) => stderrChunks.push(chunk));
+    child.stdin.on("error", () => {
+      // Ignore EPIPE when the child exits before draining stdin.
+    });
+
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`Failed to start ${bin}: ${error.message}`));
+    });
+
+    child.on("close", (code, closeSignal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      if (timedOut) {
+        reject(new Error(`${bin} timed out after ${timeoutMs}ms`));
+        return;
+      }
+      resolve({
+        exitCode: code,
+        signal: closeSignal,
+        stdout,
+        stderr,
+      });
+    });
+
+    if (stdin !== undefined) {
+      child.stdin.end(stdin, "utf8");
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+export async function callTool(toolName, rawArgs, config, { signal, runner = runSwarmitCli } = {}) {
+  const { argv, stdin } = buildCliInvocation(toolName, rawArgs, config);
+  const result = await runner({
+    bin: config.swarmitBin || "swarmit",
+    argv,
+    stdin,
+    timeoutMs: config.timeoutMs ?? 60_000,
+    signal,
+    env: config.env ?? process.env,
+  });
+
+  const stdoutTrimmed = result.stdout.trim();
+  const stderrTrimmed = result.stderr.trim();
+
+  if (result.exitCode === 0) {
+    return {
+      isError: false,
+      content: [
+        {
+          type: "text",
+          text: stdoutTrimmed.length > 0 ? stdoutTrimmed : "{}",
+        },
+      ],
+    };
+  }
+
+  // Some commands (e.g. `task delete --json` on refusal) emit structured JSON
+  // on stdout alongside a diagnostic on stderr before exiting non-zero.
+  const parts = [];
+  if (stdoutTrimmed.length > 0) {
+    parts.push(stdoutTrimmed);
+  }
+  if (stderrTrimmed.length > 0) {
+    parts.push(stderrTrimmed);
+  }
+  if (parts.length === 0) {
+    const statusLabel =
+      result.signal ? `signal ${result.signal}` : `exit code ${result.exitCode}`;
+    parts.push(`swarmit exited with ${statusLabel}`);
+  }
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: parts.join("\n"),
+      },
+    ],
+  };
+}

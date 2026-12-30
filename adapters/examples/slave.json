@@ -1,0 +1,15 @@
+{
+  "worker": {
+    "program": "../swarmit-agent.mjs",
+    "args": ["--backend", "codex"],
+    "env": [
+      "HOME",
+      "CODEX_HOME",
+      "OPENAI_API_KEY",
+      "HTTPS_PROXY",
+      "HTTP_PROXY",
+      "NO_PROXY",
+      "SSL_CERT_FILE"
+    ]
+  }
+}

@@ -32,6 +32,14 @@ jobs:
         run: |
           node --check web/app.mjs
           node --test tests/web/*.test.mjs
+      - name: Check agent adapters
+        run: |
+          node --check adapters/swarmit-agent.mjs
+          node --test tests/adapters/*.test.mjs
+      - name: Check MCP server
+        run: |
+          node --check mcp/swarmit-mcp.mjs
+          node --test tests/mcp/*.test.mjs
       - name: Check Rust
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run Rust tests

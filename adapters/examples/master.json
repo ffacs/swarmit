@@ -1,0 +1,15 @@
+{
+  "grpc": "127.0.0.1:7331",
+  "web": "127.0.0.1:7330",
+  "state_dir": "../../.swarmit/codex/state",
+  "access_file": "../../.swarmit/codex/access.json",
+  "projects": [
+    {
+      "id": "demo",
+      "maintainer": {
+        "program": "../swarmit-agent.mjs",
+        "args": ["--backend", "noop"]
+      }
+    }
+  ]
+}
