@@ -1,0 +1,178 @@
+// One client belongs to a single sign-in on a single project. Only this
+// module handles bearer tokens. Receipt retries reuse the exact request body.
+export class ApiError extends Error {
+  constructor(code, status = 0, related = []) {
+    super(code);
+    this.name = "ApiError";
+    this.code = code;
+    this.status = status;
+    this.relatedTaskIds = related;
+  }
+
+  get denied() {
+    return this.status === 401 || this.status === 403;
+  }
+
+  get retryable() {
+    return this.code === "NETWORK_ERROR" || this.code === "INVALID_RESPONSE" ||
+      this.status === 408 || this.status === 429 || this.status >= 500;
+  }
+}
+
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// A successful status code without a usable receipt leaves a write's
+// outcome uncertain. The caller must still be able to replay that write.
+function validResult(method, result) {
+  if (!isRecord(result)) return false;
+  const id = value => typeof value === "string" && value.length > 0;
+  const version = value => id(value) && /^[1-9][0-9]*$/.test(value);
+  switch (method) {
+    case "GetProjectStatus":
+      return Array.isArray(result.requirements) && Array.isArray(result.tasks) &&
+        Array.isArray(result.pending_decisions);
+    case "SubmitRequirement":
+    case "ReviseRequirement":
+    case "RetryPlanning":
+      return id(result.requirement_id) && version(result.requirement_version) &&
+        result.state === "PENDING_PLAN";
+    case "ListFailedTasks":
+      return Array.isArray(result.tasks);
+    case "RetryTask":
+      return id(result.task_id) && version(result.node_version) && result.status === "PENDING";
+    case "AddTask":
+      return id(result.task_id) && result.status === "PENDING";
+    case "DeleteTask":
+      return id(result.task_id) && result.status === "DELETED";
+    default:
+      return false;
+  }
+}
+
+function failure(status, body) {
+  // Never use the server's raw response text as an error message.
+  if (status === 401) return new ApiError("UNAUTHENTICATED", status);
+  if (status === 403) return new ApiError("PERMISSION_DENIED", status);
+  const code = body?.code;
+  const ids = body?.related_task_ids;
+  return new ApiError(
+    typeof code === "string" && /^[A-Z_]{1,64}$/.test(code) ? code : "HTTP_ERROR",
+    status,
+    Array.isArray(ids) && ids.every(id => typeof id === "string") ? ids : [],
+  );
+}
+
+export class ProjectApi {
+  #token;
+  #project;
+  #caller;
+  #transport;
+  #timeoutMs;
+  #pending = new Set();
+
+  constructor(project, token, { transport = globalThis.fetch, timeoutMs = 20_000 } = {}) {
+    if (!project.trim()) throw new ApiError("PROJECT_REQUIRED");
+    if (!/^[A-Za-z0-9._~+/-]+=*$/.test(token.trim())) throw new ApiError("INVALID_TOKEN");
+    this.#project = project;
+    this.#token = token.trim();
+    this.#transport = transport.bind(globalThis);
+    this.#timeoutMs = timeoutMs;
+  }
+
+  get closed() {
+    return !this.#token;
+  }
+
+  close() {
+    this.#token = "";
+    this.#caller = undefined;
+    for (const request of this.#pending) request.abort();
+    this.#pending.clear();
+  }
+
+  // Calling prepare twice creates two independent operations. Keep the
+  // returned handle while a write's outcome is uncertain, even if polling
+  // has since observed another change.
+  prepare(operation) {
+    if (this.closed) throw new ApiError("SESSION_CLOSED");
+    const { method } = operation;
+    if (!this.#caller && method !== "GetProjectStatus") throw new ApiError("STATUS_REQUIRED");
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const id = Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+    const body = JSON.stringify({
+      project_id: this.#project,
+      request_id: id,
+      expected_caller_id: this.#caller,
+      operation,
+    });
+    return Object.freeze({ id, send: () => this.#send(body, method) });
+  }
+
+  async #send(body, method) {
+    if (this.closed) throw new ApiError("SESSION_CLOSED");
+    const statusRead = method === "GetProjectStatus";
+    const request = new AbortController();
+    const timer = setTimeout(() => request.abort(), this.#timeoutMs);
+    this.#pending.add(request);
+    try {
+      const response = await this.#transport("/api", {
+        method: "POST",
+        mode: "same-origin",
+        credentials: "omit",
+        redirect: "error",
+        cache: "no-store",
+        // A same-origin POST must preserve Origin for the Master's check.
+        // Send only the origin, never the page path or query string.
+        referrerPolicy: "strict-origin",
+        headers: {
+          Authorization: "Bearer " + this.#token,
+          "Content-Type": "application/json",
+        },
+        body,
+        signal: request.signal,
+      });
+      if (this.closed) throw new ApiError("SESSION_CLOSED");
+      if (response.status === 401 || response.status === 403) {
+        // An admin may have lost the privilege to perform one action
+        // while still being allowed to see the public project state.
+        if (response.status === 401 || statusRead || method === "SubmitRequirement") this.close();
+        else request.abort();
+        throw failure(response.status);
+      }
+      const data = await response.json().catch(() => null);
+      if (this.closed) throw new ApiError("SESSION_CLOSED");
+      if (request.signal.aborted) throw new ApiError("TIMEOUT", 408);
+      // Headers alone don't recover a recorded refusal. If its transfer
+      // was interrupted, replay the same request to get the full details.
+      if (!isRecord(data) || (!response.ok && typeof data.code !== "string")) {
+        throw new ApiError("INVALID_RESPONSE", response.status);
+      }
+      if (!response.ok) throw failure(response.status, data);
+      if (!validResult(method, data?.result) || !["member", "admin"].includes(data.role)) {
+        throw new ApiError("INVALID_RESPONSE");
+      }
+      if (statusRead) {
+        if (data.result.project_id !== this.#project ||
+            typeof data.caller_id !== "string" || !data.caller_id) {
+          throw new ApiError("INVALID_RESPONSE");
+        }
+        if (this.#caller && data.caller_id !== this.#caller) {
+          this.close();
+          throw failure(401);
+        }
+        this.#caller = data.caller_id;
+      }
+      return data;
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (this.closed) throw new ApiError("SESSION_CLOSED");
+      if (request.signal.aborted) throw new ApiError("TIMEOUT", 408);
+      throw new ApiError("NETWORK_ERROR");
+    } finally {
+      clearTimeout(timer);
+      this.#pending.delete(request);
+    }
+  }
+}

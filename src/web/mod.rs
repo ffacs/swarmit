@@ -19,7 +19,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    access::{Authorized, Credential, Gateway},
+    access::{AccessError, Authorized, Credential, Gateway},
     json::Object,
     service::{MAX_REQUEST_BYTES, ResponseLimit},
     store::{self, Role},
@@ -72,6 +72,9 @@ async fn no_cache(mut reply: Response) -> Response {
 struct Call {
     project_id: String,
     request_id: String,
+    // A browser may pin the identity learned from its first status read.
+    // Never use this value to choose an account or grant a permission.
+    expected_caller_id: Option<String>,
     operation: Object<Operation>,
 }
 
@@ -142,7 +145,7 @@ async fn dispatch(State(api): State<Api>, request: Request) -> Result<Response, 
         return Err(Error::UNAVAILABLE);
     }
     let token = credential(request.headers())?;
-    api.gateway.authenticate_web(&token)?;
+    let caller = api.gateway.authenticate_web(&token)?;
     let slot = api
         .slots
         .try_acquire_owned()
@@ -175,10 +178,35 @@ async fn dispatch(State(api): State<Api>, request: Request) -> Result<Response, 
     if api.stop.is_cancelled() {
         return Err(Error::UNAVAILABLE);
     }
+    if call
+        .expected_caller_id
+        .as_deref()
+        .is_some_and(|id| id != caller.as_ref())
+    {
+        // This credential no longer authenticates the signed-in caller.
+        // End that session even if both accounts have identical grants.
+        return Err(AccessError::Unauthenticated.into());
+    }
     let operation = call.operation.0;
+    // Recheck the identity after a slow upload, including when a new
+    // account no longer has permission for this operation.
     let auth =
-        api.gateway
-            .authorize(&token, &call.project_id, &call.request_id, operation.role())?;
+        match api
+            .gateway
+            .authorize(&token, &call.project_id, &call.request_id, operation.role())
+        {
+            Ok(auth) if auth.caller() == caller.as_ref() => auth,
+            Ok(_) => return Err(AccessError::Unauthenticated.into()),
+            Err(AccessError::Forbidden)
+                if api
+                    .gateway
+                    .authenticate_web(&token)
+                    .is_ok_and(|id| id != caller) =>
+            {
+                return Err(AccessError::Unauthenticated.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
     // Status establishes the workspace identity. A committed write must
     // always fit in the minimum response limit, even for a long caller ID.
     let include_caller = matches!(operation, Operation::GetProjectStatus { .. });

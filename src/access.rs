@@ -231,19 +231,21 @@ impl Gateway {
 
     /// Reject unknown bearer tokens before reading a potentially large HTTP
     /// request. The operation still needs a fresh project authorization.
-    pub(crate) fn authenticate_web(&self, credential: &Credential) -> Result<(), AccessError> {
+    pub(crate) fn authenticate_web(
+        &self,
+        credential: &Credential,
+    ) -> Result<Arc<str>, AccessError> {
         let users = self
             .authority
             .users
             .read()
             .map_err(|_| AccessError::Forbidden)?;
-        users
-            .get(credential)
-            .ok_or(AccessError::Unauthenticated)?
+        let account = users.get(credential).ok_or(AccessError::Unauthenticated)?;
+        account
             .roles
             .values()
             .any(|role| matches!(role, Role::Member | Role::Admin))
-            .then_some(())
+            .then(|| account.id.clone())
             .ok_or(AccessError::Forbidden)
     }
 

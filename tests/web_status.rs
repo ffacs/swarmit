@@ -302,3 +302,66 @@ async fn shutdown_stops_new_calls_and_aborts_incomplete_bodies_before_the_writer
     );
     thread.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn reassigning_a_token_cannot_replay_a_browser_action_as_another_member() {
+    let (_, auth, writer, thread) = support::setup(|| Store::open(":memory:")).await;
+    let app = api(&auth, &writer);
+    let who = status(&app, "member").await["caller_id"].clone();
+    let request = |op: serde_json::Value| {
+        raw(
+            "member",
+            json!({
+                "project_id":"survey","request_id":"new","expected_caller_id":who,"operation":op
+            })
+            .to_string(),
+        )
+    };
+    let op = json!({"method":"SubmitRequirement","goal":"First"});
+    let saved = run(&app, request(op.clone()), 200).await;
+    let mut acl: serde_json::Value = serde_json::from_slice(&support::config("admin")).unwrap();
+    acl["principals"][1]["id"] = json!("replacement");
+    auth.replace(&serde_json::to_vec(&acl).unwrap()).unwrap();
+    assert_eq!(status(&app, "member").await["caller_id"], "replacement");
+    for action in [
+        op.clone(),
+        json!({"method":"GetProjectStatus"}),
+        json!({"method":"ListFailedTasks"}),
+    ] {
+        assert_eq!(
+            run(&app, request(action), 401).await,
+            json!({"code":"UNAUTHENTICATED"})
+        );
+    }
+    assert_eq!(
+        status(&app, "owner").await["result"]["requirements"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    auth.replace(&support::config("admin")).unwrap();
+    assert_eq!(run(&app, request(op), 200).await, saved);
+    let reload = auth.clone();
+    let slow = Body::from_stream(futures_util::stream::once(async move {
+        auth.replace(&serde_json::to_vec(&acl).unwrap()).unwrap();
+        Ok::<_,std::io::Error>(Bytes::from_static(br#"{"project_id":"survey","request_id":"slow","operation":{"method":"SubmitRequirement","goal":"late"}}"#))
+    }));
+    run(&app, raw("member", slow), 401).await;
+    let demoted = Body::from_stream(futures_util::stream::once(async move {
+        let mut acl: serde_json::Value =
+            serde_json::from_slice(&support::config("member")).unwrap();
+        acl["principals"][0]["id"] = json!("different");
+        reload.replace(&serde_json::to_vec(&acl).unwrap()).unwrap();
+        Ok::<_, std::io::Error>(Bytes::from_static(br#"{"project_id":"survey","request_id":"slow","operation":{"method":"ListFailedTasks"}}"#))
+    }));
+    run(&app, raw("owner", demoted), 401).await;
+    assert_eq!(
+        status(&app, "owner").await["result"]["requirements"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    thread.shutdown().await.unwrap();
+}
