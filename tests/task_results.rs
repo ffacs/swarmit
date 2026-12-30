@@ -26,6 +26,7 @@ async fn only_admins_can_read_published_files_and_revocation_stops_an_open_strea
         project_id: "survey".into(),
         request_id: "read".into(),
         task_id: f.a.task_id.clone(),
+        attachment_offset: None,
     };
     let get = DownloadTaskAttachmentRequest {
         project_id: "survey".into(),
@@ -171,6 +172,93 @@ async fn cli_preserves_json_and_download_order_and_verifies_all_files_before_pub
     assert_eq!(fs::read(target.join(empty.name)).unwrap(), b"");
     assert_eq!(fs::read(target.join(large.name)).unwrap(), data);
     assert_eq!(fs::read_dir(target).unwrap().count(), 2);
+    live.close().await;
+    f.thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn downloading_pages_works_when_neither_the_result_nor_the_full_manifest_fits() {
+    use swarmit::service::ResponseLimit;
+    let f = fixture().await;
+    let mut ids = vec![];
+    for n in 0..12 {
+        let data = [n; 3];
+        let h = header(&f.a, &format!("file-{n}"), &data);
+        let file = upload(&f.server, "worker", &h, &[&data]).await.unwrap();
+        ids.push(file.attachment_id);
+    }
+    let id = f.a.task_id.as_str();
+    let mut read = GetTaskResultRequest {
+        project_id: "survey".into(),
+        task_id: id.into(),
+        request_id: "files".into(),
+        attachment_offset: Some(0),
+    };
+    let small = f
+        .server
+        .clone()
+        .with_response_limit(ResponseLimit::new(1024).unwrap());
+    let err = small
+        .get_task_result(request("owner", read.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(rejection(&err).unwrap().code, "TASK_NOT_DONE");
+    let saved = small
+        .deliver_task(request(
+            "worker",
+            DeliverTaskRequest {
+                project_id: "survey".into(),
+                request_id: "done".into(),
+                task_id: id.into(),
+                lease_id: f.a.lease_id.clone(),
+                outcome: Outcome::Success.into(),
+                outputs: Some(format!(r#""{}""#, "y".repeat(2048)).into_bytes()),
+                attachment_ids: ids.clone(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(saved.status(), TaskState::Done);
+    let mut live = grpc::Running::start(small).await;
+    let denied = live
+        .client
+        .get_task_result(request("member", read.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::PermissionDenied);
+    let page = live
+        .client
+        .get_task_result(request("owner", read.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(page.outputs.is_empty() && page.artifacts.is_empty() && page.has_more_attachments);
+    assert!(!page.attachments.is_empty());
+    read.attachment_offset = None;
+    assert_eq!(
+        live.client
+            .get_task_result(request("owner", read))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::OutOfRange
+    );
+    let dir = f.dir.path();
+    let result = cli::json(
+        cli::client(dir, &live.endpoint, "owner").args(["task", "download", id, "--output", "out"]),
+    )
+    .await;
+    let files = result["attachments"].as_array().unwrap();
+    assert_eq!(files.len(), ids.len());
+    for (n, file) in files.iter().enumerate() {
+        assert_eq!(file["attachment_id"], ids[n]);
+        assert_eq!(
+            fs::read(dir.join(format!("out/file-{n}.bin"))).unwrap(),
+            [n as u8; 3]
+        );
+    }
     live.close().await;
     f.thread.shutdown().await.unwrap();
 }

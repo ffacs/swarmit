@@ -28,7 +28,7 @@ pub struct PublishedArtifact {
 }
 
 impl Store {
-    pub fn get_task_result(&self, call: Call<'_>, task: &str) -> Result<TaskResult> {
+    fn require_done(&self, call: Call<'_>, task: &str) -> Result<()> {
         call.authorize(Role::Admin)?;
         let status: Status = self
             .db
@@ -42,6 +42,29 @@ impl Store {
         if status != Status::Done {
             return Err(Rejection::TaskNotDone.into());
         }
+        Ok(())
+    }
+
+    // A successful delivery is immutable, so a position remains valid
+    // across pages. Stop reading as soon as the next file would not fit.
+    pub(crate) fn task_attachments(
+        &self,
+        call: Call<'_>,
+        task: &str,
+        offset: u64,
+        accept: impl FnMut(Attachment) -> bool,
+    ) -> Result<bool> {
+        self.require_done(call, task)?;
+        let delivery: String = self.db.query_row(
+            "SELECT delivery_id FROM deliveries WHERE project_id=?1 AND task_id=?2 AND status='DONE'",
+            [call.project, task],
+            |r| r.get(0),
+        )?;
+        attachments::published(&self.db, call.project, &delivery, offset, accept)
+    }
+
+    pub fn get_task_result(&self, call: Call<'_>, task: &str) -> Result<TaskResult> {
+        self.require_done(call, task)?;
         // DONE tasks have exactly one immutable success. Later publications
         // for the same artifact must not affect the version reported here.
         let (delivery_id, outputs, integrated_revision) = self.db.query_row(
@@ -51,7 +74,11 @@ impl Store {
             [call.project, task],
             |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let attachments = attachments::published(&self.db, call.project, &delivery_id)?;
+        let mut attachments = Vec::new();
+        attachments::published(&self.db, call.project, &delivery_id, 0, |file| {
+            attachments.push(file);
+            true
+        })?;
         let mut statement = self.db.prepare(
             "SELECT artifact_id,base_revision,result_revision,paths FROM artifact_publications
              WHERE project_id=?1 AND delivery_id=?2 ORDER BY artifact_id",

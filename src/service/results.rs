@@ -1,3 +1,4 @@
+use prost::Message;
 use std::collections::HashSet;
 
 use super::*;
@@ -7,8 +8,43 @@ impl Master {
         &self,
         request: Request<rpc::GetTaskResultRequest>,
     ) -> Result<Response<rpc::GetTaskResultResponse>, Status> {
+        let peer_limit = transport::receive_limit(request.metadata());
         let (auth, body) =
             self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        if let Some(offset) = body.attachment_offset {
+            if offset > i64::MAX as u64 {
+                return Err(Status::invalid_argument("invalid attachment offset"));
+            }
+            let limit = self.response_limit.min(peer_limit?);
+            let page = auth
+                .execute(move |s, c| {
+                    let mut page = rpc::GetTaskResultResponse {
+                        task_id: body.task_id,
+                        has_more_attachments: true,
+                        ..Default::default()
+                    };
+                    let mut size = page.encoded_len();
+                    page.has_more_attachments =
+                        s.task_attachments(c, &page.task_id, offset, |file| {
+                            let file = file.into();
+                            size += prost::encoding::message::encoded_len(4, &file);
+                            if size > limit {
+                                return false;
+                            }
+                            page.attachments.push(file);
+                            true
+                        })?;
+                    Ok(page)
+                })
+                .await?;
+            auth.check()?;
+            if page.has_more_attachments && page.attachments.is_empty() {
+                return Err(Status::resource_exhausted(
+                    "attachment descriptor exceeds response limit",
+                ));
+            }
+            return Ok(Response::new(page));
+        }
         let result = auth
             .execute(move |s, c| s.get_task_result(c, &body.task_id))
             .await?;
@@ -17,6 +53,7 @@ impl Master {
             delivery_id: result.delivery_id,
             outputs: result.outputs,
             integrated_revision: result.integrated_revision,
+            has_more_attachments: false,
             attachments: result.attachments.into_iter().map(Into::into).collect(),
             artifacts: result
                 .artifacts
@@ -31,6 +68,14 @@ impl Master {
         };
         auth.check()?;
         Ok(Response::new(reply))
+    }
+}
+
+impl TryFrom<rpc::AttachmentList> for Vec<store::Attachment> {
+    type Error = Status;
+
+    fn try_from(list: rpc::AttachmentList) -> Result<Self, Status> {
+        decode_attachments(list.attachments, &mut HashSet::new())
     }
 }
 
@@ -67,7 +112,8 @@ impl TryFrom<rpc::GetTaskResultResponse> for store::TaskResult {
     type Error = Status;
 
     fn try_from(reply: rpc::GetTaskResultResponse) -> Result<Self, Status> {
-        if reply.task_id.trim().is_empty()
+        if reply.has_more_attachments
+            || reply.task_id.trim().is_empty()
             || reply.delivery_id.trim().is_empty()
             || !crate::json::valid(&reply.outputs)
         {

@@ -72,15 +72,20 @@ pub(in crate::store) fn published(
     db: &Connection,
     project: &str,
     delivery: &str,
-) -> Result<Vec<Attachment>> {
-    Ok(db
-        .prepare(
-            "SELECT f.attachment_id,f.name,f.size_bytes,f.sha256
+    offset: u64,
+    mut accept: impl FnMut(Attachment) -> bool,
+) -> Result<bool> {
+    let mut query = db.prepare_cached(
+        "SELECT f.attachment_id,f.name,f.size_bytes,f.sha256
              FROM delivery_attachments a JOIN attachments f USING(project_id,attachment_id)
-             WHERE a.project_id=?1 AND a.delivery_id=?2 ORDER BY a.position",
-        )?
-        .query_map([project, delivery], descriptor)?
-        .collect::<rusqlite::Result<_>>()?)
+             WHERE a.project_id=?1 AND a.delivery_id=?2 AND a.position>=?3 ORDER BY a.position",
+    )?;
+    for file in query.query_map(params![project, delivery, offset], descriptor)? {
+        if !accept(file?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(in crate::store) fn inputs(

@@ -427,6 +427,8 @@ The CLI's `--json` output embeds the original payload bytes as a JSON value, pre
 
 `GetTaskResult` reads the unique successful delivery of a `DONE` task. A missing task returns `MISSING_TASK`. Other states return `TASK_NOT_DONE`. The response carries the original `outputs` bytes, `task_id`, `delivery_id`, attachment descriptors in delivery order and the recorded `integrated_revision` when available. The `artifacts` list gives each published ID, base and result revision and changed paths, ordered by ID. Subsequent changes to the integration head leave this record intact. Storage keys and private URIs stay on the Master.
 
+For downloads, set `attachment_offset` on `GetTaskResult` to zero. The Master reads only the task ID and a page of descriptors, bounded by the smaller of the client and server response limits. While `has_more_attachments` is true, advance the offset by the number of descriptors received. The successful delivery is immutable across calls. An individual descriptor must fit in one page. Omitting the offset preserves the full result view.
+
 `DownloadTaskAttachment` checks the project, producer and attachment against that delivery. Staged and unrelated files return `UNAVAILABLE_ATTACHMENT`. The Master rechecks administrator access during streaming. Both result calls are read-only and store no receipts. The CLI verifies the full batch before publishing files individually with no overwrite. Empty files have a zero-length stream and still require the correct digest.
 
 ### Request identity and replay

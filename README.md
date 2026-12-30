@@ -180,7 +180,7 @@ swarmit task download "$count_id" --project survey --output ./results
 
 `result` returns the original JSON `outputs`, the delivery ID, the ordered attachment descriptors, the integration snapshot and the revisions this delivery published. Omit `--json` for a readable summary. An existing task without a successful delivery returns `TASK_NOT_DONE`.
 
-`download` creates the directory if needed, verifies each file's length and SHA-256 and refuses to overwrite existing names. Use a fresh directory for each producer if several tasks publish files with the same names. Shared artifact versions are listed separately in `result`.
+`download` reads the attachment list in pages, so you can retrieve files even if the JSON result exceeds the response limit. It creates the directory if needed, verifies each file's length and SHA-256 and refuses to overwrite existing names. Use a fresh directory for each producer if several tasks publish files with the same names. Shared artifact versions are listed separately in `result`.
 
 ### Shared files and Git repositories
 

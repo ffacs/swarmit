@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use sha2::{Digest, Sha256};
 use swarmit::{
-    rpc::{DownloadTaskAttachmentRequest, GetTaskResultRequest},
+    rpc::{AttachmentList, DownloadTaskAttachmentRequest, GetTaskResultRequest},
     store::{Attachment, TaskResult},
 };
 use tokio::time::timeout;
@@ -27,42 +27,61 @@ pub struct Task {
 impl Task {
     pub async fn run(self, output: Option<PathBuf>) -> Result<()> {
         let session = self.project.open()?;
-        let request = GetTaskResultRequest {
+        let mut request = GetTaskResultRequest {
             project_id: session.project.clone(),
             task_id: self.task_id,
             request_id: session.request_id.clone(),
+            attachment_offset: output.as_ref().map(|_| 0),
         };
-        let reply = session
-            .request(&request, |mut client, req| async move {
-                client.get_task_result(req).await
-            })
-            .await
-            .with_context(|| format!("request {:?}", session.request_id))?;
-        ensure!(
-            reply.task_id == request.task_id,
-            "unexpected task in response"
-        );
-        let result = TaskResult::try_from(reply)?;
-        if let Some(dir) = output {
-            download(&session, &dir, &result).await?;
+        let mut files = AttachmentList::default();
+        loop {
+            let reply = session
+                .request(&request, |mut client, req| async move {
+                    client.get_task_result(req).await
+                })
+                .await
+                .with_context(|| format!("request {:?}", request.request_id))?;
+            ensure!(
+                reply.task_id == request.task_id,
+                "unexpected task in response"
+            );
+            let Some(dir) = &output else {
+                return show(
+                    &mut io::stdout().lock(),
+                    &TaskResult::try_from(reply)?,
+                    session.json,
+                );
+            };
+            ensure!(
+                !reply.has_more_attachments || !reply.attachments.is_empty(),
+                "empty attachment page"
+            );
+            files.attachments.extend(reply.attachments);
+            if reply.has_more_attachments {
+                request.attachment_offset = Some(files.attachments.len() as u64);
+                request.request_id = uuid::Uuid::new_v4().to_string();
+                continue;
+            }
+            // Validate names and IDs across page boundaries before touching disk.
+            let attachments = Vec::<Attachment>::try_from(files)?;
+            download(&session, dir, &request.task_id, &attachments).await?;
             let mut out = io::stdout().lock();
             if session.json {
                 return json(
                     &mut out,
                     serde_json::json!({
-                        "task_id": result.task_id, "attachments": result.attachments
+                        "task_id": request.task_id, "attachments": attachments
                     }),
                 );
             }
             writeln!(
                 out,
                 "Downloaded {} attachment(s) to {}",
-                result.attachments.len(),
+                attachments.len(),
                 text(&dir.to_string_lossy())
             )?;
             return Ok(());
         }
-        show(&mut io::stdout().lock(), &result, session.json)
     }
 }
 
@@ -109,11 +128,16 @@ fn show(out: &mut dyn Write, result: &TaskResult, machine: bool) -> Result<()> {
     Ok(())
 }
 
-async fn download(session: &Session, dir: &Path, result: &TaskResult) -> Result<()> {
+async fn download(
+    session: &Session,
+    dir: &Path,
+    task: &str,
+    attachments: &[Attachment],
+) -> Result<()> {
     fs::create_dir_all(dir).context("cannot create output directory")?;
     // Descriptors were validated before joining a single path component.
     // symlink_metadata also sees dangling symlinks at the destination.
-    for file in &result.attachments {
+    for file in attachments {
         ensure!(
             !cfg!(windows) || !file.name.contains(':'),
             "invalid Windows filename"
@@ -127,9 +151,9 @@ async fn download(session: &Session, dir: &Path, result: &TaskResult) -> Result<
     // Verify the whole batch before publishing any file. Close each handle
     // as it finishes, and still refuse a destination created during transfer.
     let mut staged = Vec::new();
-    for file in &result.attachments {
+    for file in attachments {
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        receive(session, &result.task_id, file, temp.as_file_mut())
+        receive(session, task, file, temp.as_file_mut())
             .await
             .with_context(|| format!("cannot download {}", text(&file.name)))?;
         staged.push((temp.into_temp_path(), &file.name));

@@ -143,6 +143,9 @@ message GetTaskResultRequest {
   string project_id = 1;
   string request_id = 2;
   string task_id = 3;
+  // When present, return only task_id and a page of published attachments.
+  // Start at zero and advance by the number of descriptors received.
+  optional uint64 attachment_offset = 4;
 }
 
 message GetTaskResultResponse {
@@ -153,6 +156,7 @@ message GetTaskResultResponse {
   repeated Attachment attachments = 4;
   optional string integrated_revision = 5;
   repeated PublishedArtifact artifacts = 6;
+  bool has_more_attachments = 7;
 }
 
 message PublishedArtifact {
