@@ -56,6 +56,7 @@ outputs and attachments from a Swarmit Master.
 | `swarmit_task_update` | `swarmit task update <id> --expected-node-version <n> [...] --json` |
 | `swarmit_task_delete` | `swarmit task delete <id> --json` |
 | `swarmit_artifact_register` | `swarmit artifact register <id> --kind <file\|git> [--file -] --json` |
+| `swarmit_maintenance_trigger` | `swarmit project trigger-maintenance --json` |
 | `swarmit_task_download` | `swarmit task download <id> --output <dir> --json` |
 
 For `swarmit_task_add`, `swarmit_task_add_batch`, `swarmit_task_patch_rebuild`,

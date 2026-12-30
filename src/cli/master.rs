@@ -3,18 +3,19 @@ mod config;
 mod reload;
 mod state;
 
-use std::time::Duration;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use swarmit::{
     ConfigObject,
     access::Gateway,
-    runtime::{RuntimeError, start_maintainer},
+    runtime::{RuntimeError, start_maintainer_with_trigger},
     service::{Master, ResponseLimit},
     ssh,
 };
 use tokio::{
     net::TcpListener,
+    sync::Notify,
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -101,14 +102,18 @@ impl MasterFile {
         };
 
         let count = config.projects.len();
+        let mut triggers = HashMap::new();
         for ConfigObject(project) in config.projects {
             let id = project.id;
             let period = Duration::from_millis(project.maintenance_ms);
-            let maintainer = start_maintainer(
+            let trigger = Arc::new(Notify::new());
+            triggers.insert(id.clone(), trigger.clone());
+            let maintainer = start_maintainer_with_trigger(
                 writer.clone(),
                 id.clone(),
                 project.maintainer.0,
                 period,
+                trigger,
                 stop.clone(),
             );
             supervise(&mut jobs, "Maintainer", &id, maintainer, &stop);
@@ -117,7 +122,9 @@ impl MasterFile {
         let web = config
             .web
             .then(|| swarmit::web::router_with_shutdown(gateway.clone(), limit, stop.clone()));
-        let master = Master::new(gateway).with_response_limit(limit);
+        let master = Master::new(gateway)
+            .with_response_limit(limit)
+            .with_maintenance_triggers(triggers);
         jobs.spawn(ssh::serve(listener, host_key, master, web, stop.clone()));
         tracing::info!(
             ssh = %address, host_key = %fingerprint, web = config.web,

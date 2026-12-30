@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use tokio::{task::JoinHandle, time::Instant};
+use tokio::{sync::Notify, task::JoinHandle, time::Instant};
 use tracing::Instrument;
 
 use super::*;
@@ -18,6 +18,25 @@ pub fn start_maintainer<A: Agent>(
     period: Duration,
     shutdown: CancellationToken,
 ) -> JoinHandle<Result<()>> {
+    start_maintainer_with_trigger(
+        writer,
+        project,
+        agent,
+        period,
+        Arc::new(Notify::new()),
+        shutdown,
+    )
+}
+
+/// Like `start_maintainer`, also waking immediately when `trigger` is notified.
+pub fn start_maintainer_with_trigger<A: Agent>(
+    writer: Writer,
+    project: String,
+    agent: A,
+    period: Duration,
+    trigger: Arc<Notify>,
+    shutdown: CancellationToken,
+) -> JoinHandle<Result<()>> {
     let span = tracing::info_span!("maintainer",project_id=%project);
     tokio::spawn(
         async move {
@@ -31,6 +50,7 @@ pub fn start_maintainer<A: Agent>(
                     biased;
                     _ = shutdown.cancelled() => return Ok(()),
                     _ = writer.closed() => return Err(WriterError::Stopped.into()),
+                    _ = trigger.notified() => (),
                     _ = tokio::time::sleep_until(tick) => (),
                 }
                 let id = project.clone();

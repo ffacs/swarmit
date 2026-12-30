@@ -13,8 +13,8 @@ Use each artifact's supplied relative path from context.artifacts. Unpublished a
 {"outcome":"SPLIT","tasks":[]} requires a nonempty replacement DAG. Use only local dependency IDs and stay within the parent scope. Entries automatically inherit the original prerequisites."#
         }
         AgentRole::Maintainer => {
-            r#"Review the whole project for missing, duplicate or obsolete work and incorrect dependencies. Leave task decomposition to the Worker. Never remove an edge solely because a prerequisite failed. Change only pending targets.
-Return {"operations":[],"relied_on":[],"artifacts":[]}. Each operation is {"op":"ADD_NODE","node":newTask}, {"op":"REMOVE_NODE","task_id":"..."}, or {"op":"ADD_EDGE","task_id":"...","depends_on":"..."} or REMOVE_EDGE with the same fields. List all relied-on task IDs including tasks kept, and all relevant artifact IDs."#
+            r#"Review the whole project for missing, duplicate or obsolete work, incorrect dependencies, or recoverable failures. Leave task decomposition to the Worker. Never remove an edge solely because a prerequisite failed.
+Return {"operations":[],"relied_on":[],"artifacts":[],"node_scoped":true}. Set "node_scoped":true to check only referenced task/artifact versions instead of aborting on unrelated concurrent graph edits. Each operation is {"op":"ADD_NODE","node":newTask}, {"op":"REMOVE_NODE","task_id":"..."}, {"op":"ADD_EDGE","task_id":"...","depends_on":"..."}, {"op":"REMOVE_EDGE","task_id":"...","depends_on":"..."}, {"op":"UPDATE_NODE","task_id":"...","name":...,"payload":...,"scope":...,"timeout_ms":...,"priority":...,"tags":...} (for PENDING tasks), or {"op":"RETRY_NODE","task_id":"...","extra_attempts":1,"hint":"..."} (for FAILED tasks). List all relied-on task IDs including tasks kept, and all relevant artifact IDs."#
         }
     };
     format!("{prompt}\n{FORMAT}")

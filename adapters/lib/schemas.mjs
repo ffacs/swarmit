@@ -80,7 +80,14 @@ export const MAINTAINER_SCHEMA = {
         properties: {
           op: {
             type: "string",
-            enum: ["ADD_NODE", "REMOVE_NODE", "ADD_EDGE", "REMOVE_EDGE"],
+            enum: [
+              "ADD_NODE",
+              "REMOVE_NODE",
+              "ADD_EDGE",
+              "REMOVE_EDGE",
+              "UPDATE_NODE",
+              "RETRY_NODE",
+            ],
           },
           node: {
             type: ["object", "null"],
@@ -90,8 +97,35 @@ export const MAINTAINER_SCHEMA = {
           },
           task_id: { type: ["string", "null"] },
           depends_on: { type: ["string", "null"] },
+          name: { type: ["string", "null"] },
+          payload_json: { type: ["string", "null"] },
+          scope: {
+            type: ["array", "null"],
+            items: GRANT_SCHEMA,
+          },
+          timeout_ms: { type: ["integer", "null"] },
+          priority: { type: ["integer", "null"] },
+          tags: {
+            type: ["array", "null"],
+            items: { type: "string" },
+          },
+          extra_attempts: { type: ["integer", "null"] },
+          hint: { type: ["string", "null"] },
         },
-        required: ["op", "node", "task_id", "depends_on"],
+        required: [
+          "op",
+          "node",
+          "task_id",
+          "depends_on",
+          "name",
+          "payload_json",
+          "scope",
+          "timeout_ms",
+          "priority",
+          "tags",
+          "extra_attempts",
+          "hint",
+        ],
       },
     },
     relied_on: {
@@ -102,8 +136,11 @@ export const MAINTAINER_SCHEMA = {
       type: "array",
       items: { type: "string" },
     },
+    node_scoped: {
+      type: ["boolean", "null"],
+    },
   },
-  required: ["operations", "relied_on", "artifacts"],
+  required: ["operations", "relied_on", "artifacts", "node_scoped"],
 };
 
 export function schemaForRole(role) {

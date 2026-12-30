@@ -4,6 +4,26 @@ use std::collections::HashSet;
 use super::*;
 
 impl Master {
+    pub async fn trigger_maintenance(
+        &self,
+        request: Request<rpc::TriggerMaintenanceRequest>,
+    ) -> Result<Response<rpc::TriggerMaintenanceResponse>, Status> {
+        let (auth, body) =
+            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        let triggered = match self.maintenance_triggers.get(&body.project_id) {
+            Some(notify) => {
+                notify.notify_one();
+                true
+            }
+            None => false,
+        };
+        auth.check()?;
+        Ok(Response::new(rpc::TriggerMaintenanceResponse {
+            project_id: body.project_id,
+            triggered,
+        }))
+    }
+
     pub async fn list_projects(
         &self,
         request: Request<rpc::ListProjectsRequest>,

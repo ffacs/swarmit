@@ -353,6 +353,25 @@ export const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "swarmit_maintenance_trigger",
+    readOnly: false,
+    description:
+      "Trigger an immediate Maintainer review pass for the project without waiting for the configured maintenance_ms timer (requires admin role).",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
     name: "swarmit_status",
     readOnly: true,
     description:
@@ -1252,6 +1271,9 @@ export function buildCliInvocation(toolName, rawArgs, config) {
   switch (toolName) {
     case "swarmit_projects":
       return { argv: ["project", "list", ...common], stdin: undefined };
+
+    case "swarmit_maintenance_trigger":
+      return { argv: ["project", "trigger-maintenance", ...common], stdin: undefined };
 
     case "swarmit_status": {
       const argv = ["status"];

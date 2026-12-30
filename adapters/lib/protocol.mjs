@@ -659,17 +659,36 @@ function normalizeAndEncodeMaintainer(obj, { schemaMode }) {
   if (!isPlainObject(obj)) {
     throw new ProtocolError("Maintainer response must be a JSON object");
   }
-  assertAllowedKeys(obj, new Set(["operations", "relied_on", "artifacts"]), "maintainer response");
+  assertAllowedKeys(
+    obj,
+    new Set(["operations", "relied_on", "artifacts", "node_scoped"]),
+    "maintainer response",
+  );
   if (!Array.isArray(obj.operations)) {
     throw new ProtocolError("Maintainer response requires an operations array");
   }
+  const allowedSchemaOpKeys = new Set([
+    "op",
+    "node",
+    "task_id",
+    "depends_on",
+    "name",
+    "payload_json",
+    "payload",
+    "scope",
+    "timeout_ms",
+    "priority",
+    "tags",
+    "extra_attempts",
+    "hint",
+  ]);
   const encodedOps = obj.operations.map((op, idx) => {
     const label = `operations[${idx}]`;
     if (!isPlainObject(op)) {
       throw new ProtocolError(`Expected object for ${label}`);
     }
     if (schemaMode) {
-      assertAllowedKeys(op, new Set(["op", "node", "task_id", "depends_on"]), label);
+      assertAllowedKeys(op, allowedSchemaOpKeys, label);
     }
     const kind = assertString(op.op, `${label}.op`);
     if (kind === "ADD_NODE") {
@@ -688,6 +707,67 @@ function normalizeAndEncodeMaintainer(obj, { schemaMode }) {
       const dependsOn = assertString(op.depends_on, `${label}.depends_on`, { nonBlank: true });
       return JSON.stringify({ op: kind, task_id: taskId, depends_on: dependsOn });
     }
+    if (kind === "UPDATE_NODE") {
+      if (!schemaMode) {
+        assertAllowedKeys(
+          op,
+          new Set(["op", "task_id", "name", "payload", "scope", "timeout_ms", "priority", "tags"]),
+          label,
+        );
+      }
+      const taskId = assertString(op.task_id, `${label}.task_id`, { nonBlank: true });
+      const parts = [`"op":"UPDATE_NODE"`, `"task_id":${JSON.stringify(taskId)}`];
+      if (op.name !== undefined && op.name !== null) {
+        parts.push(`"name":${JSON.stringify(assertString(op.name, `${label}.name`, { nonBlank: true }))}`);
+      }
+      if (op.payload_json !== undefined && op.payload_json !== null) {
+        parts.push(`"payload":${validateJsonString(op.payload_json, `${label}.payload_json`)}`);
+      } else if (Object.prototype.hasOwnProperty.call(op, "payload") && op.payload !== undefined) {
+        parts.push(`"payload":${encodeAnyJson(op, "payload", `${label}.payload`)}`);
+      }
+      if (op.scope !== undefined && op.scope !== null) {
+        if (!Array.isArray(op.scope)) {
+          throw new ProtocolError(`Expected array for ${label}.scope`);
+        }
+        parts.push(`"scope":${JSON.stringify(op.scope)}`);
+      }
+      if (op.timeout_ms !== undefined && op.timeout_ms !== null) {
+        if (typeof op.timeout_ms !== "number" || !Number.isSafeInteger(op.timeout_ms) || op.timeout_ms <= 0) {
+          throw new ProtocolError(`${label}.timeout_ms must be a positive integer`);
+        }
+        parts.push(`"timeout_ms":${op.timeout_ms}`);
+      }
+      if (op.priority !== undefined && op.priority !== null) {
+        if (typeof op.priority !== "number" || !Number.isSafeInteger(op.priority)) {
+          throw new ProtocolError(`${label}.priority must be an integer`);
+        }
+        parts.push(`"priority":${op.priority}`);
+      }
+      if (op.tags !== undefined && op.tags !== null) {
+        parts.push(`"tags":${JSON.stringify(assertStringArray(op.tags, `${label}.tags`))}`);
+      }
+      if (parts.length === 2) {
+        throw new ProtocolError(`${label} requires at least one updated field`);
+      }
+      return `{${parts.join(",")}}`;
+    }
+    if (kind === "RETRY_NODE") {
+      if (!schemaMode) {
+        assertAllowedKeys(op, new Set(["op", "task_id", "extra_attempts", "hint"]), label);
+      }
+      const taskId = assertString(op.task_id, `${label}.task_id`, { nonBlank: true });
+      const retryObj = { op: "RETRY_NODE", task_id: taskId };
+      if (op.extra_attempts !== undefined && op.extra_attempts !== null) {
+        if (typeof op.extra_attempts !== "number" || !Number.isSafeInteger(op.extra_attempts) || op.extra_attempts <= 0) {
+          throw new ProtocolError(`${label}.extra_attempts must be a positive integer`);
+        }
+        retryObj.extra_attempts = op.extra_attempts;
+      }
+      if (op.hint !== undefined && op.hint !== null) {
+        retryObj.hint = assertString(op.hint, `${label}.hint`, { nonBlank: true });
+      }
+      return JSON.stringify(retryObj);
+    }
     throw new ProtocolError(`Unsupported maintenance op: ${JSON.stringify(kind)}`);
   });
   const reliedOn = obj.relied_on === undefined
@@ -699,6 +779,10 @@ function normalizeAndEncodeMaintainer(obj, { schemaMode }) {
   const parts = [`"operations":[${encodedOps.join(",")}]`];
   if (reliedOn.length > 0) parts.push(`"relied_on":${JSON.stringify(reliedOn)}`);
   if (artifacts.length > 0) parts.push(`"artifacts":${JSON.stringify(artifacts)}`);
+  if (obj.node_scoped === true) parts.push(`"node_scoped":true`);
+  else if (obj.node_scoped !== undefined && obj.node_scoped !== null && typeof obj.node_scoped !== "boolean") {
+    throw new ProtocolError("node_scoped must be a boolean");
+  }
   return `{${parts.join(",")}}`;
 }
 

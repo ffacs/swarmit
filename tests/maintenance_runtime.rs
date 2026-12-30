@@ -299,3 +299,40 @@ async fn unknown_projects_fail_before_the_first_tick_and_writer_loss_cancels_an_
     ));
     assert!(running.cancel.is_cancelled());
 }
+
+#[tokio::test]
+async fn trigger_wakes_maintainer_immediately_before_long_period() {
+    use std::sync::Arc;
+    use swarmit::runtime::start_maintainer_with_trigger;
+    use tokio::sync::Notify;
+
+    let (writer, owner) = database().await;
+    let stop = CancellationToken::new();
+    let trigger = Arc::new(Notify::new());
+    let (agent, mut calls) = agent();
+    let timer = start_maintainer_with_trigger(
+        writer.clone(),
+        "survey".into(),
+        agent,
+        Duration::from_secs(3600),
+        trigger.clone(),
+        stop.clone(),
+    );
+    // Give the loop a moment to register and park in select!.
+    sleep(Duration::from_millis(30)).await;
+    assert!(calls.none());
+    trigger.notify_one();
+
+    let active = timeout(Duration::from_secs(2), calls.next()).await.unwrap();
+    active.send(proposal());
+    timeout(Duration::from_secs(2), async {
+        while status(&writer).await.tasks.is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    timer.await.unwrap().unwrap();
+    owner.shutdown().await.unwrap();
+}

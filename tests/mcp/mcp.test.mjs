@@ -242,7 +242,7 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
   const all = listTools({ readOnly: false });
   const ro = listTools({ readOnly: true });
   assert.equal(all.length, TOOL_DEFINITIONS.length);
-  assert.equal(all.length, 25);
+  assert.equal(all.length, 26);
   assert.equal(ro.length, 15);
   assert.deepEqual(
     ro.map((t) => t.name),
@@ -332,7 +332,7 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
 
     // 2. List tools
     const listed = await client.request(4, "tools/list");
-    assert.equal(listed.result.tools.length, 25);
+    assert.equal(listed.result.tools.length, 26);
 
     // 3. Status & metrics
     const statusRes = await client.request(5, "tools/call", {
@@ -703,6 +703,14 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     ]);
     assert.equal(artRegOut.stdin_raw, "hello spec\n");
     assert.deepEqual(artRegOut.argv.slice(-2), ["--", "spec"]);
+
+    const trigOut = JSON.parse(
+      (await client.request("15i", "tools/call", {
+        name: "swarmit_maintenance_trigger",
+        arguments: {},
+      })).result.content[0].text,
+    );
+    assert.deepEqual(trigOut.argv.slice(0, 2), ["project", "trigger-maintenance"]);
 
     // 10. task_download confined inside --download-root
     const dlOk = JSON.parse(

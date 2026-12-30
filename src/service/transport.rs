@@ -301,6 +301,13 @@ impl MasterService for Master {
         Master::update_task(self, request).await
     }
 
+    async fn trigger_maintenance(
+        &self,
+        request: Request<rpc::TriggerMaintenanceRequest>,
+    ) -> Result<Response<rpc::TriggerMaintenanceResponse>, Status> {
+        Master::trigger_maintenance(self, request).await
+    }
+
     async fn list_failed_tasks(
         &self,
         request: Request<rpc::ListFailedTasksRequest>,

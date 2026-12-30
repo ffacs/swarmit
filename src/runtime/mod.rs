@@ -10,7 +10,7 @@ use crate::{
 };
 
 mod maintenance;
-pub use maintenance::start_maintainer;
+pub use maintenance::{start_maintainer, start_maintainer_with_trigger};
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {

@@ -16,6 +16,7 @@ You are the user's upstream agent coordinating work through Swarmit. Workers are
 | Goal | MCP tool | CLI equivalent |
 | --- | --- | --- |
 | List accessible projects & roles | `swarmit_projects` | `swarmit project list --json` |
+| Trigger immediate Maintainer review | `swarmit_maintenance_trigger` | `swarmit project trigger-maintenance --json` |
 | Live graph status | `swarmit_status` | `swarmit status [--current-only] [--since <cursor>] --json` |
 | Wait for state change / completion | `swarmit_wait` | `swarmit status --wait [--current-only] [--task <id>] --json` |
 | Lifetime metrics | `swarmit_metrics` | `swarmit status --metrics --json` |

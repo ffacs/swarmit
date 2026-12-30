@@ -496,3 +496,87 @@ fn a_failure_list_that_reclaims_a_lease_invalidates_the_review() {
     );
     apply(&mut s, &pending, vec![]);
 }
+
+#[test]
+fn node_scoped_occ_update_node_and_retry_node_work_across_unrelated_graph_edits() {
+    let clock = Clock::default();
+    let mut s = clock.open(":memory:");
+    let failed_id = add(&mut s, "broken", b"{\"v\":1}", &[]);
+    let pending_id = add(&mut s, "downstream", b"{\"v\":1}", &[&failed_id]);
+
+    // Fail `broken` via help_request so it stops auto-retrying.
+    let a = claim(&mut s, "worker", "c1");
+    s.deliver_task(
+        slave("worker", "f1"),
+        &a.binding,
+        &Outcome::Failure {
+            reason: "needs hint".into(),
+            help_request: Some("what param?".into()),
+        },
+    )
+    .unwrap();
+
+    // Start a maintenance review snapshot BEFORE an unrelated task is added.
+    let job = review(&mut s);
+    let _unrelated = add(&mut s, "unrelated-branch", b"true", &[]);
+
+    // Strict (default) proposal is rejected with StaleGraph because graph_version advanced.
+    let strict = MaintenanceProposal {
+        operations: vec![Operation::RetryNode {
+            task_id: failed_id.clone(),
+            extra_attempts: Some(2),
+            hint: Some("use param X".into()),
+        }],
+        relied_on: vec![],
+        artifacts: vec![],
+        node_scoped: false,
+    };
+    assert_eq!(
+        s.finish_maintenance(&job, Some(&strict)).unwrap(),
+        MaintenanceResult::Discarded(Rejection::StaleGraph)
+    );
+
+    // Start another snapshot, advance graph_version on an unrelated branch, then commit with node_scoped=true.
+    let job2 = review(&mut s);
+    let _unrelated2 = add(&mut s, "unrelated-branch-2", b"true", &[]);
+
+    let relaxed = MaintenanceProposal {
+        operations: vec![
+            Operation::RetryNode {
+                task_id: failed_id.clone(),
+                extra_attempts: Some(2),
+                hint: Some("use param X".into()),
+            },
+            Operation::UpdateNode {
+                task_id: pending_id.clone(),
+                name: Some("Updated Downstream".into()),
+                payload: Some(b"{\"v\":2}".to_vec()),
+                scope: None,
+                timeout_ms: Some(15_000),
+                priority: Some(50),
+                tags: Some(vec!["fast".into()]),
+            },
+        ],
+        relied_on: vec![],
+        artifacts: vec![],
+        node_scoped: true,
+    };
+    assert!(matches!(
+        s.finish_maintenance(&job2, Some(&relaxed)).unwrap(),
+        MaintenanceResult::Applied { .. }
+    ));
+
+    // Verify `failed_id` is now PENDING and receives the retry_hint on claim.
+    let retried = claim(&mut s, "worker", "c2");
+    assert_eq!(retried.binding.task_id, failed_id);
+    assert_eq!(retried.retry_hint.as_deref(), Some("use param X"));
+    assert_eq!(retried.attempt_limit, 2);
+
+    // Verify `pending_id` has updated name, payload, timeout_ms, priority, and tags.
+    let details = s.get_task(admin("show-updated"), &pending_id).unwrap();
+    assert_eq!(details.name.as_deref(), Some("Updated Downstream"));
+    assert_eq!(details.payload, b"{\"v\":2}");
+    assert_eq!(details.timeout_ms, Some(15_000));
+    assert_eq!(details.priority, 50);
+    assert_eq!(details.tags, vec!["fast"]);
+}

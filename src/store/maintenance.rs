@@ -48,15 +48,53 @@ pub struct MaintenanceProposal {
     pub relied_on: Vec<String>,
     #[serde(default)]
     pub artifacts: Vec<String>,
+    /// When true, validate only referenced node versions and artifact revisions
+    /// instead of aborting on unrelated global graph_version increments.
+    #[serde(default)]
+    pub node_scoped: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
 pub enum Operation {
-    AddNode { node: ProposedTask },
-    RemoveNode { task_id: String },
-    AddEdge { task_id: String, depends_on: String },
-    RemoveEdge { task_id: String, depends_on: String },
+    AddNode {
+        node: ProposedTask,
+    },
+    RemoveNode {
+        task_id: String,
+    },
+    AddEdge {
+        task_id: String,
+        depends_on: String,
+    },
+    RemoveEdge {
+        task_id: String,
+        depends_on: String,
+    },
+    /// Edit a PENDING task's metadata, payload, scope, or scheduling options in-place.
+    UpdateNode {
+        task_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        payload: Option<Vec<u8>>,
+        #[serde(default)]
+        scope: Option<Vec<Grant>>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        priority: Option<i32>,
+        #[serde(default)]
+        tags: Option<Vec<String>>,
+    },
+    /// Re-open a FAILED task in-place with optional guidance and extra attempt budget.
+    RetryNode {
+        task_id: String,
+        #[serde(default)]
+        extra_attempts: Option<u32>,
+        #[serde(default)]
+        hint: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,13 +279,15 @@ fn preconditions(
     proposal: &MaintenanceProposal,
 ) -> Result<()> {
     let project = &input.project_id;
-    let version: u64 = db.query_row(
-        "SELECT graph_version FROM projects WHERE project_id=?1",
-        [project],
-        |r| r.get(0),
-    )?;
-    if version != input.graph.graph_version {
-        return Err(Rejection::StaleGraph.into());
+    if !proposal.node_scoped {
+        let version: u64 = db.query_row(
+            "SELECT graph_version FROM projects WHERE project_id=?1",
+            [project],
+            |r| r.get(0),
+        )?;
+        if version != input.graph.graph_version {
+            return Err(Rejection::StaleGraph.into());
+        }
     }
     let mut local = BTreeSet::new();
     let mut references = BTreeSet::new();
@@ -289,11 +329,38 @@ fn preconditions(
                 }
                 references.extend([task_id.as_str(), depends_on.as_str()]);
             }
+            Operation::UpdateNode { task_id, scope, .. } => {
+                if !input.graph.tasks.contains_key(task_id) {
+                    return Err(Rejection::MissingTask.into());
+                }
+                references.insert(task_id.as_str());
+                if let Some(grants) = scope {
+                    artifacts.extend(grants.iter().map(|g| g.id.as_str()));
+                }
+            }
+            Operation::RetryNode { task_id, .. } => {
+                if !input.graph.tasks.contains_key(task_id) {
+                    return Err(Rejection::MissingTask.into());
+                }
+                references.insert(task_id.as_str());
+            }
         }
     }
     for task in &input.task_history {
         if local.contains(task.task_id.as_str()) {
             return Err(Rejection::InvalidLocalId(task.task_id.clone()).into());
+        }
+    }
+    if proposal.node_scoped {
+        for &id in &local {
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE project_id=?1 AND task_id=?2)",
+                [project, id],
+                |r| r.get(0),
+            )?;
+            if exists {
+                return Err(Rejection::InvalidLocalId(id.to_owned()).into());
+            }
         }
     }
     references.retain(|id| !local.contains(id));
@@ -323,19 +390,27 @@ fn stage(
         }
     }
     let mut touched = BTreeSet::new();
+    let mut mutated_in_place = BTreeSet::new();
+    let mut retried = BTreeSet::new();
     let mut removed = BTreeSet::new();
     for op in &proposal.operations {
         let target = match op {
             Operation::AddNode { node } => &node.id,
             Operation::RemoveNode { task_id }
             | Operation::AddEdge { task_id, .. }
-            | Operation::RemoveEdge { task_id, .. } => task_id,
+            | Operation::RemoveEdge { task_id, .. }
+            | Operation::UpdateNode { task_id, .. }
+            | Operation::RetryNode { task_id, .. } => task_id,
         };
         if removed.contains(target) {
             return Err(Rejection::MissingTask.into());
         }
         if let Some(task) = input.graph.tasks.get(target) {
-            if task.status != Status::Pending {
+            if matches!(op, Operation::RetryNode { .. }) {
+                if task.status != Status::Failed || retried.contains(target.as_str()) {
+                    return Err(Rejection::StaleFailure.into());
+                }
+            } else if task.status != Status::Pending && !retried.contains(target.as_str()) {
                 return Err(Rejection::NotPending.into());
             }
             touched.insert(target);
@@ -392,6 +467,124 @@ fn stage(
                 )?;
                 removed.insert(target);
             }
+            Operation::UpdateNode {
+                name,
+                payload,
+                scope,
+                timeout_ms,
+                priority,
+                tags,
+                ..
+            } => {
+                if name.is_none()
+                    && payload.is_none()
+                    && scope.is_none()
+                    && timeout_ms.is_none()
+                    && priority.is_none()
+                    && tags.is_none()
+                {
+                    return Err(Rejection::InvalidPayload.into());
+                }
+                if let Some(bytes) = payload {
+                    if !crate::json::valid(bytes) {
+                        return Err(Rejection::InvalidPayload.into());
+                    }
+                    db.execute(
+                        "UPDATE tasks SET payload=?3 WHERE project_id=?1 AND task_id=?2",
+                        params![project, id, bytes],
+                    )?;
+                }
+                if let Some(grants) = scope {
+                    tasks::check_scope(db, project, grants)?;
+                    db.execute(
+                        "UPDATE tasks SET scope=?3 WHERE project_id=?1 AND task_id=?2",
+                        params![project, id, serde_json::to_vec(grants)?],
+                    )?;
+                }
+                if let Some(label) = name {
+                    if label.trim().is_empty()
+                        || label.chars().count() > 120
+                        || label.chars().any(char::is_control)
+                    {
+                        return Err(Rejection::InvalidName.into());
+                    }
+                    db.execute(
+                        "INSERT INTO task_names(project_id,task_id,name) VALUES (?1,?2,?3)
+                         ON CONFLICT(project_id,task_id) DO UPDATE SET name=excluded.name",
+                        params![project, id, label],
+                    )?;
+                }
+                if let Some(ms) = timeout_ms {
+                    if *ms == 0 || *ms > i64::MAX as u64 {
+                        return Err(Rejection::InvalidPayload.into());
+                    }
+                    db.execute(
+                        "INSERT INTO task_options(project_id,task_id,timeout_ms) VALUES (?1,?2,?3)
+                         ON CONFLICT(project_id,task_id) DO UPDATE SET timeout_ms=excluded.timeout_ms",
+                        params![project, id, *ms as i64],
+                    )?;
+                }
+                if priority.is_some() || tags.is_some() {
+                    let cur: Option<(i32, Vec<u8>)> = db
+                        .query_row(
+                            "SELECT priority, tags FROM task_scheduling
+                             WHERE project_id=?1 AND task_id=?2",
+                            [project, id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let next_priority = priority.unwrap_or_else(|| cur.as_ref().map_or(0, |c| c.0));
+                    let next_tags: Vec<String> = match tags {
+                        Some(list) => tasks::validate_tags(list)?.into_iter().collect(),
+                        None => cur
+                            .as_ref()
+                            .map(|c| serde_json::from_slice(&c.1))
+                            .transpose()?
+                            .unwrap_or_default(),
+                    };
+                    if next_priority == 0 && next_tags.is_empty() {
+                        db.execute(
+                            "DELETE FROM task_scheduling WHERE project_id=?1 AND task_id=?2",
+                            [project, id],
+                        )?;
+                    } else {
+                        db.execute(
+                            "INSERT INTO task_scheduling(project_id,task_id,priority,tags)
+                             VALUES (?1,?2,?3,?4)
+                             ON CONFLICT(project_id,task_id) DO UPDATE SET
+                               priority=excluded.priority, tags=excluded.tags",
+                            params![project, id, next_priority, serde_json::to_vec(&next_tags)?],
+                        )?;
+                    }
+                }
+                mutated_in_place.insert(target.as_str());
+            }
+            Operation::RetryNode {
+                extra_attempts,
+                hint,
+                ..
+            } => {
+                let attempts = extra_attempts.unwrap_or(1);
+                if attempts == 0 || hint.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                    return Err(Rejection::InvalidFailure.into());
+                }
+                let next_version = input.graph.tasks[target].node_version + 1;
+                db.execute(
+                    "UPDATE tasks SET status='PENDING' WHERE project_id=?1 AND task_id=?2 AND status='FAILED'",
+                    [project, id],
+                )?;
+                db.execute(
+                    "INSERT INTO task_retry_overrides(project_id, task_id, retry_node_version, attempt_limit, hint)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(project_id, task_id) DO UPDATE SET
+                       retry_node_version=excluded.retry_node_version,
+                       attempt_limit=excluded.attempt_limit,
+                       hint=excluded.hint",
+                    params![project, id, next_version, attempts, hint.as_deref()],
+                )?;
+                retried.insert(target.as_str());
+                mutated_in_place.insert(target.as_str());
+            }
         }
     }
     if touched.is_empty() && mapping.is_empty() {
@@ -415,9 +608,10 @@ fn stage(
         }
     }
     for id in touched {
-        if next
-            .node(id)
-            .is_none_or(|n| n.dependencies.iter().ne(&input.graph.tasks[id].depends_on))
+        if mutated_in_place.contains(id.as_str())
+            || next
+                .node(id)
+                .is_none_or(|n| n.dependencies.iter().ne(&input.graph.tasks[id].depends_on))
         {
             match (ready(previous, id), ready(&next, id)) {
                 (false, true) => metrics::enqueue(db, project, id)?,

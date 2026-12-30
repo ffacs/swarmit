@@ -43,11 +43,37 @@ fn proposed(raw: &str) -> Result<ProposedTask> {
 
 fn operation(raw: &str) -> Result<Operation> {
     let mut fields = Fields::read(raw)?;
-    if fields.require::<String>("op")? == "ADD_NODE" {
-        let node = proposed(fields.take("node")?)?;
-        Ok(fields.finish(Operation::AddNode { node })?)
-    } else {
-        Ok(decode("operation", raw)?)
+    match fields.require::<String>("op")?.as_str() {
+        "ADD_NODE" => {
+            let node = proposed(fields.take("node")?)?;
+            Ok(fields.finish(Operation::AddNode { node })?)
+        }
+        "UPDATE_NODE" => {
+            let task_id: String = fields.require("task_id")?;
+            let name: Option<String> = fields.optional("name")?;
+            let payload: Option<Vec<u8>> = fields
+                .0
+                .remove("payload")
+                .map(|raw_val| raw_val.as_bytes().to_vec());
+            let scope: Option<Vec<Grant>> = fields
+                .0
+                .remove("scope")
+                .map(|raw_val| array(raw_val, |s| decode::<Grant>("scope entry", s)))
+                .transpose()?;
+            let timeout_ms: Option<u64> = fields.optional("timeout_ms")?;
+            let priority: Option<i32> = fields.optional("priority")?;
+            let tags: Option<Vec<String>> = fields.optional("tags")?;
+            Ok(fields.finish(Operation::UpdateNode {
+                task_id,
+                name,
+                payload,
+                scope,
+                timeout_ms,
+                priority,
+                tags,
+            })?)
+        }
+        _ => Ok(decode("operation", raw)?),
     }
 }
 
@@ -101,6 +127,7 @@ impl AgentResult {
                     operations: array(fields.take("operations")?, operation)?,
                     relied_on: fields.ids("relied_on")?,
                     artifacts: fields.ids("artifacts")?,
+                    node_scoped: fields.optional("node_scoped")?.unwrap_or(false),
                 };
                 Ok(fields.finish(Self::Maintainer(review))?)
             }

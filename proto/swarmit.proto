@@ -43,6 +43,8 @@ service MasterService {
   rpc RetryTask(RetryTaskRequest) returns (RetryTaskResponse);
   // Administrator-only in-place edit of a PENDING task (name, payload, scope, depends_on).
   rpc UpdateTask(UpdateTaskRequest) returns (UpdateTaskResponse);
+  // Administrator-only on-demand trigger for the project's Maintainer loop.
+  rpc TriggerMaintenance(TriggerMaintenanceRequest) returns (TriggerMaintenanceResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
   // Advertise the per-message receive limit as a decimal byte count in
   // swarmit-response-bytes (defaults to 4 MiB). Each enrolled Slave must
@@ -770,4 +772,14 @@ message RegisterArtifactResponse {
   string project_id = 1;
   ArtifactSummary artifact = 2;
   bool created = 3;
+}
+
+message TriggerMaintenanceRequest {
+  string project_id = 1;
+  string request_id = 2;
+}
+
+message TriggerMaintenanceResponse {
+  string project_id = 1;
+  bool triggered = 2;
 }

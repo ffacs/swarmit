@@ -1,7 +1,7 @@
 //! Authenticated gRPC handlers. Transport fields never choose a caller.
 //! The same gateway and Store operations are available to the Web UI.
-use std::{num::NonZeroU16, sync::Arc};
-use tokio::sync::Semaphore;
+use std::{collections::HashMap, num::NonZeroU16, sync::Arc};
+use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, metadata::MetadataMap};
 
@@ -57,6 +57,7 @@ pub struct Master {
     verification: Arc<Semaphore>,
     uploads: Arc<Semaphore>,
     reads: Arc<Semaphore>,
+    maintenance_triggers: Arc<HashMap<String, Arc<Notify>>>,
     response_limit: usize,
     shutdown: CancellationToken,
 }
@@ -94,9 +95,15 @@ impl Master {
             verification: Arc::new(Semaphore::new(limit.get().into())),
             uploads: Arc::new(Semaphore::new(64)),
             reads: Arc::new(Semaphore::new(64)),
+            maintenance_triggers: Arc::new(HashMap::new()),
             response_limit: DEFAULT_RESPONSE_BYTES.get() as usize,
             shutdown: CancellationToken::new(),
         }
+    }
+
+    pub fn with_maintenance_triggers(mut self, triggers: HashMap<String, Arc<Notify>>) -> Self {
+        self.maintenance_triggers = Arc::new(triggers);
+        self
     }
 
     fn request<T>(
