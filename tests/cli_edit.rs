@@ -355,8 +355,23 @@ async fn cancel_task_ends_running_lease_and_marks_task_failed_for_rebuild() {
         .await
         .unwrap();
 
-    // Cannot cancel a PENDING task
+    // Cannot cancel a PENDING task (also verifies structured JSON error on stderr with --json)
     failure(owner().args(["task", "cancel", &root]), "NOT_RUNNING").await;
+    let cancel_json_err = output(owner().args([
+        "task",
+        "cancel",
+        &root,
+        "--request-id",
+        "bad-cancel",
+        "--json",
+    ]))
+    .await;
+    assert!(!cancel_json_err.status.success());
+    let parsed_err: serde_json::Value = serde_json::from_slice(&cancel_json_err.stderr).unwrap();
+    assert_eq!(parsed_err["error"]["code"], "NOT_RUNNING");
+    assert_eq!(parsed_err["error"]["request_id"], "bad-cancel");
+    assert_eq!(parsed_err["error"]["retryable"], false);
+    assert_eq!(parsed_err["error"]["replay_same_request_id"], false);
 
     // Claim the task so it becomes RUNNING
     let claimed = writer

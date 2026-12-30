@@ -212,3 +212,29 @@ async fn relative_executables_are_resolved_but_never_invoked() {
     assert!(!marker.exists());
     assert!(!home.state().exists());
 }
+
+#[tokio::test]
+async fn check_json_emits_structured_success_and_error_objects() {
+    let home = Home::new();
+    let mut cfg = home.settings();
+    let ok = json(&mut home.command("check", &cfg)).await;
+    assert_eq!(ok["valid"], true);
+    assert_eq!(ok["projects"], 1);
+    assert_eq!(ok["project_ids"], json!(["survey"]));
+    assert_eq!(ok["artifacts"], 0);
+    assert_eq!(ok["tls"], false);
+
+    cfg["grpc"] = json!("0.0.0.0:7331");
+    let failed = output(home.command("check", &cfg).arg("--json")).await;
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    let err: serde_json::Value = serde_json::from_slice(&failed.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "CLI_ERROR");
+    assert_eq!(err["error"]["retryable"], false);
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("loopback")
+    );
+}

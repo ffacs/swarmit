@@ -34,6 +34,15 @@ pub struct MasterFile {
     config: PathBuf,
 }
 
+#[derive(Args)]
+pub struct Check {
+    #[command(flatten)]
+    pub file: MasterFile,
+    /// Print a machine-readable JSON response.
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
@@ -171,7 +180,7 @@ impl MasterFile {
 
     /// Exercise the same registration and revision checks on an isolated
     /// SQLite database. Never touch the live state, bind a port or run an agent.
-    pub fn check(self) -> Result<()> {
+    pub fn check(self, machine: bool) -> Result<()> {
         let (config, _, _) = self.load()?;
         let seeds = config.seeds();
         let result = if let Some(root) = &config.shared {
@@ -190,6 +199,23 @@ impl MasterFile {
             .context("invalid project artifacts")
             .map_err(|e| anyhow!("{}", text(&format!("{e:#}"))))?;
         let count: usize = seeds.values().map(Vec::len).sum();
+        if machine {
+            let project_ids: Vec<&String> = seeds.keys().collect();
+            let mut out = io::stdout().lock();
+            crate::cli::connect::json(
+                &mut out,
+                serde_json::json!({
+                    "valid": true,
+                    "projects": seeds.len(),
+                    "project_ids": project_ids,
+                    "artifacts": count,
+                    "grpc": config.grpc.to_string(),
+                    "tls": config.tls.is_some(),
+                    "web": config.web.map(|addr| format!("http://{addr}")),
+                }),
+            )?;
+            return Ok(());
+        }
         writeln!(
             io::stdout().lock(),
             "Configuration valid  projects {}  artifacts {}  gRPC {} ({})  Web {}",

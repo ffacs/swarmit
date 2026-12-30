@@ -21,7 +21,7 @@ pub struct Task {
     #[arg(value_name = "ID")]
     task_id: String,
     #[command(flatten)]
-    project: Project,
+    pub(super) project: Project,
 }
 
 impl Task {

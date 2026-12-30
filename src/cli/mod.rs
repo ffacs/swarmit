@@ -25,7 +25,7 @@ enum Command {
     #[command(subcommand)]
     Artifact(artifact::Command),
     /// Validate a Master configuration, access list and initial artifacts offline.
-    Check(master::MasterFile),
+    Check(master::Check),
     /// Recover local project state and serve the Master.
     Master(master::MasterFile),
     /// Run one enrolled Slave and wait for assignments from the Master until stopped.
@@ -40,19 +40,47 @@ enum Command {
     Token(token::Command),
 }
 
-pub fn run() -> Result<std::process::ExitCode> {
-    match Cli::parse().command {
-        Command::Check(command) => command.check(),
-        Command::Master(command) => return command.run(),
-        Command::Artifact(command) => {
-            return tokio::runtime::Runtime::new()?.block_on(command.run());
+impl Command {
+    fn wants_json(&self) -> bool {
+        match self {
+            Self::Check(c) => c.json,
+            Self::Status(s) => s.wants_json(),
+            Self::Task(t) => t.wants_json(),
+            Self::Artifact(a) => a.wants_json(),
+            Self::Master(_) | Self::Slave(_) | Self::Token(_) => false,
         }
-        Command::Token(command) => command.run(),
-        Command::Slave(command) => return logging::run(command.run()),
-        Command::Status(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
-        Command::Task(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
-    }?;
-    Ok(std::process::ExitCode::SUCCESS)
+    }
+}
+
+pub fn run() -> Result<std::process::ExitCode> {
+    let command = Cli::parse().command;
+    let machine = command.wants_json();
+    let result: Result<std::process::ExitCode> = match command {
+        Command::Check(command) => command
+            .file
+            .check(command.json)
+            .map(|()| std::process::ExitCode::SUCCESS),
+        Command::Master(command) => command.run(),
+        Command::Artifact(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
+        Command::Token(command) => command.run().map(|()| std::process::ExitCode::SUCCESS),
+        Command::Slave(command) => logging::run(command.run()),
+        Command::Status(command) => tokio::runtime::Runtime::new()?
+            .block_on(command.run())
+            .map(|()| std::process::ExitCode::SUCCESS),
+        Command::Task(command) => tokio::runtime::Runtime::new()?
+            .block_on(command.run())
+            .map(|()| std::process::ExitCode::SUCCESS),
+    };
+    match result {
+        Ok(code) => Ok(code),
+        Err(error) if machine => {
+            let payload = connect::format_json_error(&error);
+            let _ = serde_json::to_writer(std::io::stderr().lock(), &payload);
+            eprintln!();
+            Ok(std::process::ExitCode::FAILURE)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn request_file(path: &std::path::Path, field: &str) -> Result<Vec<u8>> {

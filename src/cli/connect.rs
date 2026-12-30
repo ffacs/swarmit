@@ -202,7 +202,9 @@ impl Session {
             Ok::<(), anyhow::Error>(())
         }
         .await;
-        result.with_context(|| format!("request {:?}", self.request_id))
+        result.with_context(|| RequestContext {
+            request_id: self.request_id.clone(),
+        })
     }
 
     pub async fn invoke_with_timeout<
@@ -234,7 +236,9 @@ impl Session {
             Ok::<(), anyhow::Error>(())
         }
         .await;
-        result.with_context(|| format!("request {:?}", self.request_id))
+        result.with_context(|| RequestContext {
+            request_id: self.request_id.clone(),
+        })
     }
 }
 
@@ -257,24 +261,131 @@ pub fn text(value: &str) -> Cow<'_, str> {
     Cow::Owned(line)
 }
 
+#[derive(Debug)]
+struct RpcDiagnostic {
+    code: String,
+    retryable: bool,
+    replay_same_request_id: bool,
+    display: String,
+}
+
+impl std::fmt::Display for RpcDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display)
+    }
+}
+
+impl std::error::Error for RpcDiagnostic {}
+
+#[derive(Debug)]
+struct RequestContext {
+    request_id: String,
+}
+
+impl std::fmt::Display for RequestContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request {:?}", self.request_id)
+    }
+}
+
+impl std::error::Error for RequestContext {}
+
+fn is_optimistic_conflict(code: &str) -> bool {
+    matches!(
+        code,
+        "STALE_GRAPH" | "STALE_NODE" | "STALE_FAILURE" | "STALE_ARTIFACT"
+    )
+}
+
+pub fn format_json_error(error: &anyhow::Error) -> serde_json::Value {
+    let mut code = None;
+    let mut retryable = false;
+    let mut replay_same_request_id = false;
+    let mut request_id = error
+        .downcast_ref::<RequestContext>()
+        .map(|ctx| ctx.request_id.clone());
+
+    for cause in error.chain() {
+        if request_id.is_none()
+            && let Some(ctx) = cause.downcast_ref::<RequestContext>()
+        {
+            request_id = Some(ctx.request_id.clone());
+        }
+        if code.is_none()
+            && let Some(diag) = cause.downcast_ref::<RpcDiagnostic>()
+        {
+            code = Some(diag.code.clone());
+            retryable = diag.retryable;
+            replay_same_request_id = diag.replay_same_request_id;
+        }
+    }
+
+    let message = format!("{error:#}");
+    let code = code.unwrap_or_else(|| {
+        let stripped = message
+            .split_once(": ")
+            .map_or(message.as_str(), |(_, rest)| rest);
+        if let Some(token) = stripped.split_whitespace().next()
+            && token.len() >= 3
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && token.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+        {
+            if is_optimistic_conflict(token) {
+                retryable = true;
+            }
+            return token.to_owned();
+        }
+        "CLI_ERROR".to_owned()
+    });
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("code".into(), serde_json::Value::String(code));
+    obj.insert("retryable".into(), serde_json::Value::Bool(retryable));
+    obj.insert(
+        "replay_same_request_id".into(),
+        serde_json::Value::Bool(replay_same_request_id),
+    );
+    if let Some(req_id) = request_id {
+        obj.insert("request_id".into(), serde_json::Value::String(req_id));
+    }
+    obj.insert("message".into(), serde_json::Value::String(message));
+    serde_json::json!({ "error": obj })
+}
+
 pub(super) fn diagnostic(status: Status) -> anyhow::Error {
     if let Some(detail) = service::rejection(&status) {
-        return anyhow!("{}  {}", text(&detail.code), text(status.message()));
+        let conflict = is_optimistic_conflict(&detail.code);
+        let display = format!("{}  {}", text(&detail.code), text(status.message()));
+        return anyhow::Error::new(RpcDiagnostic {
+            code: detail.code,
+            retryable: conflict,
+            replay_same_request_id: false,
+            display,
+        });
     }
-    let mut diagnostic = format!("{:?}  {}", status.code(), text(status.message()));
+    let code = format!("{:?}", status.code());
+    let transport_retryable = service::retryable(&status);
+    let mut display = format!("{code}  {}", text(status.message()));
     // Tonic often reports only "transport error" in the message. Keep
     // the underlying TLS or I/O diagnostic, without dumping metadata.
     let mut cause = status.source();
     while let Some(error) = cause {
         let message = error.to_string();
         let message = text(&message);
-        if !diagnostic.ends_with(message.as_ref()) {
-            diagnostic.push_str("  ");
-            diagnostic.push_str(&message);
+        if !display.ends_with(message.as_ref()) {
+            display.push_str("  ");
+            display.push_str(&message);
         }
         cause = error.source();
     }
-    anyhow!(diagnostic)
+    anyhow::Error::new(RpcDiagnostic {
+        code,
+        retryable: transport_retryable,
+        replay_same_request_id: transport_retryable,
+        display,
+    })
 }
 
 /// JSON retains the exact signed Unix millisecond count. Terminal users

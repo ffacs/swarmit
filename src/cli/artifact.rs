@@ -82,6 +82,13 @@ impl Target {
 }
 
 impl Command {
+    pub fn wants_json(&self) -> bool {
+        match self {
+            Self::List(project) => project.json,
+            Self::ImportFile { .. } | Self::ImportGit { .. } => false,
+        }
+    }
+
     pub async fn run(self) -> Result<ExitCode> {
         if let Self::List(project) = self {
             list(project).await?;

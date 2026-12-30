@@ -67,6 +67,21 @@ pub enum Command {
 }
 
 impl Command {
+    pub fn wants_json(&self) -> bool {
+        match self {
+            Self::Add(args) => args.project.json,
+            Self::AddBatch(args) | Self::Rebuild(args) => args.project.json,
+            Self::PatchRebuild(args) => args.project.json,
+            Self::Delete(args) => args.project.json,
+            Self::Cancel(args) => args.project.json,
+            Self::Result(task) | Self::Download { task, .. } => task.project.json,
+            Self::Show { project, .. }
+            | Self::History { project, .. }
+            | Self::Export { project, .. }
+            | Self::Failures(project) => project.json,
+        }
+    }
+
     pub async fn run(self) -> Result<()> {
         match self {
             Self::Add(args) => args.run().await,

@@ -27,7 +27,7 @@ pub struct Add {
     #[arg(long = "grant", value_name = "JSON")]
     grants: Vec<String>,
     #[command(flatten)]
-    project: Project,
+    pub(super) project: Project,
 }
 
 impl Add {
@@ -86,7 +86,7 @@ pub struct Delete {
     #[arg(long)]
     expected_node_version: Option<u64>,
     #[command(flatten)]
-    project: Project,
+    pub(super) project: Project,
 }
 
 #[derive(Args)]
@@ -98,7 +98,7 @@ pub struct Cancel {
     #[arg(long)]
     reason: Option<String>,
     #[command(flatten)]
-    project: Project,
+    pub(super) project: Project,
 }
 
 impl Cancel {

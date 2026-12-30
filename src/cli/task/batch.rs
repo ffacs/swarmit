@@ -17,7 +17,7 @@ pub struct Batch {
     #[arg(long, value_name = "PATH")]
     file: PathBuf,
     #[command(flatten)]
-    project: Project,
+    pub(super) project: Project,
 }
 
 #[derive(Args)]
@@ -29,7 +29,7 @@ pub struct PatchRebuild {
     #[arg(long, value_name = "PATH")]
     file: PathBuf,
     #[command(flatten)]
-    project: Project,
+    pub(super) project: Project,
 }
 
 impl Batch {

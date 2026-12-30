@@ -1177,6 +1177,31 @@ export function formatCliError({ exitCode, signal, stdout, stderr, requestId }) 
     }
   }
 
+  // Prefer structured JSON error emitted directly by `swarmit ... --json`.
+  if (stderrTrimmed.startsWith("{")) {
+    try {
+      const parsedStderr = JSON.parse(stderrTrimmed);
+      if (isPlainObject(parsedStderr) && isPlainObject(parsedStderr.error)) {
+        const errorObj = { ...parsedStderr.error };
+        if (parsedStdout?.task_id !== undefined && errorObj.task_id === undefined) {
+          errorObj.task_id = parsedStdout.task_id;
+        }
+        if (parsedStdout?.refusal !== undefined && errorObj.refusal === undefined) {
+          errorObj.refusal = parsedStdout.refusal;
+          if (parsedStdout.refusal.code) {
+            errorObj.code = parsedStdout.refusal.code;
+          }
+        }
+        if (requestId && !errorObj.request_id) {
+          errorObj.request_id = requestId;
+        }
+        return JSON.stringify({ error: errorObj });
+      }
+    } catch {
+      // Fall back to heuristic text parsing below.
+    }
+  }
+
   let extractedRequestId = requestId;
   const reqMatch = stderrTrimmed.match(/request "([^"]+)"/);
   if (reqMatch) {

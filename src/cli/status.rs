@@ -77,6 +77,10 @@ struct WaitStatus<'a> {
 }
 
 impl Status {
+    pub fn wants_json(&self) -> bool {
+        self.project.json
+    }
+
     pub async fn run(self) -> Result<()> {
         let s = self.project.open()?;
         if self.metrics {

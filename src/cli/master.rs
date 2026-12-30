@@ -20,7 +20,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::daemon;
-pub use config::MasterFile;
+pub use config::{Check, MasterFile};
 use state::State;
 
 impl MasterFile {
