@@ -15,7 +15,8 @@ environment variables and are never accepted from tool arguments.
 Options:
   --swarmit-bin <path>     Path to swarmit CLI (env: SWARMIT_BIN, default: swarmit)
   --master <url>           Master gRPC URL (env: SWARMIT_MASTER)
-  --project <id>           Project identifier (env: SWARMIT_PROJECT)
+  --project <id>           Default project identifier (env: SWARMIT_PROJECT)
+  --projects <id,id,...>   Allowlist of projects selectable via tool arguments (env: SWARMIT_PROJECTS)
   --token-file <path>      Bearer token file path (env: SWARMIT_TOKEN_FILE)
   --ca-cert <path>         PEM CA certificate for HTTPS Master (env: SWARMIT_CA_CERT)
   --response-bytes <n>     Max gRPC response bytes >= 1024 (env: SWARMIT_RESPONSE_BYTES)
@@ -25,6 +26,17 @@ Options:
   --read-only              Expose only read-only tools (disables add/rebuild/delete/download)
   -h, --help               Show this help message
 `;
+
+function parseProjectList(raw) {
+  const items = String(raw)
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (items.length === 0) {
+    throw new Error("--projects / SWARMIT_PROJECTS must list at least one project ID");
+  }
+  return items;
+}
 
 function parsePositiveInt(raw, label, min = 1) {
   if (!/^\d+$/.test(String(raw))) {
@@ -42,6 +54,7 @@ export function parseCliArgs(argv, env = process.env) {
     swarmitBin: env.SWARMIT_BIN || "swarmit",
     master: env.SWARMIT_MASTER || undefined,
     project: env.SWARMIT_PROJECT || undefined,
+    allowedProjects: env.SWARMIT_PROJECTS ? parseProjectList(env.SWARMIT_PROJECTS) : undefined,
     tokenFile: env.SWARMIT_TOKEN_FILE || undefined,
     caCert: env.SWARMIT_CA_CERT || undefined,
     responseBytes: env.SWARMIT_RESPONSE_BYTES
@@ -82,6 +95,12 @@ export function parseCliArgs(argv, env = process.env) {
         options.project = requireValue(arg, i);
         i += 1;
         break;
+      case "--projects": {
+        const list = parseProjectList(requireValue(arg, i));
+        options.allowedProjects = [...new Set([...(options.allowedProjects || []), ...list])];
+        i += 1;
+        break;
+      }
       case "--token-file":
         options.tokenFile = requireValue(arg, i);
         i += 1;
@@ -107,6 +126,14 @@ export function parseCliArgs(argv, env = process.env) {
         break;
       default:
         throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+
+  if (options.allowedProjects) {
+    if (options.project && !options.allowedProjects.includes(options.project)) {
+      options.allowedProjects = [options.project, ...options.allowedProjects];
+    } else if (!options.project && options.allowedProjects.length === 1) {
+      options.project = options.allowedProjects[0];
     }
   }
 

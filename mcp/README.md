@@ -36,7 +36,9 @@ outputs and attachments from a Swarmit Master.
 | `swarmit_task_history` | `swarmit task history <id> --json` | admin |
 | `swarmit_task_failures` | `swarmit task failures --json` | admin |
 | `swarmit_task_export` | `swarmit task export <id> --json` | admin |
-| `swarmit_task_result` | `swarmit task result <id> --json` | admin |
+| `swarmit_task_result` | `swarmit task result <id> [--max-output-bytes <n>] --json` | admin |
+| `swarmit_task_results` | `swarmit task results <id>... [--max-output-bytes <n>] --json` | admin |
+| `swarmit_task_read_attachment` | `swarmit task read-attachment <id> <name-or-id> [--max-bytes <n>] --json` | admin |
 
 ### Mutation and download tools (disabled with `--read-only`)
 
@@ -131,6 +133,7 @@ variables:
 - `--swarmit-bin <path>` (`SWARMIT_BIN`, default `swarmit`)
 - `--master <url>` (`SWARMIT_MASTER`, defaults to `swarmit` CLI's `http://127.0.0.1:7331`)
 - `--project <id>` (`SWARMIT_PROJECT`)
+- `--projects <id1,id2,...>` (`SWARMIT_PROJECTS`, allowlist enabling per-call `project` selection)
 - `--token-file <path>` (`SWARMIT_TOKEN_FILE`)
 - `--ca-cert <path>` (`SWARMIT_CA_CERT`)
 - `--response-bytes <n>` (`SWARMIT_RESPONSE_BYTES`)

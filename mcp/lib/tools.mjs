@@ -865,22 +865,69 @@ export const TOOL_DEFINITIONS = [
   },
 ];
 
-export function listTools({ readOnly = false } = {}) {
+export function listTools({ readOnly = false, allowedProjects, defaultProject } = {}) {
+  const multiProject = Array.isArray(allowedProjects) && allowedProjects.length > 0;
   return TOOL_DEFINITIONS
     .filter((tool) => !readOnly || tool.readOnly)
-    .map(({ readOnly: _readOnly, ...publicDef }) => publicDef);
+    .map(({ readOnly: _readOnly, ...publicDef }) => {
+      if (!multiProject) {
+        return publicDef;
+      }
+      const nextSchema = {
+        ...publicDef.inputSchema,
+        properties: {
+          ...publicDef.inputSchema.properties,
+          project: {
+            type: "string",
+            enum: allowedProjects,
+            description: defaultProject
+              ? `Target Swarmit project ID (defaults to "${defaultProject}").`
+              : "Target Swarmit project ID from the configured allowlist.",
+          },
+        },
+      };
+      if (!defaultProject) {
+        nextSchema.required = [...(publicDef.inputSchema.required ?? []), "project"];
+      }
+      return {
+        ...publicDef,
+        inputSchema: nextSchema,
+      };
+    });
 }
 
-function buildCommonFlags(config, requestId) {
-  if (!config.project || config.project.trim().length === 0) {
-    throw new ConfigError("Missing Swarmit project: set --project or SWARMIT_PROJECT");
+function resolveProject(args, config) {
+  const multiProject = Array.isArray(config.allowedProjects) && config.allowedProjects.length > 0;
+  if (args.project !== undefined) {
+    if (!multiProject) {
+      throw new ValidationError('Unexpected argument "project" (enable --projects / SWARMIT_PROJECTS to select projects per call)');
+    }
+    const chosen = assertNonBlankString(args.project, "project");
+    if (!config.allowedProjects.includes(chosen)) {
+      throw new ValidationError(
+        `Project "${chosen}" is not in the configured allowlist (${config.allowedProjects.join(", ")})`,
+      );
+    }
+    return chosen;
   }
+  if (config.project && config.project.trim().length > 0) {
+    return config.project;
+  }
+  if (multiProject) {
+    throw new ValidationError(
+      `Missing required argument "project" (allowed: ${config.allowedProjects.join(", ")})`,
+    );
+  }
+  throw new ConfigError("Missing Swarmit project: set --project or SWARMIT_PROJECT");
+}
+
+function buildCommonFlags(config, project, requestId) {
   if (!config.tokenFile || config.tokenFile.trim().length === 0) {
     throw new ConfigError("Missing Swarmit token file: set --token-file or SWARMIT_TOKEN_FILE");
   }
   const flags = [
     "--project",
-    config.project,
+    project,
     "--token-file",
     config.tokenFile,
     "--json",
@@ -909,14 +956,19 @@ export function buildCliInvocation(toolName, rawArgs, config) {
     throw new ValidationError(`Tool "${toolName}" is disabled because the server is running in --read-only mode`);
   }
   const args = rawArgs === undefined ? {} : assertPlainObject(rawArgs, "arguments");
+  const multiProject = Array.isArray(config.allowedProjects) && config.allowedProjects.length > 0;
   const allowedArgs = new Set(Object.keys(def.inputSchema.properties ?? {}));
+  if (multiProject) {
+    allowedArgs.add("project");
+  }
   for (const key of Object.keys(args)) {
     if (!allowedArgs.has(key)) {
       throw new ValidationError(`Unexpected argument "${key}" for tool "${toolName}"`);
     }
   }
+  const project = resolveProject(args, config);
   const requestId = optionalNonBlankString(args.request_id, "request_id");
-  const common = buildCommonFlags(config, requestId);
+  const common = buildCommonFlags(config, project, requestId);
 
   switch (toolName) {
     case "swarmit_status": {
@@ -1437,30 +1489,32 @@ export async function callTool(toolName, rawArgs, config, { signal, runner = run
   const stdoutTrimmed = result.stdout.trim();
 
   if (result.exitCode === 0) {
-    return {
+    const text = stdoutTrimmed.length > 0 ? stdoutTrimmed : "{}";
+    const response = {
       isError: false,
-      content: [
-        {
-          type: "text",
-          text: stdoutTrimmed.length > 0 ? stdoutTrimmed : "{}",
-        },
-      ],
+      content: [{ type: "text", text }],
     };
+    try {
+      const parsed = JSON.parse(text);
+      if (isPlainObject(parsed)) {
+        response.structuredContent = parsed;
+      }
+    } catch {
+      // Leave structuredContent unset for non-object outputs.
+    }
+    return response;
   }
 
+  const errorText = formatCliError({
+    exitCode: result.exitCode,
+    signal: result.signal,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    requestId: requestedId,
+  });
   return {
     isError: true,
-    content: [
-      {
-        type: "text",
-        text: formatCliError({
-          exitCode: result.exitCode,
-          signal: result.signal,
-          stdout: result.stdout,
-          stderr: result.stderr,
-          requestId: requestedId,
-        }),
-      },
-    ],
+    content: [{ type: "text", text: errorText }],
+    structuredContent: JSON.parse(errorText),
   };
 }

@@ -29,7 +29,9 @@ You are the user's upstream agent coordinating work through Swarmit. Workers are
 | Atomically rebuild full snapshot | `swarmit_task_rebuild` | `swarmit task rebuild --file - --json` |
 | Cancel a running task | `swarmit_task_cancel` | `swarmit task cancel <id> [--reason <text>] --json` |
 | Delete one leaf task | `swarmit_task_delete` | `swarmit task delete <id> --json` |
-| Read completed outputs | `swarmit_task_result` | `swarmit task result <id> --json` |
+| Read completed outputs | `swarmit_task_result` | `swarmit task result <id> [--max-output-bytes <n>] --json` |
+| Read multiple task results | `swarmit_task_results` | `swarmit task results <id>... [--max-output-bytes <n>] --json` |
+| Preview one text attachment | `swarmit_task_read_attachment` | `swarmit task read-attachment <id> <name-or-id> [--max-bytes <n>] --json` |
 | Download attachments | `swarmit_task_download` | `swarmit task download <id> --output <dir> --json` |
 
 ## 1. Align on the goal and inspect current state
@@ -39,7 +41,7 @@ You are the user's upstream agent coordinating work through Swarmit. Workers are
 
 ## 2. Design and submit the task DAG
 
-- **Prefer `swarmit_task_add_batch`** whenever adding 2+ related tasks. It commits the entire graph in one transaction, supports forward references between local IDs in the same batch, and lets new tasks depend on existing active task IDs.
+- **Prefer `swarmit_task_add_batch`** whenever adding 2+ related tasks. It commits the entire graph in one transaction, supports forward references between local IDs in the same batch, and lets new tasks depend on existing active task IDs. For complex DAGs, validate first with `dry_run: true`.
 - **Design for parallelism and clean handoffs:**
   - Each Worker receives its own `payload`, plus `inputs` (keyed by direct prerequisite task ID) and `input_attachments` from direct prerequisites only. Do not duplicate upstream output data inside downstream payloads—tell the downstream task what to read from `inputs`.
   - Keep tasks well-scoped and independently verifiable. Note that a Worker can also return `SPLIT` to decompose a broad task dynamically at runtime.
@@ -58,8 +60,8 @@ You are the user's upstream agent coordinating work through Swarmit. Workers are
 - If tasks stay `PENDING (Ready)` unexpectedly, call `swarmit_activity` (with `details: true` if admin) to verify whether Slaves are online and connected; inspect `swarmit_metrics` for queue wait, execution duration, failure rate, and retry rate.
 - If a `RUNNING` task must be aborted (e.g., superseded requirements), call `swarmit_task_cancel` to revoke its active lease and mark it `FAILED` (keeping downstream tasks intact for `swarmit_task_patch_rebuild` or deletion).
 - Once a task reaches `DONE`:
-  - Call `swarmit_task_result` to read `outputs`, `attachments` metadata, `integrated_revision`, and published `artifacts` revisions.
-  - Call `swarmit_task_download` into a **fresh** `output_dir` per task (Swarmit verifies file lengths and SHA-256 digests and refuses to overwrite existing files).
+  - Call `swarmit_task_result` (or `swarmit_task_results` for multiple tasks at once, with optional `max_output_bytes` to protect context) to read `outputs`, `attachments` metadata, `integrated_revision`, and published `artifacts` revisions.
+  - For small text/Markdown/JSON attachments, prefer `swarmit_task_read_attachment` to inspect content directly without writing to disk; call `swarmit_task_download` into a **fresh** `output_dir` per task for binary or full-file downloads (Swarmit verifies file lengths and SHA-256 digests and refuses to overwrite existing files).
 
 ## 4. Handle failed tasks and Worker help requests
 

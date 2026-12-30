@@ -675,3 +675,92 @@ test("MCP server reports missing startup config as isError and honors --read-onl
   const { exitCode } = await client.close();
   assert.equal(exitCode, 0);
 });
+
+test("MCP server supports prompts, 2025-06-18 structuredContent, and --projects allowlist", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "swarmit-mcp-p2-"));
+  try {
+    const fakeBin = createFakeSwarmit(tmp);
+    const tokenFile = path.join(tmp, "admin.swarmit-token");
+    writeFileSync(tokenFile, "fake-token\n", "utf8");
+
+    const client = startMcpProcess({
+      args: [
+        "--swarmit-bin",
+        fakeBin,
+        "--project",
+        "alpha",
+        "--projects",
+        "alpha,beta",
+        "--token-file",
+        tokenFile,
+      ],
+    });
+
+    const init = await client.request(1, "initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+    });
+    assert.ok(init.result.capabilities.prompts);
+
+    // Prompts list & get
+    const prompts = await client.request(2, "prompts/list");
+    assert.equal(prompts.result.prompts.length, 3);
+    assert.deepEqual(
+      prompts.result.prompts.map((p) => p.name),
+      ["swarmit_workflow", "swarmit_plan_dag", "swarmit_recover_failure"],
+    );
+
+    const planPrompt = await client.request(3, "prompts/get", {
+      name: "swarmit_plan_dag",
+      arguments: { goal: "Ship release notes" },
+    });
+    assert.match(planPrompt.result.messages[0].content.text, /Ship release notes/);
+    assert.match(planPrompt.result.messages[0].content.text, /dry_run=true/);
+
+    const badPrompt = await client.request(4, "prompts/get", { name: "nonexistent" });
+    assert.equal(badPrompt.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+
+    // Multi-project allowlist exposed in tool schema and enforced per call
+    const listed = await client.request(5, "tools/list");
+    const statusTool = listed.result.tools.find((t) => t.name === "swarmit_status");
+    assert.deepEqual(statusTool.inputSchema.properties.project.enum, ["alpha", "beta"]);
+
+    // Default project works and returns structuredContent on 2025-06-18
+    const defaultCall = await client.request(6, "tools/call", {
+      name: "swarmit_status",
+      arguments: {},
+    });
+    assert.equal(defaultCall.result.isError, false);
+    assert.ok(defaultCall.result.structuredContent);
+    assert.ok(defaultCall.result.structuredContent.argv.includes("alpha"));
+
+    // Selecting another allowlisted project works
+    const betaCall = await client.request(7, "tools/call", {
+      name: "swarmit_status",
+      arguments: { project: "beta" },
+    });
+    assert.equal(betaCall.result.isError, false);
+    assert.ok(betaCall.result.structuredContent.argv.includes("beta"));
+
+    // Selecting a project outside the allowlist is rejected
+    const forbidden = await client.request(8, "tools/call", {
+      name: "swarmit_status",
+      arguments: { project: "gamma" },
+    });
+    assert.equal(forbidden.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+    assert.match(forbidden.error.message, /allowlist/);
+
+    // Older protocol version omits structuredContent for compatibility
+    await client.request(9, "initialize", { protocolVersion: "2025-03-26" });
+    const legacyCall = await client.request(10, "tools/call", {
+      name: "swarmit_status",
+      arguments: {},
+    });
+    assert.equal("structuredContent" in legacyCall.result, false);
+
+    const { exitCode } = await client.close();
+    assert.equal(exitCode, 0);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
