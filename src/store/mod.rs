@@ -9,7 +9,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::artifact::Shared;
@@ -206,7 +205,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Store {
     db: Connection,
     schedules: HashMap<String, Schedule>,
-    dispatch_changes: HashMap<String, watch::Sender<()>>,
+    dispatch_changes: HashMap<String, leases::Waiters>,
     maintenance_timers: HashMap<String, std::sync::Weak<()>>,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
     observed_at: i64,
@@ -454,12 +453,6 @@ impl Store {
         self.schedules.get(project)
     }
 
-    fn notify_waiters(&self, project: &str) {
-        if let Some(changes) = self.dispatch_changes.get(project) {
-            changes.send_replace(());
-        }
-    }
-
     /// Read in the same writer operation as a successful claim or renewal.
     /// Replays observe time as well, even when they leave the deadline alone.
     pub(crate) fn observed_at(&self) -> i64 {
@@ -561,7 +554,7 @@ impl Store {
                 method,
                 "RenewLease" | "UploadAttachment" | "DownloadAttachment"
             ) {
-                self.notify_waiters(call.project);
+                self.notify_waiters(call.project, (method == "ClaimTask").then_some(call.caller));
             }
         }
         self.try_cleanup_uploads(call.project);

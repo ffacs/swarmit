@@ -37,7 +37,7 @@ impl Store {
         let waiting_connections = self
             .dispatch_changes
             .get(call.project)
-            .map_or(0, |changes| changes.receiver_count() as u64);
+            .map_or(0, |changes| changes.count());
         let active_leases = self.db.query_row(
             "SELECT count(*) FROM attempts WHERE project_id=?1 AND ended_at IS NULL",
             [call.project],

@@ -520,7 +520,9 @@ The instance ID identifies a run within an authenticated enrollment. Legacy call
 
 An idle Slave opens `WaitForTask` with its `project_id` and a fresh `request_id`. The Master checks access and receive capacity, then evaluates the project. If the Slave has to wait, the stream reports the initial state and sends updates only when that state or the blockers change. The Slave keeps the stream open without polling. The wait leaves the writer free and makes no SQLite writes. A project change or the nearest lease deadline wakes the scheduler. An access list reload triggers a permission check on the open stream.
 
-When work is ready, the Master selects a waiting Slave and commits the lease and claim receipt atomically. It sends `ASSIGNED(task_id, lease_id)` and closes the stream. The Slave immediately calls `ClaimTask` with the original `project_id` and `request_id` to retrieve the full assignment. It adds the Master's remaining lease duration (`expires_at - observed_at`) to the local start time of this short exchange, allowing for clock precision. This excludes the idle wait and accounts for the full round trip.
+When work is ready, the Master wakes one waiting Slave and commits the lease and claim receipt atomically. Each claim wakes another candidate if more tasks are ready. A cancelled wait passes its wakeup on. Changes to the idle state or an earlier deadline wake the project, and a claim wakes other streams sharing the enrollment for an instance check.
+
+The Master sends `ASSIGNED(task_id, lease_id)` and closes the stream. The Slave immediately calls `ClaimTask` with the original `project_id` and `request_id` to retrieve the full assignment. It adds the Master's remaining lease duration (`expires_at - observed_at`) to the local start time of this short exchange, allowing for clock precision. This excludes the idle wait and accounts for the full round trip.
 
 #### Claim transaction
 

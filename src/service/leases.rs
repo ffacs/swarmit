@@ -1,7 +1,7 @@
 use super::*;
 use prost::Message;
 use rpc::{claim_task_response::Result as Poll, wait_for_task_response::Result as Event};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tonic::codegen::BoxStream;
 
 fn instance_id(metadata: &MetadataMap) -> Result<Option<String>, Status> {
@@ -17,6 +17,19 @@ fn instance_id(metadata: &MetadataMap) -> Result<Option<String>, Status> {
     Ok(Some(id.to_string()))
 }
 
+// Forward a selected wakeup if the stream disappears or loses permission
+// before the writer can settle the claim.
+#[derive(Default)]
+struct Handoff(Option<Arc<Notify>>);
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        if let Some(ready) = &self.0 {
+            ready.notify_one();
+        }
+    }
+}
+
 struct DispatchStream {
     auth: Authorized,
     instance: Option<String>,
@@ -30,6 +43,7 @@ struct DispatchStream {
 impl DispatchStream {
     async fn next(mut self) -> Result<Option<(rpc::WaitForTaskResponse, Self)>, Status> {
         loop {
+            let mut wake = Handoff::default();
             if self.last.is_some() {
                 let Some(mut idle) = self.idle.take() else {
                     // The ID now has a receipt, including when preparation
@@ -47,6 +61,7 @@ impl DispatchStream {
                     _ = self.shutdown.cancelled() => return Err(Status::unavailable("Master stopping")),
                     _ = self.access.changed() => self.auth.check()?,
                     result = idle.changes.changed() => result.map_err(|_| Status::unavailable("writer stopped"))?,
+                    _ = idle.ready.notified() => wake.0 = Some(idle.ready.clone()),
                     _ = expiry => (),
                 }
             }
@@ -58,6 +73,7 @@ impl DispatchStream {
                     s.dispatch(c, |s| dispatch_response(s, c, instance.as_deref(), limit))
                 })
                 .await?;
+            wake.0 = None;
             self.idle = idle;
             let event = match claim {
                 store::Claim::Assigned(dispatch) => Event::Assigned(dispatch),

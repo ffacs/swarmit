@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{Notify, watch};
 
 use super::*;
 
@@ -86,12 +88,74 @@ pub enum Claim<T = Assignment> {
     Complete,
 }
 
+#[derive(Default)]
+pub(super) struct Waiters {
+    ready: Arc<Notify>,
+    holders: HashMap<String, watch::Sender<()>>,
+    earliest: Option<i64>,
+}
+
+impl Waiters {
+    pub(super) fn count(&self) -> u64 {
+        self.holders
+            .values()
+            .map(|s| s.receiver_count() as u64)
+            .sum()
+    }
+}
+
 pub(crate) struct Idle {
+    pub ready: Arc<Notify>,
     pub changes: watch::Receiver<()>,
     pub expiry: Option<Instant>,
 }
 
 impl Store {
+    fn earliest_expiry(&self, project: &str) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT min(expires_at) FROM attempts WHERE project_id=?1 AND ended_at IS NULL",
+            )?
+            .query_row([project], |r| r.get(0))?)
+    }
+
+    pub(super) fn notify_waiters(&mut self, project: &str, claimed_by: Option<&str>) {
+        let Some(waiters) = self.dispatch_changes.get(project) else {
+            return;
+        };
+        if waiters.holders.is_empty() {
+            return;
+        }
+        // Notify one consumer. Each successful claim passes the signal on
+        // while work remains. A second stream for this same enrollment must
+        // also recheck its instance and any receipt even during a busy period.
+        if let Some(holder) = claimed_by.and_then(|id| waiters.holders.get(id)) {
+            holder.send_replace(());
+        }
+        if self
+            .schedule(project)
+            .is_some_and(|s| s.next_ready().is_some())
+        {
+            waiters.ready.notify_one();
+            return;
+        }
+        // A delayed deadline can use the earlier timer. Only transitions
+        // into/out of WAIT, an earlier deadline or changed blockers need a
+        // project-wide recheck. If the read fails, let each waiter retry.
+        let earliest = self.earliest_expiry(project).unwrap_or(None);
+        let waiters = self
+            .dispatch_changes
+            .get_mut(project)
+            .expect("registered above");
+        let previous = waiters.earliest;
+        waiters.earliest = earliest;
+        if matches!((previous, earliest), (Some(old), Some(new)) if old <= new) {
+            return;
+        }
+        waiters.holders.retain(|_, signal| signal.send(()).is_ok());
+    }
+
     /// Settle due timers before taking a live status snapshot. A normal
     /// refresh with no expired attempts performs only reads.
     pub(super) fn reclaim_due(&mut self, project: &str) -> Result<i64> {
@@ -116,7 +180,7 @@ impl Store {
         for update in expired {
             update.publish(project, schedule);
         }
-        self.notify_waiters(project);
+        self.notify_waiters(project, None);
         self.try_cleanup_uploads(project);
         Ok(now)
     }
@@ -150,21 +214,27 @@ impl Store {
         {
             return Ok((claim(self)?, None));
         }
-        let expires_at: Option<i64> = self.db.query_row(
-            "SELECT min(expires_at) FROM attempts WHERE project_id=?1 AND ended_at IS NULL",
-            [call.project],
-            |r| r.get(0),
-        )?;
+        let expires_at = self.earliest_expiry(call.project)?;
         let expiry =
             expires_at.and_then(|end| start.checked_add(Duration::from_millis(end.abs_diff(now))));
-        let changes = self
+        let claim = empty_queue(&self.db, call.project)?;
+        let waiters = self
             .dispatch_changes
             .entry(call.project.into())
+            .or_default();
+        waiters.earliest = expires_at;
+        let changes = waiters
+            .holders
+            .entry(call.caller.into())
             .or_default()
             .subscribe();
         Ok((
-            empty_queue(&self.db, call.project)?,
-            Some(Idle { changes, expiry }),
+            claim,
+            Some(Idle {
+                changes,
+                expiry,
+                ready: waiters.ready.clone(),
+            }),
         ))
     }
 
@@ -490,4 +560,59 @@ fn empty_queue<T>(db: &Connection, project: &str) -> Result<Claim<T>> {
         blockers,
         retry_after_ms: 10_000,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn a_busy_project_only_wakes_one_candidate_and_other_streams_for_the_holder() {
+        let mut store = Store::open_with_clock(":memory:", LeasePolicy::default(), || 0).unwrap();
+        let call = |caller, request_id| Call {
+            project: "p",
+            caller,
+            request_id,
+            role: Role::Slave,
+        };
+        let add = |s: &mut Store, key| {
+            s.add_task(
+                Call {
+                    role: Role::Admin,
+                    ..call("admin", key)
+                },
+                &NewTask {
+                    payload: b"true".to_vec(),
+                    depends_on: vec![],
+                    scope: vec![],
+                },
+            )
+            .unwrap();
+        };
+        add(&mut store, "busy");
+        store.claim_task(call("busy", "take")).unwrap();
+        let mut idle = vec![];
+        for id in ["a", "b", "c", "d"] {
+            let (state, stream) = store
+                .dispatch(call(id, "watch"), |_| -> Result<Claim> { panic!() })
+                .unwrap();
+            assert!(matches!(state, Claim::Wait { .. }));
+            idle.push(stream.unwrap());
+        }
+        add(&mut store, "new");
+        assert!(idle.iter().all(|s| !s.changes.has_changed().unwrap()));
+        assert_eq!(
+            idle.iter()
+                .filter(|s| s.ready.notified().now_or_never().is_some())
+                .count(),
+            1
+        );
+        store.claim_task(call("b", "take")).unwrap();
+        for (index, stream) in idle.iter().enumerate() {
+            assert_eq!(stream.changes.has_changed().unwrap(), index == 1);
+        }
+        drop(idle);
+        assert_eq!(store.dispatch_changes["p"].count(), 0);
+    }
 }
