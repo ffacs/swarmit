@@ -230,5 +230,27 @@ async fn current_baselines_omit_history_and_search_pages_older_tasks_by_literal_
     assert_eq!(page(0, id).await["result"]["tasks"], json!([last]));
     assert_eq!(page(0, "_").await["result"]["total"], "0");
     assert_eq!(page(2, "").await["result"]["tasks"], json!([]));
+    let small = swarmit::web::router(
+        swarmit::access::Gateway::new(writer.clone(), auth),
+        swarmit::service::ResponseLimit::new(1024).unwrap(),
+    );
+    for index in 0..52 {
+        let item = call(
+            &small,
+            "member",
+            "read",
+            json!({"method":"GetProjectHistory","page":index}),
+            200,
+        )
+        .await;
+        let result = &item["result"];
+        assert_eq!(result["total"], "52");
+        assert_eq!(result["page_size"], 1);
+        assert_eq!(result["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            result["tasks"][0]["name"],
+            format!("Report {}%", 51 - index)
+        );
+    }
     thread.shutdown().await.unwrap();
 }

@@ -104,9 +104,9 @@ impl Store {
         &mut self,
         call: Call<'_>,
         page: u32,
+        page_size: u32,
         query: &str,
     ) -> Result<HistoryPage> {
-        const SIZE: u32 = 50;
         call.authorize(Role::Member)?;
         let project = call.project;
         let db = self.db.transaction()?;
@@ -128,13 +128,13 @@ impl Store {
             [project, query],
             |r| r.get(0),
         )?;
-        let offset = u64::from(page) * u64::from(SIZE);
+        let offset = u64::from(page) * u64::from(page_size);
         let ids: String = db.query_row(
             &format!(
                 "SELECT json_group_array(task_id) FROM (
                 SELECT t.task_id {filter} ORDER BY t.creation_order DESC LIMIT ?3 OFFSET ?4)"
             ),
-            params![project, query, SIZE, offset],
+            params![project, query, page_size, offset],
             |r| r.get(0),
         )?;
         let mut tasks = status::selected_tasks(&db, project, Some(&ids))?;
@@ -143,7 +143,7 @@ impl Store {
         Ok(HistoryPage {
             graph_version: version,
             page,
-            page_size: SIZE,
+            page_size,
             total,
             tasks,
         })

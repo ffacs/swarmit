@@ -97,8 +97,11 @@ impl Operation {
             Self::GetProjectStatus { .. } => Err(Error::BAD_INPUT),
             Self::GetProjectMetrics {} => session.execute(|s, c| s.project_metrics(c)).await,
             Self::GetProjectHistory { page, query } => {
+                // Budget 1 KiB per row on small Masters. A fixed width for
+                // the session keeps page numbers and search offsets aligned.
+                let size = (session.limit / 1024).clamp(1, 50) as u32;
                 session
-                    .execute(move |s, c| s.project_history(c, page, query.trim()))
+                    .execute(move |s, c| s.project_history(c, page, size, query.trim()))
                     .await
             }
             Self::GetProjectActivity { details } => {
