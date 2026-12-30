@@ -58,6 +58,31 @@ fn json_is_opaque_and_retained_byte_for_byte() {
 }
 
 #[test]
+fn streamed_fingerprints_match_existing_receipts_across_buffer_boundaries() {
+    use sha2::{Digest, Sha256};
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut store = Store::open(file.path()).unwrap();
+    let value = task(format!("  \"{}\"\n", "测试".repeat(8192)).as_bytes());
+    let created = store.add_task(admin("large"), &value).unwrap();
+    drop(store);
+    let db = Connection::open(file.path()).unwrap();
+    let stored: Vec<u8> = db
+        .query_row(
+            "SELECT fingerprint FROM receipts WHERE method='AddTask' AND request_id='large'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        Sha256::digest(serde_json::to_vec(&value).unwrap()).as_slice()
+    );
+    drop(db);
+    let mut store = Store::open(file.path()).unwrap();
+    assert_eq!(store.add_task(admin("large"), &value).unwrap(), created);
+}
+
+#[test]
 fn replay_survives_restart_and_checks_current_permissions_first() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut store = Store::open(file.path()).unwrap();

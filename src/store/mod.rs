@@ -228,6 +228,31 @@ fn utc_millis() -> i64 {
         .as_millis() as i64
 }
 
+// Keep the exact JSON used by older receipts, including decimal byte
+// arrays. Batch Serde's tiny writes without allocating the whole encoding.
+fn fingerprint(input: &impl Serialize) -> Result<[u8; 32]> {
+    use std::io::{self, BufWriter, Write};
+
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = BufWriter::new(HashWriter(Sha256::new()));
+    serde_json::to_writer(&mut writer, input)?;
+    let hash = writer
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?;
+    Ok(hash.0.finalize().into())
+}
+
 impl Store {
     /// Own the database exclusively for the lifetime of its in-memory indexes.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -464,7 +489,7 @@ impl Store {
         apply: impl FnOnce(&Connection, Option<&Schedule>, i64) -> Result<(R, Publish)>,
     ) -> Result<R> {
         call.authorize(required)?;
-        let fingerprint = Sha256::digest(serde_json::to_vec(input)?);
+        let fingerprint = fingerprint(input)?;
         let mut tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

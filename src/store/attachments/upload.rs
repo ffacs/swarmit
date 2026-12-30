@@ -161,7 +161,7 @@ impl PreparedUpload {
     // ties it to a receipt created outside the operation's savepoint.
     fn bind_header(&self, db: &Connection, call: Call<'_>) -> Result<()> {
         if !self.ticket.replay {
-            let hash = Sha256::digest(serde_json::to_vec(&self.ticket.header)?);
+            let hash = fingerprint(&self.ticket.header)?;
             db.execute(
                 "INSERT INTO upload_headers(project_id,caller_id,request_id,fingerprint)
                  VALUES (?1,?2,?3,?4) ON CONFLICT DO NOTHING",
@@ -220,7 +220,7 @@ impl Store {
         // A valid replay remains bounded if the upload limit later changes.
         let replay = prior.is_some();
         if let Some(expected) = prior
-            && expected != Sha256::digest(serde_json::to_vec(&header)?).as_slice()
+            && expected != fingerprint(&header)?.as_slice()
         {
             return Err(Rejection::RequestConflict.into());
         }
