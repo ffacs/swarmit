@@ -6,6 +6,8 @@ package swarmit.v1;
 // All instants are UTC milliseconds since the Unix epoch. Retry a logical
 // operation with its original request_id. New waits and heartbeats need new IDs.
 service MasterService {
+  // List all configured projects accessible to the authenticated caller and their granted roles.
+  rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
   rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
   // Wait until project status satisfies the requested condition or timeout_ms elapses.
   rpc WaitForStatus(WaitForStatusRequest) returns (WaitForStatusResponse);
@@ -14,6 +16,8 @@ service MasterService {
   rpc GetProjectActivity(GetProjectActivityRequest) returns (GetProjectActivityResponse);
   // Member-visible listing of registered project artifacts without storage URIs.
   rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
+  // Administrator-only runtime registration of a new File or empty Git artifact.
+  rpc RegisterArtifact(RegisterArtifactRequest) returns (RegisterArtifactResponse);
   // Administrator-only bounded preview of a File artifact or a file inside a Git artifact.
   rpc ReadArtifactFile(ReadArtifactFileRequest) returns (ReadArtifactFileResponse);
   // Administrator-only unified diff between two Git artifact revisions.
@@ -737,4 +741,33 @@ message DownloadAttachmentRequest {
 
 message AttachmentChunk {
   bytes data = 1;
+}
+
+message ListProjectsRequest {
+  string request_id = 1;
+}
+
+message ProjectAccess {
+  string project_id = 1;
+  repeated string roles = 2;
+}
+
+message ListProjectsResponse {
+  repeated ProjectAccess projects = 1;
+}
+
+message RegisterArtifactRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string artifact_id = 3;
+  ArtifactKind kind = 4;
+  // Optional initial content for a File artifact (max 16 MiB). Omit for an
+  // empty File artifact or when registering an empty Git repository.
+  optional bytes initial_bytes = 5;
+}
+
+message RegisterArtifactResponse {
+  string project_id = 1;
+  ArtifactSummary artifact = 2;
+  bool created = 3;
 }

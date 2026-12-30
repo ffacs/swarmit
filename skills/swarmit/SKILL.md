@@ -15,11 +15,13 @@ You are the user's upstream agent coordinating work through Swarmit. Workers are
 
 | Goal | MCP tool | CLI equivalent |
 | --- | --- | --- |
+| List accessible projects & roles | `swarmit_projects` | `swarmit project list --json` |
 | Live graph status | `swarmit_status` | `swarmit status [--current-only] [--since <cursor>] --json` |
 | Wait for state change / completion | `swarmit_wait` | `swarmit status --wait [--current-only] [--task <id>] --json` |
 | Lifetime metrics | `swarmit_metrics` | `swarmit status --metrics --json` |
 | Slave connectivity & active leases | `swarmit_activity` | `swarmit status --activity [--details] --json` |
 | List project artifacts | `swarmit_artifacts` | `swarmit artifact list --json` |
+| Register a new artifact dynamically | `swarmit_artifact_register` | `swarmit artifact register <id> --kind <file\|git> [--file -] --json` |
 | Read artifact file preview | `swarmit_artifact_read` | `swarmit artifact read <id> [--revision <rev>] [--path <rel>] --json` |
 | Diff Git artifact revisions | `swarmit_artifact_diff` | `swarmit artifact diff <id> [--base <rev>] [--target <rev>] --json` |
 | Add one task | `swarmit_task_add` | `swarmit task add --payload-file - --json` |

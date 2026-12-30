@@ -5,6 +5,7 @@ mod keys;
 mod logging;
 mod login;
 mod master;
+mod project;
 mod slave;
 mod status;
 mod task;
@@ -32,6 +33,9 @@ enum Command {
     Login(login::Login),
     /// Recover local project state and serve the Master.
     Master(master::MasterFile),
+    /// Discover configured projects accessible to the saved login.
+    #[command(subcommand)]
+    Project(project::Command),
     /// Run one enrolled Slave and wait for assignments from the Master until stopped.
     Slave(slave::Slave),
     /// Read live task progress for one project.
@@ -51,6 +55,7 @@ impl Command {
             Self::Status(s) => s.wants_json(),
             Self::Task(t) => t.wants_json(),
             Self::Artifact(a) => a.wants_json(),
+            Self::Project(p) => p.wants_json(),
             Self::Master(_) | Self::Slave(_) | Self::Web(_) => false,
         }
     }
@@ -68,6 +73,9 @@ pub fn run() -> Result<std::process::ExitCode> {
             .block_on(command.run())
             .map(|()| std::process::ExitCode::SUCCESS),
         Command::Master(command) => command.run(),
+        Command::Project(command) => tokio::runtime::Runtime::new()?
+            .block_on(command.run())
+            .map(|()| std::process::ExitCode::SUCCESS),
         Command::Artifact(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
         Command::Web(command) => tokio::runtime::Runtime::new()?
             .block_on(command.run())

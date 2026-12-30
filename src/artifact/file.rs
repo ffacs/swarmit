@@ -22,6 +22,27 @@ impl Shared {
         })
     }
 
+    /// Import raw in-memory bytes as a File artifact seed into shared storage.
+    pub fn import_file_bytes(
+        &self,
+        project: &str,
+        id: &str,
+        bytes: &[u8],
+        cancel: &CancellationToken,
+    ) -> Result<Artifact> {
+        active(cancel)?;
+        let mut tmp = tempfile::tempfile()?;
+        tmp.write_all(bytes)?;
+        tmp.flush()?;
+        let (revision, uri) = self.store_file(project, id, tmp, None, cancel)?;
+        Ok(Artifact {
+            id: id.to_owned(),
+            kind: ArtifactKind::File,
+            revision: Some(revision),
+            uri: Some(uri),
+        })
+    }
+
     /// The Slave opens the selected file inside the isolated workspace.
     /// Returning no change keeps a byte-for-byte identical base unpublished.
     pub fn stage_file(

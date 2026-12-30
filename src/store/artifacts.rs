@@ -64,6 +64,13 @@ pub struct ProjectArtifacts {
     pub artifacts: Vec<ArtifactSummary>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRegistered {
+    pub project_id: String,
+    pub artifact: ArtifactSummary,
+    pub created: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ArtifactLocation {
     pub shared: std::sync::Arc<Shared>,
@@ -181,6 +188,53 @@ impl Store {
         self.maintenance_inputs.remove(project);
         self.schedules.entry(project.to_owned()).or_default();
         Ok(snapshot)
+    }
+
+    pub(crate) fn shared_storage(&self) -> Option<std::sync::Arc<Shared>> {
+        self.shared.clone()
+    }
+
+    /// Administrator-only runtime registration of a new File or empty Git
+    /// artifact. Idempotent by `(project, caller, request_id)`.
+    pub fn register_artifact(
+        &mut self,
+        call: Call<'_>,
+        seed: &Artifact,
+    ) -> Result<ArtifactRegistered> {
+        let project = call.project.to_owned();
+        let artifact = seed.clone();
+        let result = self.write(
+            call,
+            Role::Admin,
+            "RegisterArtifact",
+            seed,
+            move |db, _, _| {
+                validate_sources(&project, std::slice::from_ref(&artifact))?;
+                let exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE project_id=?1 AND artifact_id=?2)",
+                    params![&project, &artifact.id],
+                    |r| r.get(0),
+                )?;
+                if exists {
+                    return Err(Rejection::InvalidArtifact.into());
+                }
+                register(db, &project, std::slice::from_ref(&artifact), false)?;
+                Ok((
+                    ArtifactRegistered {
+                        project_id: project,
+                        artifact: ArtifactSummary {
+                            id: artifact.id,
+                            kind: artifact.kind,
+                            revision: artifact.revision,
+                        },
+                        created: true,
+                    },
+                    |_schedule: &mut Schedule| {},
+                ))
+            },
+        )?;
+        self.maintenance_inputs.remove(call.project);
+        Ok(result)
     }
 }
 

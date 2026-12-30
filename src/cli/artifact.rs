@@ -10,7 +10,10 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use swarmit::{
     artifact::Shared,
-    rpc::{self, GetArtifactDiffRequest, ListArtifactsRequest, ReadArtifactFileRequest},
+    rpc::{
+        self, GetArtifactDiffRequest, ListArtifactsRequest, ReadArtifactFileRequest,
+        RegisterArtifactRequest,
+    },
     store::{Artifact, ArtifactKind, ArtifactSummary, ProjectArtifacts},
 };
 use tokio_util::sync::CancellationToken;
@@ -24,6 +27,23 @@ use super::{
 pub enum Command {
     /// List registered artifacts for one project without exposing storage URIs.
     List(Project),
+    /// Register a new File or empty Git artifact into a running project (admin only).
+    Register {
+        /// New artifact ID within the project.
+        #[arg(value_name = "ARTIFACT_ID")]
+        artifact_id: String,
+        /// Artifact kind: file or git.
+        #[arg(long, value_parser = ["file", "git"])]
+        kind: String,
+        /// Optional initial content file for a File artifact (use - for stdin, max 16 MiB).
+        #[arg(long, value_name = "PATH", conflicts_with = "content")]
+        file: Option<PathBuf>,
+        /// Optional inline UTF-8 initial content for a File artifact.
+        #[arg(long, value_name = "TEXT", conflicts_with = "file")]
+        content: Option<String>,
+        #[command(flatten)]
+        project: Project,
+    },
     /// Read a bounded UTF-8 text preview of a File artifact or a file inside a Git artifact.
     Read {
         /// Registered artifact ID.
@@ -131,9 +151,10 @@ impl Target {
 impl Command {
     pub fn wants_json(&self) -> bool {
         match self {
-            Self::List(project) | Self::Read { project, .. } | Self::Diff { project, .. } => {
-                project.json
-            }
+            Self::List(project)
+            | Self::Register { project, .. }
+            | Self::Read { project, .. }
+            | Self::Diff { project, .. } => project.json,
             Self::ImportFile { .. } | Self::ImportGit { .. } => false,
         }
     }
@@ -142,6 +163,16 @@ impl Command {
         match self {
             Self::List(project) => {
                 list(project).await?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Self::Register {
+                artifact_id,
+                kind,
+                file,
+                content,
+                project,
+            } => {
+                register_artifact(project, artifact_id, kind, file, content).await?;
                 return Ok(ExitCode::SUCCESS);
             }
             Self::Read {
@@ -205,7 +236,7 @@ impl Command {
 
     fn import(self, cancel: &CancellationToken) -> Result<Artifact> {
         Ok(match self {
-            Self::List(_) | Self::Read { .. } | Self::Diff { .. } => {
+            Self::List(_) | Self::Register { .. } | Self::Read { .. } | Self::Diff { .. } => {
                 unreachable!("handled before spawning import")
             }
             Self::ImportFile { target, source } => target
@@ -291,6 +322,77 @@ async fn list(project: Project) -> Result<()> {
                 },
                 machine,
             )
+        },
+    )
+    .await
+}
+
+async fn register_artifact(
+    project: Project,
+    artifact_id: String,
+    kind: String,
+    file: Option<PathBuf>,
+    content: Option<String>,
+) -> Result<()> {
+    let s = project.open()?;
+    let rpc_kind = match kind.as_str() {
+        "file" => rpc::ArtifactKind::File,
+        "git" => rpc::ArtifactKind::Git,
+        _ => bail!("kind must be file or git"),
+    };
+    let initial_bytes = match (file, content) {
+        (Some(path), None) => Some(crate::cli::request_file(&path, "initial content")?),
+        (None, Some(text)) => Some(text.into_bytes()),
+        (None, None) => None,
+        (Some(_), Some(_)) => bail!("specify at most one of --file or --content"),
+    };
+    ensure!(
+        rpc_kind == rpc::ArtifactKind::File || initial_bytes.is_none(),
+        "--file and --content are only supported for --kind file"
+    );
+    let body = RegisterArtifactRequest {
+        project_id: s.project.clone(),
+        request_id: s.request_id.clone(),
+        artifact_id,
+        kind: rpc_kind.into(),
+        initial_bytes,
+    };
+    s.invoke(
+        &body,
+        |mut client, request| async move { client.register_artifact(request).await },
+        |out, reply, machine| {
+            let summary = reply
+                .artifact
+                .context("missing artifact summary in register response")?;
+            let kind_str = match rpc::ArtifactKind::try_from(summary.kind)? {
+                rpc::ArtifactKind::File => "file",
+                rpc::ArtifactKind::Git => "git",
+                rpc::ArtifactKind::Unspecified => bail!("missing artifact kind"),
+            };
+            if machine {
+                return json(
+                    out,
+                    serde_json::json!({
+                        "project_id": reply.project_id,
+                        "created": reply.created,
+                        "artifact": {
+                            "id": summary.id,
+                            "kind": kind_str,
+                            "revision": summary.revision,
+                        },
+                    }),
+                );
+            }
+            let rev = summary.revision.as_deref().unwrap_or("unpublished");
+            writeln!(
+                out,
+                "Registered {} ({})  {}  {}",
+                text(&summary.id),
+                kind_str,
+                text(&reply.project_id),
+                text(rev)
+            )?;
+            Ok(())
         },
     )
     .await

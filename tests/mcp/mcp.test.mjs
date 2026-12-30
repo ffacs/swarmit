@@ -242,11 +242,12 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
   const all = listTools({ readOnly: false });
   const ro = listTools({ readOnly: true });
   assert.equal(all.length, TOOL_DEFINITIONS.length);
-  assert.equal(all.length, 23);
-  assert.equal(ro.length, 14);
+  assert.equal(all.length, 25);
+  assert.equal(ro.length, 15);
   assert.deepEqual(
     ro.map((t) => t.name),
     [
+      "swarmit_projects",
       "swarmit_status",
       "swarmit_wait",
       "swarmit_metrics",
@@ -331,7 +332,7 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
 
     // 2. List tools
     const listed = await client.request(4, "tools/list");
-    assert.equal(listed.result.tools.length, 23);
+    assert.equal(listed.result.tools.length, 25);
 
     // 3. Status & metrics
     const statusRes = await client.request(5, "tools/call", {
@@ -674,6 +675,35 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     ]);
     assert.deepEqual(artDiffOut.argv.slice(-2), ["--", "repo"]);
 
+    const projectsOut = JSON.parse(
+      (await client.request("15g", "tools/call", {
+        name: "swarmit_projects",
+        arguments: {},
+      })).result.content[0].text,
+    );
+    assert.deepEqual(projectsOut.argv.slice(0, 2), ["project", "list"]);
+
+    const artRegOut = JSON.parse(
+      (await client.request("15h", "tools/call", {
+        name: "swarmit_artifact_register",
+        arguments: {
+          artifact_id: "spec",
+          kind: "file",
+          content: "hello spec\n",
+        },
+      })).result.content[0].text,
+    );
+    assert.deepEqual(artRegOut.argv.slice(0, 6), [
+      "artifact",
+      "register",
+      "--kind",
+      "file",
+      "--file",
+      "-",
+    ]);
+    assert.equal(artRegOut.stdin_raw, "hello spec\n");
+    assert.deepEqual(artRegOut.argv.slice(-2), ["--", "spec"]);
+
     // 10. task_download confined inside --download-root
     const dlOk = JSON.parse(
       (await client.request(16, "tools/call", {
@@ -771,7 +801,7 @@ test("MCP server reports missing CLI as isError and honors --read-only over stdi
   });
   try {
     const listed = await client.request(1, "tools/list");
-    assert.equal(listed.result.tools.length, 14);
+    assert.equal(listed.result.tools.length, 15);
 
     const denied = await client.request(2, "tools/call", {
       name: "swarmit_task_delete",

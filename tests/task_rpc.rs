@@ -765,3 +765,143 @@ async fn artifact_read_and_diff_enforce_admin_role_and_inspect_file_and_git_revi
 
     owner.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn list_projects_and_register_artifact_work_dynamically_with_rbac_and_idempotency() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = Shared::open(dir.path()).unwrap();
+    let shared_for_store = shared.clone();
+
+    let (server, _, _, owner) = setup(move || {
+        let mut store = Store::open(":memory:")?;
+        store.enable_shared(shared_for_store)?;
+        store.configure_project("survey", &[])?;
+        Ok(store)
+    })
+    .await;
+
+    // ListProjects returns each caller's granted projects and roles.
+    let owner_projects = server
+        .list_projects(request(
+            "owner",
+            ListProjectsRequest {
+                request_id: "lp-owner".into(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(owner_projects.projects.len(), 1);
+    assert_eq!(owner_projects.projects[0].project_id, "survey");
+    assert_eq!(owner_projects.projects[0].roles, vec!["admin", "member"]);
+
+    let worker_projects = server
+        .list_projects(request(
+            "worker",
+            ListProjectsRequest {
+                request_id: "lp-worker".into(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(worker_projects.projects.len(), 1);
+    assert_eq!(worker_projects.projects[0].roles, vec!["slave"]);
+
+    // Non-admin cannot register artifacts.
+    assert_eq!(
+        server
+            .register_artifact(request(
+                "member",
+                RegisterArtifactRequest {
+                    project_id: "survey".into(),
+                    request_id: "reg-deny".into(),
+                    artifact_id: "spec".into(),
+                    kind: ArtifactKind::File.into(),
+                    initial_bytes: None,
+                },
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    // Register a File artifact with initial content, replay idempotently, and read it back.
+    let reg_req = RegisterArtifactRequest {
+        project_id: "survey".into(),
+        request_id: "reg-spec".into(),
+        artifact_id: "spec".into(),
+        kind: ArtifactKind::File.into(),
+        initial_bytes: Some(b"dynamic content\n".to_vec()),
+    };
+    let first = server
+        .register_artifact(request("owner", reg_req.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(first.created);
+    let summary = first.artifact.as_ref().unwrap();
+    assert_eq!(summary.id, "spec");
+    assert!(summary.revision.is_some());
+
+    let replay = server
+        .register_artifact(request("owner", reg_req))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(replay, first);
+
+    let preview = server
+        .read_artifact_file(request(
+            "owner",
+            ReadArtifactFileRequest {
+                project_id: "survey".into(),
+                request_id: "read-spec".into(),
+                artifact_id: "spec".into(),
+                revision: None,
+                path: None,
+                max_bytes: None,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(preview.content.as_deref(), Some("dynamic content\n"));
+
+    // Register an empty Git artifact and verify duplicate ID with new request_id is rejected.
+    let git_reg = server
+        .register_artifact(request(
+            "owner",
+            RegisterArtifactRequest {
+                project_id: "survey".into(),
+                request_id: "reg-git".into(),
+                artifact_id: "scratch-repo".into(),
+                kind: ArtifactKind::Git.into(),
+                initial_bytes: None,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(git_reg.created);
+    assert_eq!(git_reg.artifact.as_ref().unwrap().id, "scratch-repo");
+    assert!(git_reg.artifact.as_ref().unwrap().revision.is_none());
+
+    let dup = server
+        .register_artifact(request(
+            "owner",
+            RegisterArtifactRequest {
+                project_id: "survey".into(),
+                request_id: "reg-dup".into(),
+                artifact_id: "spec".into(),
+                kind: ArtifactKind::File.into(),
+                initial_bytes: None,
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(rejection(&dup).unwrap().code, "INVALID_ARTIFACT");
+
+    owner.shutdown().await.unwrap();
+}

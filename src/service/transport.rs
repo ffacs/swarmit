@@ -152,6 +152,13 @@ impl Master {
 
 #[tonic::async_trait]
 impl MasterService for Master {
+    async fn list_projects(
+        &self,
+        request: Request<rpc::ListProjectsRequest>,
+    ) -> Result<Response<rpc::ListProjectsResponse>, Status> {
+        Master::list_projects(self, request).await
+    }
+
     async fn get_project_status(
         &self,
         request: Request<rpc::GetProjectStatusRequest>,
@@ -185,6 +192,13 @@ impl MasterService for Master {
         request: Request<rpc::ListArtifactsRequest>,
     ) -> Result<Response<rpc::ListArtifactsResponse>, Status> {
         Master::list_artifacts(self, request).await
+    }
+
+    async fn register_artifact(
+        &self,
+        request: Request<rpc::RegisterArtifactRequest>,
+    ) -> Result<Response<rpc::RegisterArtifactResponse>, Status> {
+        Master::register_artifact(self, request).await
     }
 
     async fn read_artifact_file(

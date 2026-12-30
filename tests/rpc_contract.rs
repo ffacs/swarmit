@@ -24,11 +24,13 @@ fn contract_has_every_operation_and_only_four_streams_with_no_caller_claims() {
         .find(|s| s.name() == "MasterService")
         .unwrap();
     let names = [
+        "ListProjects",
         "GetProjectStatus",
         "WaitForStatus",
         "GetProjectMetrics",
         "GetProjectActivity",
         "ListArtifacts",
+        "RegisterArtifact",
         "ReadArtifactFile",
         "GetArtifactDiff",
         "GetTask",
@@ -98,7 +100,11 @@ fn contract_has_every_operation_and_only_four_streams_with_no_caller_claims() {
             .find(|m| m.name() == identity)
             .unwrap();
         let fields = request.field.iter().map(|f| f.name()).collect::<Vec<_>>();
-        assert!(fields.contains(&"project_id") && fields.contains(&"request_id"));
+        if name == "ListProjects" {
+            assert!(fields.contains(&"request_id"));
+        } else {
+            assert!(fields.contains(&"project_id") && fields.contains(&"request_id"));
+        }
         assert!(!fields.contains(&"role") && !fields.contains(&"caller_id"));
     }
 }

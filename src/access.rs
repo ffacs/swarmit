@@ -163,6 +163,36 @@ impl Authority {
         self.changes.subscribe()
     }
 
+    /// List all configured projects accessible to `credential` along with their granted roles.
+    pub fn projects_for(
+        &self,
+        credential: &Credential,
+    ) -> Result<Vec<(String, Vec<&'static str>)>, AccessError> {
+        let users = self.users.read().map_err(|_| AccessError::Forbidden)?;
+        let principal = users.get(credential).ok_or(AccessError::Unauthenticated)?;
+        let mut projects: Vec<(String, Vec<&'static str>)> = match &principal.roles {
+            None => self
+                .projects
+                .iter()
+                .map(|p| (p.clone(), vec!["admin", "member", "slave"]))
+                .collect(),
+            Some(map) => map
+                .iter()
+                .filter(|(p, _)| self.projects.contains(*p))
+                .map(|(p, role)| {
+                    let roles = match role {
+                        Role::Admin => vec!["admin", "member"],
+                        Role::Member => vec!["member"],
+                        Role::Slave => vec!["slave"],
+                    };
+                    (p.clone(), roles)
+                })
+                .collect(),
+        };
+        projects.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(projects)
+    }
+
     /// Embedded services can restrict the projects and roles of individual
     /// SSH fingerprints. The standalone Master uses plain authorized_keys.
     pub fn new(

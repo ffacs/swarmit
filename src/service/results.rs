@@ -4,6 +4,133 @@ use std::collections::HashSet;
 use super::*;
 
 impl Master {
+    pub async fn list_projects(
+        &self,
+        request: Request<rpc::ListProjectsRequest>,
+    ) -> Result<Response<rpc::ListProjectsResponse>, Status> {
+        let key = credential(&request)?;
+        let body = request.into_inner();
+        if body.request_id.trim().is_empty() {
+            return Err(Status::invalid_argument("missing request ID"));
+        }
+        let projects = self
+            .gateway
+            .authority
+            .projects_for(&key)?
+            .into_iter()
+            .map(|(project_id, roles)| rpc::ProjectAccess {
+                project_id,
+                roles: roles.into_iter().map(str::to_owned).collect(),
+            })
+            .collect();
+        Ok(Response::new(rpc::ListProjectsResponse { projects }))
+    }
+
+    pub async fn register_artifact(
+        &self,
+        request: Request<rpc::RegisterArtifactRequest>,
+    ) -> Result<Response<rpc::RegisterArtifactResponse>, Status> {
+        const MAX_INLINE_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+        let (auth, body) =
+            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        let artifact_id = body.artifact_id.clone();
+        if artifact_id.trim().is_empty() || artifact_id.contains('\0') {
+            return Err(Status::invalid_argument("invalid artifact_id"));
+        }
+        let kind = match rpc::ArtifactKind::try_from(body.kind) {
+            Ok(rpc::ArtifactKind::File) => store::ArtifactKind::File,
+            Ok(rpc::ArtifactKind::Git) => store::ArtifactKind::Git,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "artifact kind must be FILE or GIT",
+                ));
+            }
+        };
+        if let Some(bytes) = &body.initial_bytes {
+            if kind != store::ArtifactKind::File {
+                return Err(Status::invalid_argument(
+                    "initial_bytes is only supported for FILE artifacts",
+                ));
+            }
+            if bytes.len() > MAX_INLINE_ARTIFACT_BYTES {
+                return Err(Status::invalid_argument(format!(
+                    "initial_bytes exceeds {MAX_INLINE_ARTIFACT_BYTES} byte limit"
+                )));
+            }
+        }
+        let shared = auth.execute(|s, _| Ok(s.shared_storage())).await?;
+        let seed = match (kind, body.initial_bytes) {
+            (store::ArtifactKind::File, None) => store::Artifact {
+                id: artifact_id,
+                kind,
+                revision: None,
+                uri: None,
+            },
+            (store::ArtifactKind::File, Some(bytes)) => {
+                let shared = shared.ok_or_else(|| {
+                    Status::failed_precondition(
+                        "shared storage must be configured to import initial_bytes",
+                    )
+                })?;
+                let slot = self
+                    .uploads
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Status::unavailable("artifact registration busy"))?;
+                let project = body.project_id.clone();
+                let id = artifact_id.clone();
+                let cancel = self.shutdown.child_token();
+                tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    shared.import_file_bytes(&project, &id, &bytes, &cancel)
+                })
+                .await
+                .map_err(|_| Status::unavailable("artifact import interrupted"))?
+                .map_err(map_artifact_inspect_error)?
+            }
+            (store::ArtifactKind::Git, None) => {
+                let shared = shared.ok_or_else(|| {
+                    Status::failed_precondition(
+                        "shared storage must be configured to register Git artifacts",
+                    )
+                })?;
+                let slot = self
+                    .uploads
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Status::unavailable("artifact registration busy"))?;
+                let project = body.project_id.clone();
+                let id = artifact_id.clone();
+                let cancel = self.shutdown.child_token();
+                tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    shared.import_git(&project, &id, None, &cancel)
+                })
+                .await
+                .map_err(|_| Status::unavailable("artifact import interrupted"))?
+                .map_err(map_artifact_inspect_error)?
+            }
+            (store::ArtifactKind::Git, Some(_)) => unreachable!(),
+        };
+        let registered = auth
+            .execute(move |s, c| s.register_artifact(c, &seed))
+            .await?;
+        auth.check()?;
+        Ok(Response::new(rpc::RegisterArtifactResponse {
+            project_id: registered.project_id,
+            artifact: Some(rpc::ArtifactSummary {
+                id: registered.artifact.id,
+                kind: match registered.artifact.kind {
+                    store::ArtifactKind::File => rpc::ArtifactKind::File,
+                    store::ArtifactKind::Git => rpc::ArtifactKind::Git,
+                }
+                .into(),
+                revision: registered.artifact.revision,
+            }),
+            created: registered.created,
+        }))
+    }
+
     pub async fn get_task_result(
         &self,
         request: Request<rpc::GetTaskResultRequest>,

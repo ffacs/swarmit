@@ -27,6 +27,7 @@ outputs and attachments from a Swarmit Master.
 
 | Tool | Swarmit CLI equivalent |
 | --- | --- |
+| `swarmit_projects` | `swarmit project list --json` |
 | `swarmit_status` | `swarmit status [--current-only] [--since <cursor>] --json` |
 | `swarmit_wait` | `swarmit status --wait ... --json` |
 | `swarmit_metrics` | `swarmit status --metrics --json` |
@@ -54,6 +55,7 @@ outputs and attachments from a Swarmit Master.
 | `swarmit_task_retry` | `swarmit task retry <id> --expected-node-version <n> [--extra-attempts <n>] [--hint <text>] --json` |
 | `swarmit_task_update` | `swarmit task update <id> --expected-node-version <n> [...] --json` |
 | `swarmit_task_delete` | `swarmit task delete <id> --json` |
+| `swarmit_artifact_register` | `swarmit artifact register <id> --kind <file\|git> [--file -] --json` |
 | `swarmit_task_download` | `swarmit task download <id> --output <dir> --json` |
 
 For `swarmit_task_add`, `swarmit_task_add_batch`, `swarmit_task_patch_rebuild`,

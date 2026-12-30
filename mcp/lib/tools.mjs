@@ -333,6 +333,25 @@ const REQUEST_ID_PROP = {
 
 export const TOOL_DEFINITIONS = [
   {
+    name: "swarmit_projects",
+    readOnly: true,
+    description:
+      "List all configured Swarmit projects accessible to the authenticated SSH identity along with the caller's granted roles per project.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
     name: "swarmit_status",
     readOnly: true,
     description:
@@ -537,6 +556,39 @@ export const TOOL_DEFINITIONS = [
           minimum: 1,
           maximum: 1048576,
           description: "Maximum UTF-8 bytes of unified diff text to return (default 131072, max 1048576).",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_artifact_register",
+    readOnly: false,
+    description:
+      "Dynamically register a new File artifact (empty or initialized with UTF-8 content) or an empty Git repository artifact in the running project without restarting the Master (requires admin role).",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["artifact_id", "kind"],
+      properties: {
+        artifact_id: {
+          type: "string",
+          description: "Unique artifact ID within the project.",
+        },
+        kind: {
+          type: "string",
+          enum: ["file", "git"],
+          description: "Artifact kind: 'file' or 'git'.",
+        },
+        content: {
+          type: "string",
+          description: "Optional initial UTF-8 text content for a 'file' artifact (omit for empty file or 'git').",
         },
         request_id: REQUEST_ID_PROP,
       },
@@ -1197,6 +1249,9 @@ export function buildCliInvocation(toolName, rawArgs, config) {
   const common = buildCommonFlags(config, project, requestId);
 
   switch (toolName) {
+    case "swarmit_projects":
+      return { argv: ["project", "list", ...common], stdin: undefined };
+
     case "swarmit_status": {
       const argv = ["status"];
       if (args.current_only !== undefined) {
@@ -1332,6 +1387,28 @@ export function buildCliInvocation(toolName, rawArgs, config) {
       }
       argv.push(...common, "--", artifactId);
       return { argv, stdin: undefined };
+    }
+
+    case "swarmit_artifact_register": {
+      const artifactId = assertNonBlankString(args.artifact_id, "artifact_id");
+      const kind = assertNonBlankString(args.kind, "kind");
+      if (kind !== "file" && kind !== "git") {
+        throw new ValidationError("kind must be 'file' or 'git'");
+      }
+      const argv = ["artifact", "register", "--kind", kind];
+      let stdin;
+      if (args.content !== undefined) {
+        if (typeof args.content !== "string") {
+          throw new ValidationError("content must be a string");
+        }
+        if (kind !== "file") {
+          throw new ValidationError("content is only supported when kind is 'file'");
+        }
+        argv.push("--file", "-");
+        stdin = args.content;
+      }
+      argv.push(...common, "--", artifactId);
+      return { argv, stdin };
     }
 
     case "swarmit_task_show": {
