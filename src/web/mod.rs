@@ -8,8 +8,8 @@ use axum::{
     extract::{Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware,
-    response::{IntoResponse, Response},
-    routing::post,
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -49,7 +49,32 @@ pub fn router_with_shutdown(
     limit: ResponseLimit,
     stop: CancellationToken,
 ) -> Router {
+    let page = (
+        [(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        )],
+        Html(include_str!("../../web/index.html")),
+    );
+    let style = (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../../web/style.css"),
+    );
+    let script = |body: &'static str| {
+        get((
+            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+            body,
+        ))
+    };
     Router::new()
+        .route("/", get(page))
+        .route("/style.css", get(style))
+        .route("/app.mjs", script(include_str!("../../web/app.mjs")))
+        .route(
+            "/project.mjs",
+            script(include_str!("../../web/project.mjs")),
+        )
+        .route("/api.mjs", script(include_str!("../../web/api.mjs")))
         .route("/api", post(dispatch))
         .layer(middleware::map_response(no_cache))
         .with_state(Api {

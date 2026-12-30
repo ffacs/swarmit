@@ -30,7 +30,9 @@ swarmit task add --project survey --json \
   --payload '"Write a short brief using the counts and approved quotes. Cite each source ID."'
 ```
 
-The Master schedules these tasks directly. Use `swarmit status --project survey` to follow progress. The proposed [Web UI](DESIGN.md#16-web-ui) might show the following when a Worker asks for help.
+The Master schedules these tasks directly. By default, it serves a read-only dashboard at [http://127.0.0.1:7330](http://127.0.0.1:7330). Enter the project ID (`survey`) and your access token. The dashboard refreshes automatically. Project members can inspect dependencies, see what blocks each task and review the history of deleted and replaced tasks.
+
+You can also run `swarmit status --project survey`. This example summarizes the project when a Worker asks for help, using short names for the task IDs.
 
 ```text
 survey / Tasks                         1 of 4 done
@@ -56,19 +58,14 @@ Suppose the survey export leaves out which responses are cleared for quotation. 
 
 For temporary errors, the Master retries automatically. If those attempts run out, the task appears on the same list.
 
-A project administrator can open **Needs attention**, select `pick` and [reply and retry](DESIGN.md#42-human-intervention). The CLI supports the same action. Set `SWARMIT_TOKEN_FILE` to the path of an enrolled administrator's token file or pass `--token-file PATH` to each command. The default Master URL is `http://127.0.0.1:7331`. Set `SWARMIT_MASTER` to the HTTPS URL for a remote Master.
+Select the failed task to see which tasks it blocks. Project administrators can also see the failure reason and the Worker's question. Choose **复制问题信息** to copy these details, the task ID, its version and the relevant dependencies. Paste them into your conversation with your own agent. For example, you might tell it that only `r42` and `r57` from export `r1` are approved for quotation.
 
-```text
-$ swarmit task failures --project survey
-pick  version 3  blocks writer
-  Which source IDs from export r1 may I quote in the brief?
+If you agree to revise the task, your agent can use an administrator token to replace it. Only `PENDING` or `FAILED` tasks with no active successors can be deleted. Suppose you reviewed version 3 of `pick`.
 
-$ swarmit task retry pick --project survey --expected-node-version 3 \
-    --guidance "For export r1, quote only r42 and r57."
-pick  version 4  PENDING
-```
+1. Your agent uses `swarmit task delete` to remove the waiting `writer` first. It can then delete `pick`, passing the required `--expected-node-version 3` for the failed task.
+2. It uses `swarmit task add` to create a new quote selection task that depends on `prepare` and includes the approved IDs. It then recreates `writer` with `count` and the new task ID as prerequisites.
 
-The version ties the answer to the failure the administrator reviewed. A fresh Worker receives the guidance alongside the original task and inputs. The writer gets the selected quotes only after the Worker delivers them successfully.
+Administrators can also inspect failures with `swarmit task failures` and [retry an existing task](DESIGN.md#42-human-intervention) with `swarmit task retry`. The CLI connects to `http://127.0.0.1:7331` by default. Set `SWARMIT_MASTER` to the HTTPS URL for a remote Master.
 
 ## What a task looks like
 

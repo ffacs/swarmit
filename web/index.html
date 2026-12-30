@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Swarmit · 项目看板</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="mark" viewBox="0 0 32 32">
+      <path fill="currentColor" d="M16 1 29 8.5 16 16 3 8.5zM3 12l11 6.4V31L3 24.5zM29 12v12.5L18 31V18.4z"/>
+    </symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24">
+      <path d="M20 4v6h-6M4 20v-6h6M4.5 9a8 8 0 0 1 14-2l1.5 3M4 14l1.5 3a8 8 0 0 0 14-2"/>
+    </symbol>
+    <symbol id="exit" viewBox="0 0 24 24"><path d="M10 4H4v16h6m0-8h11m-5-5 5 5-5 5"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24">
+      <rect x="8" y="8" width="12" height="13" rx="2"/><path d="M4 16V5a2 2 0 0 1 2-2h9"/>
+    </symbol>
+  </svg>
+  <main id="login">
+    <div class="welcome">
+      <section class="cover">
+        <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Swarmit</div>
+        <svg class="graph" viewBox="0 0 360 174" fill="none" aria-hidden="true">
+          <g stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M44 87h26c39 0 20-56 63-56h91c45 0 24 56 67 56h24"/>
+            <path d="M44 87h26c39 0 20 56 63 56h91c45 0 24-56 67-56h24" stroke-dasharray="5 6" opacity=".55"/>
+            <path d="M155 31c52 0 2 112 65 112" opacity=".4"/>
+          </g>
+          <g fill="currentColor">
+            <circle cx="44" cy="87" r="16"/><circle cx="136" cy="31" r="16"/>
+            <circle cx="224" cy="31" r="30" opacity=".13"/>
+          </g>
+          <g stroke="#123e40" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+            <path d="m37 87 5 5 9-10m78-51 5 5 9-10"/>
+          </g>
+          <g stroke="currentColor" stroke-width="2" fill="#123e40">
+            <circle cx="224" cy="31" r="18"/>
+            <circle cx="224" cy="31" r="6" fill="currentColor"/>
+            <circle cx="136" cy="143" r="13"/><circle cx="224" cy="143" r="13"/>
+            <circle cx="316" cy="87" r="13"/>
+          </g>
+        </svg>
+        <div>
+          <h1>项目看板</h1>
+          <p>跟踪任务进度，查看依赖关系与失败原因。</p>
+        </div>
+      </section>
+      <form id="connect" autocomplete="off">
+        <h2>连接项目</h2>
+        <label for="project">项目 ID</label>
+        <input id="project" required spellcheck="false" autocapitalize="off" placeholder="输入项目 ID" autofocus>
+        <label for="token">访问令牌</label>
+        <input id="token" type="password" required autocomplete="off" placeholder="输入访问令牌">
+        <p class="note">令牌仅用于本次连接，刷新页面后需重新输入。</p>
+        <p id="login-error" role="alert"></p>
+        <button class="primary" id="open">打开看板 <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></button>
+        <noscript>请启用 JavaScript 以查看项目。</noscript>
+      </form>
+    </div>
+  </main>
+  <div id="workspace"></div>
+  <template id="dashboard">
+    <header>
+      <div class="wrap bar">
+        <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Swarmit</div>
+        <span class="bar-title">项目看板</span>
+        <span id="caller"></span><span id="role"></span>
+        <button id="disconnect"><svg class="icon" aria-hidden="true"><use href="#exit"/></svg>退出</button>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="heading">
+        <div class="project"><h1 id="name"></h1><span id="completion"></span></div>
+        <div class="sync">
+          <span id="updated"></span>
+          <button id="reload"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg>刷新</button>
+        </div>
+      </div>
+      <p id="stale" role="alert"></p>
+      <section class="summary panel" aria-label="任务统计">
+        <div class="progress">
+          <div>完成进度 <span><strong id="done"></strong> / <span id="total"></span></span></div>
+          <progress id="progress" aria-label="当前任务完成进度"></progress>
+        </div>
+        <div><span class="label running">运行中</span><strong id="running"></strong></div>
+        <div><span class="label ready">已就绪</span><strong id="ready"></strong></div>
+        <div><span class="label waiting">等待依赖</span><strong id="waiting"></strong></div>
+        <div><span class="label failed">失败</span><strong id="failed"></strong></div>
+      </section>
+      <div class="columns">
+        <section class="panel tasks" id="tasks" aria-label="项目任务">
+          <div class="toolbar">
+            <button id="current" aria-pressed="true">当前任务</button>
+            <button id="history" aria-pressed="false">历史记录</button>
+            <select id="filter" aria-label="按任务状态筛选">
+              <option value="">全部状态</option>
+              <option value="FAILED">失败</option>
+              <option value="RUNNING">运行中</option>
+              <option value="READY">已就绪</option>
+              <option value="WAITING">等待依赖</option>
+              <option value="DONE">已完成</option>
+            </select>
+          </div>
+          <div class="row labels" aria-hidden="true"><span>任务 ID</span><span>状态</span><span>前置任务</span></div>
+          <div id="rows"></div>
+        </section>
+        <section class="panel info" id="info" aria-label="任务详情" tabindex="-1">
+          <div class="info-title"><h2>任务详情</h2><button id="back">返回列表</button></div>
+          <div id="detail"></div>
+        </section>
+      </div>
+    </main>
+  </template>
+  <template id="share">
+    <button class="primary" id="copy-issue">
+      <svg class="icon" aria-hidden="true"><use href="#copy"/></svg>
+      复制问题信息
+    </button>
+    <p id="copy-note" class="note" role="status">将信息发给你的 Agent，讨论如何调整任务节点。</p>
+  </template>
+</body>
+</html>
