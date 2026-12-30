@@ -240,6 +240,18 @@ When the Master [replaces the original task](DESIGN.md#24-replacing-a-claimed-ta
 
 The Worker and Maintainer are stateless. The Master supplies each invocation with the context it needs, so a different machine can take over a retry or pick up a subtask.
 
+## Run the checks
+
+[CI](.github/workflows/ci.yml) uses Rust 1.95.0 with Clippy and rustfmt, Node.js 22 and the build prerequisites above. The Rust suite includes a 10,001-task export, atomic rebuild and restart, plus a dashboard check for incremental responses under a 1 KiB limit.
+
+```sh
+cargo fmt --all -- --check
+node --check web/app.mjs
+node --test tests/web/*.test.mjs
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
 ## Design guide
 
 The proposed first release packages the Master, Slave and CLI in a single native `swarmit` binary written in [Rust](https://www.rust-lang.org/). The [technology stack](DESIGN.md#11-technology-stack) uses Tokio for asynchronous I/O, gRPC and Protobuf for communication, SQLite for durable state and an in-memory DAG for scheduling.
