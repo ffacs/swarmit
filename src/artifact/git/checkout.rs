@@ -13,12 +13,29 @@ impl Shared {
         attempt: &Path,
         cancel: &CancellationToken,
     ) -> Result<tempfile::TempDir> {
+        self.checkout_git_with_metadata(project, pin, scope, attempt, false, cancel)
+    }
+
+    /// Like `checkout_git`, optionally initializing a lightweight single-commit
+    /// local `.git` repository containing ONLY the already-exported readable
+    /// files so Coding Agents can run `git status` and `git diff` without
+    /// exposing hidden files or commit history.
+    pub fn checkout_git_with_metadata(
+        &self,
+        project: &str,
+        pin: &PinnedArtifact,
+        scope: &[Grant],
+        attempt: &Path,
+        include_git_metadata: bool,
+        cancel: &CancellationToken,
+    ) -> Result<tempfile::TempDir> {
         active(cancel)?;
         let (repo, base) = self.git_base(project, pin, scope)?;
         let workspace = tempfile::Builder::new()
             .prefix("repo-")
             .tempdir_in(attempt)?;
         let mut directories = HashSet::new();
+        let mut exported_paths = Vec::new();
         if let Some(base) = base
             && scope
                 .iter()
@@ -36,9 +53,15 @@ impl Shared {
                     }
                 }
                 let writable = allows(scope, &pin.id, Access::Write, Some(&path));
-                let file = workspace.path().join(path);
+                let file = workspace.path().join(&path);
                 export(&repo, entry, &file, writable, cancel)?;
+                if include_git_metadata {
+                    exported_paths.push(path);
+                }
             }
+        }
+        if include_git_metadata {
+            init_synthetic_git(workspace.path(), &exported_paths, cancel)?;
         }
         active(cancel)?;
         Ok(workspace)
@@ -109,5 +132,30 @@ fn export(
         mode.set_readonly(true);
     }
     out.set_permissions(mode)?;
+    Ok(())
+}
+
+fn init_synthetic_git(
+    worktree: &Path,
+    exported_paths: &[String],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    active(cancel)?;
+    let mut opts = RepositoryInitOptions::new();
+    opts.bare(false)
+        .external_template(false)
+        .no_reinit(true)
+        .initial_head("main")?;
+    let local = Repository::init_opts(worktree, &opts)?;
+    let mut index = local.index()?;
+    for path in exported_paths {
+        active(cancel)?;
+        index.add_path(Path::new(path))?;
+    }
+    index.write()?;
+    let tree_id = index.write_tree()?;
+    let tree = local.find_tree(tree_id)?;
+    let sig = git2::Signature::now("Swarmit", "worker@swarmit.invalid")?;
+    local.commit(Some("HEAD"), &sig, &sig, "Swarmit scoped base", &tree, &[])?;
     Ok(())
 }

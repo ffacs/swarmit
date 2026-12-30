@@ -468,6 +468,81 @@ export const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "swarmit_artifact_read",
+    readOnly: true,
+    description:
+      "Read a bounded UTF-8 text preview of a File artifact or a specific relative file path inside a Git artifact directly from Master without needing local shared-storage access (requires admin role).",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["artifact_id"],
+      properties: {
+        artifact_id: { type: "string", description: "Registered artifact ID." },
+        revision: {
+          type: "string",
+          description: "Optional revision to read (defaults to the artifact's current head).",
+        },
+        path: {
+          type: "string",
+          description: "Relative file path inside a Git artifact (omit for File artifacts).",
+        },
+        max_bytes: {
+          type: "integer",
+          minimum: 1,
+          maximum: 1048576,
+          description: "Maximum UTF-8 bytes to return (default 65536, max 1048576).",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_artifact_diff",
+    readOnly: true,
+    description:
+      "Inspect a bounded unified diff and list of changed paths between two revisions of a Git artifact directly from Master (requires admin role).",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["artifact_id"],
+      properties: {
+        artifact_id: { type: "string", description: "Registered Git artifact ID." },
+        base_revision: {
+          type: "string",
+          description: "Optional base revision (omit to diff from an empty tree).",
+        },
+        target_revision: {
+          type: "string",
+          description: "Optional target revision (defaults to the artifact's current head).",
+        },
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional relative path prefixes to restrict the diff.",
+        },
+        max_bytes: {
+          type: "integer",
+          minimum: 1,
+          maximum: 1048576,
+          description: "Maximum UTF-8 bytes of unified diff text to return (default 131072, max 1048576).",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
     name: "swarmit_task_show",
     readOnly: true,
     description:
@@ -1203,6 +1278,61 @@ export function buildCliInvocation(toolName, rawArgs, config) {
 
     case "swarmit_artifacts":
       return { argv: ["artifact", "list", ...common], stdin: undefined };
+
+    case "swarmit_artifact_read": {
+      const artifactId = assertNonBlankString(args.artifact_id, "artifact_id");
+      const argv = ["artifact", "read"];
+      const revision = optionalNonBlankString(args.revision, "revision");
+      if (revision !== undefined) {
+        argv.push("--revision", revision);
+      }
+      const filePath = optionalNonBlankString(args.path, "path");
+      if (filePath !== undefined) {
+        argv.push("--path", filePath);
+      }
+      if (args.max_bytes !== undefined) {
+        if (
+          typeof args.max_bytes !== "number" ||
+          !Number.isSafeInteger(args.max_bytes) ||
+          args.max_bytes < 1 ||
+          args.max_bytes > 1_048_576
+        ) {
+          throw new ValidationError("max_bytes must be an integer between 1 and 1048576");
+        }
+        argv.push("--max-bytes", String(args.max_bytes));
+      }
+      argv.push(...common, "--", artifactId);
+      return { argv, stdin: undefined };
+    }
+
+    case "swarmit_artifact_diff": {
+      const artifactId = assertNonBlankString(args.artifact_id, "artifact_id");
+      const argv = ["artifact", "diff"];
+      const base = optionalNonBlankString(args.base_revision, "base_revision");
+      if (base !== undefined) {
+        argv.push("--base", base);
+      }
+      const target = optionalNonBlankString(args.target_revision, "target_revision");
+      if (target !== undefined) {
+        argv.push("--target", target);
+      }
+      for (const prefix of optionalStringArray(args.paths, "paths")) {
+        argv.push("--path", prefix);
+      }
+      if (args.max_bytes !== undefined) {
+        if (
+          typeof args.max_bytes !== "number" ||
+          !Number.isSafeInteger(args.max_bytes) ||
+          args.max_bytes < 1 ||
+          args.max_bytes > 1_048_576
+        ) {
+          throw new ValidationError("max_bytes must be an integer between 1 and 1048576");
+        }
+        argv.push("--max-bytes", String(args.max_bytes));
+      }
+      argv.push(...common, "--", artifactId);
+      return { argv, stdin: undefined };
+    }
 
     case "swarmit_task_show": {
       const taskId = assertNonBlankString(args.task_id, "task_id");

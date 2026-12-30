@@ -1,7 +1,7 @@
 //! Run one stateless Worker through result preparation. Delivery is a
 //! separate operation: retries must reuse the submission, never rerun a
 //! process merely because the Master lost a reply.
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use tokio_util::sync::CancellationToken;
 
@@ -20,6 +20,8 @@ pub struct Runner<A> {
     agent: Arc<A>,
     pub(super) scratch: PathBuf,
     shared: Option<Shared>,
+    git_metadata: bool,
+    caches: BTreeMap<String, String>,
 }
 
 impl<A: Agent> Runner<A> {
@@ -34,7 +36,19 @@ impl<A: Agent> Runner<A> {
             agent: Arc::new(agent),
             scratch: scratch.into(),
             shared,
+            git_metadata: false,
+            caches: BTreeMap::new(),
         }
+    }
+
+    pub fn with_git_metadata(mut self, enabled: bool) -> Self {
+        self.git_metadata = enabled;
+        self
+    }
+
+    pub fn with_caches(mut self, caches: BTreeMap<String, String>) -> Self {
+        self.caches = caches;
+        self
     }
 
     /// Use the token from a live heartbeat, and keep renewing through
@@ -59,15 +73,18 @@ impl<A: Agent> Runner<A> {
         let shared = self.shared.clone();
         let scratch = self.scratch.clone();
         let agent = self.agent.clone();
+        let git_metadata = self.git_metadata;
+        let caches = self.caches.clone();
         let stop = cancel.child_token();
         let _guard = stop.clone().drop_guard();
         // The supervisor retains the working directory while the process
         // is being reaped, even if the caller drops the execute future.
         let result = tokio::spawn(async move {
             let (work, mut request) = remote
-                .prepare_inputs(task.clone(), &scratch, shared, &stop)
+                .prepare_inputs_with_options(task.clone(), &scratch, shared, git_metadata, &stop)
                 .await?;
             request.progress_file = progress_file;
+            request.extra_env = caches;
             let project = remote.project.clone();
             let result = work.collect(remote, agent, request, &stop).await;
             if let Err(error) = work.close().await {

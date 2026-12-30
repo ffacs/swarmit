@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
@@ -42,6 +42,10 @@ struct Config {
     capabilities: Vec<String>,
     #[serde(default = "default_concurrency")]
     concurrency: usize,
+    #[serde(default)]
+    git_metadata: bool,
+    #[serde(default)]
+    caches: BTreeMap<String, PathBuf>,
 }
 
 fn default_response() -> u32 {
@@ -88,6 +92,22 @@ impl Slave {
             .map(Shared::open)
             .transpose()
             .context("invalid shared storage directory")?;
+        let mut caches = BTreeMap::new();
+        for (env_name, raw_path) in config.caches {
+            ensure!(
+                !env_name.is_empty() && !env_name.contains(['\0', '=']),
+                "invalid cache environment variable name"
+            );
+            let resolved = daemon::resolve(&base, &raw_path)
+                .with_context(|| format!("invalid cache path for {}", text(&env_name)))?;
+            std::fs::create_dir_all(&resolved)
+                .with_context(|| format!("cannot prepare cache dir for {}", text(&env_name)))?;
+            let canonical = resolved.canonicalize().with_context(|| {
+                format!("cannot canonicalize cache dir for {}", text(&env_name))
+            })?;
+            caches.insert(env_name, canonical.to_string_lossy().into_owned());
+        }
+        let git_metadata = config.git_metadata;
         let key = match config.identity {
             Some(path) => ssh::read_key(&daemon::resolve(&base, &path)?)?,
             None => keys::load_or_generate(&base.join("slave_ed25519"))?,
@@ -103,7 +123,9 @@ impl Slave {
             let client = Client::new(target.channel(), limit);
             let remote =
                 Remote::new(&config.project, client)?.with_capabilities(config.capabilities);
-            let runner = Runner::new(remote, process, scratch, shared);
+            let runner = Runner::new(remote, process, scratch, shared)
+                .with_git_metadata(git_metadata)
+                .with_caches(caches);
             let run = runner.run(&stop);
             tokio::pin!(run);
             let result = tokio::select! {
@@ -129,7 +151,9 @@ impl Slave {
             let client = Client::new_with_slot(channel.clone(), limit, slot);
             let remote = Remote::new(&config.project, client)?
                 .with_capabilities(config.capabilities.clone());
-            let runner = Runner::new(remote, process.clone(), scratch.clone(), shared.clone());
+            let runner = Runner::new(remote, process.clone(), scratch.clone(), shared.clone())
+                .with_git_metadata(git_metadata)
+                .with_caches(caches.clone());
             let stop_slot = stop.clone();
             workers.spawn(async move { runner.run(&stop_slot).await });
         }

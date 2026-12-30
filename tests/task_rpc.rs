@@ -4,12 +4,15 @@ mod support;
 
 use common::*;
 use prost::Message;
+use std::io::Write;
 use support::*;
 use swarmit::{
+    artifact::Shared,
     rpc::*,
     service::rejection,
     store::{self, Store},
 };
+use tokio_util::sync::CancellationToken;
 use tonic::Code;
 
 fn add_request(id: &str, payload: Option<&[u8]>) -> AddTaskRequest {
@@ -467,5 +470,298 @@ async fn a_stale_review_with_successors_preserves_the_version_error_and_original
         .unwrap()
         .into_inner();
     assert_eq!(replay, original);
+    owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn artifact_read_and_diff_enforce_admin_role_and_inspect_file_and_git_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+    let shared = Shared::open(dir.path()).unwrap();
+    let shared_for_store = shared.clone();
+    let shared_for_stage = shared.clone();
+    let token = CancellationToken::new();
+
+    // Seed a source Git repo and import it into Shared storage.
+    let mut init_opts = git2::RepositoryInitOptions::new();
+    init_opts
+        .initial_head("main")
+        .unwrap()
+        .external_template(false);
+    let src = git2::Repository::init_opts(src_dir.path(), &init_opts).unwrap();
+    let rev1 = {
+        let mut builder = src.treebuilder(None).unwrap();
+        let readme = src.blob(b"hello world\n").unwrap();
+        let bin = src.blob(&[0xff, 0x00, 0xfe, 0x01]).unwrap();
+        builder.insert("README.md", readme, 0o100644).unwrap();
+        builder.insert("data.bin", bin, 0o100644).unwrap();
+        let tree = src.find_tree(builder.write().unwrap()).unwrap();
+        let sig = git2::Signature::now("test", "test@example.com").unwrap();
+        src.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap()
+            .to_string()
+    };
+    let imported = shared
+        .import_git("survey", "repo", Some((src_dir.path(), &rev1)), &token)
+        .unwrap();
+    let rev1 = imported.revision.clone().unwrap();
+
+    let (server, _, writer, owner) = setup(move || {
+        let mut store = Store::open(":memory:")?;
+        store.enable_shared(shared_for_store)?;
+        store.configure_project(
+            "survey",
+            &[
+                store::Artifact {
+                    id: "notes".into(),
+                    kind: store::ArtifactKind::File,
+                    revision: None,
+                    uri: None,
+                },
+                imported,
+            ],
+        )?;
+        Ok(store)
+    })
+    .await;
+
+    // Publish both a File artifact revision and a second Git commit via verified delivery.
+    let (file_rev, rev2) = writer
+        .call(move |s| {
+            let token = CancellationToken::new();
+            s.add_task(
+                admin("add-file"),
+                &store::NewTask {
+                    payload: b"true".to_vec(),
+                    depends_on: vec![],
+                    scope: vec![
+                        store::Grant {
+                            id: "notes".into(),
+                            access: store::Access::Write,
+                            paths: vec![],
+                        },
+                        store::Grant {
+                            id: "repo".into(),
+                            access: store::Access::Read,
+                            paths: vec![],
+                        },
+                        store::Grant {
+                            id: "repo".into(),
+                            access: store::Access::Write,
+                            paths: vec![],
+                        },
+                    ],
+                },
+            )?;
+            let a = claim(s, "worker", "claim-file");
+            let file_pin = a.artifacts.iter().find(|p| p.id == "notes").unwrap();
+            let git_pin = a.artifacts.iter().find(|p| p.id == "repo").unwrap();
+
+            let mut tmp = tempfile::tempfile().unwrap();
+            tmp.write_all(b"line1\nline2\nline3\n").unwrap();
+            let file_change = shared_for_stage
+                .stage_file("survey", file_pin, tmp, &token)
+                .unwrap()
+                .unwrap();
+
+            let attempt_dir = tempfile::tempdir().unwrap();
+            let wt = shared_for_stage
+                .checkout_git("survey", git_pin, &a.scope, attempt_dir.path(), &token)
+                .unwrap();
+            std::fs::write(wt.path().join("README.md"), b"hello swarmit\nsecond line\n").unwrap();
+            let git_change = shared_for_stage
+                .stage_git("survey", git_pin, &a.scope, wt.path(), &token)
+                .unwrap()
+                .unwrap();
+
+            let extras = store::DeliveryExtras {
+                snapshot_id: Some(a.snapshot_id.clone()),
+                artifacts: vec![file_change.clone(), git_change.clone()],
+                ..Default::default()
+            };
+            let call = slave("worker", "deliver-file");
+            let store::DeliveryPreflight::Verify(job) = s.begin_delivery(
+                call,
+                a.binding.clone(),
+                store::Outcome::Success {
+                    outputs: b"{}".to_vec(),
+                },
+                extras,
+            )?
+            else {
+                panic!("expected verification");
+            };
+            s.commit_delivery(call, job.verify(&token))?;
+            Ok((file_change.result_revision, git_change.result_revision))
+        })
+        .await
+        .unwrap();
+
+    // Non-admins are denied on both RPCs.
+    for caller in ["member", "worker"] {
+        assert_eq!(
+            server
+                .read_artifact_file(request(
+                    caller,
+                    ReadArtifactFileRequest {
+                        project_id: "survey".into(),
+                        request_id: format!("deny-read-{caller}"),
+                        artifact_id: "notes".into(),
+                        revision: None,
+                        path: None,
+                        max_bytes: None,
+                    },
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            server
+                .get_artifact_diff(request(
+                    caller,
+                    GetArtifactDiffRequest {
+                        project_id: "survey".into(),
+                        request_id: format!("deny-diff-{caller}"),
+                        artifact_id: "repo".into(),
+                        base_revision: Some(rev1.clone()),
+                        target_revision: Some(rev2.clone()),
+                        paths: vec![],
+                        max_bytes: None,
+                    },
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+    }
+
+    // File artifact preview + truncation + rejecting diff on File.
+    let file_full = server
+        .read_artifact_file(request(
+            "owner",
+            ReadArtifactFileRequest {
+                project_id: "survey".into(),
+                request_id: "read-file-full".into(),
+                artifact_id: "notes".into(),
+                revision: None,
+                path: None,
+                max_bytes: Some(1024),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(file_full.revision, file_rev);
+    assert_eq!(file_full.encoding, "utf-8");
+    assert_eq!(file_full.content.as_deref(), Some("line1\nline2\nline3\n"));
+    assert!(!file_full.truncated);
+
+    let file_trunc = server
+        .read_artifact_file(request(
+            "owner",
+            ReadArtifactFileRequest {
+                project_id: "survey".into(),
+                request_id: "read-file-trunc".into(),
+                artifact_id: "notes".into(),
+                revision: Some(file_rev.clone()),
+                path: None,
+                max_bytes: Some(5),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(file_trunc.content.as_deref(), Some("line1"));
+    assert!(file_trunc.truncated);
+    assert_eq!(file_trunc.total_bytes, 18);
+
+    assert_eq!(
+        server
+            .get_artifact_diff(request(
+                "owner",
+                GetArtifactDiffRequest {
+                    project_id: "survey".into(),
+                    request_id: "diff-file-err".into(),
+                    artifact_id: "notes".into(),
+                    base_revision: None,
+                    target_revision: None,
+                    paths: vec![],
+                    max_bytes: None,
+                },
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+
+    // Git artifact UTF-8 and binary previews.
+    let git_readme = server
+        .read_artifact_file(request(
+            "owner",
+            ReadArtifactFileRequest {
+                project_id: "survey".into(),
+                request_id: "read-git-readme".into(),
+                artifact_id: "repo".into(),
+                revision: None,
+                path: Some("README.md".into()),
+                max_bytes: None,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(git_readme.revision, rev2);
+    assert_eq!(git_readme.encoding, "utf-8");
+    assert_eq!(
+        git_readme.content.as_deref(),
+        Some("hello swarmit\nsecond line\n")
+    );
+
+    let git_bin = server
+        .read_artifact_file(request(
+            "owner",
+            ReadArtifactFileRequest {
+                project_id: "survey".into(),
+                request_id: "read-git-bin".into(),
+                artifact_id: "repo".into(),
+                revision: Some(rev1.clone()),
+                path: Some("data.bin".into()),
+                max_bytes: None,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(git_bin.encoding, "binary");
+    assert!(git_bin.content.is_none());
+    assert_eq!(git_bin.total_bytes, 4);
+
+    // Git artifact unified diff between rev1 and rev2.
+    let diff = server
+        .get_artifact_diff(request(
+            "owner",
+            GetArtifactDiffRequest {
+                project_id: "survey".into(),
+                request_id: "diff-git".into(),
+                artifact_id: "repo".into(),
+                base_revision: Some(rev1),
+                target_revision: Some(rev2.clone()),
+                paths: vec!["README.md".into()],
+                max_bytes: Some(8192),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(diff.target_revision, rev2);
+    assert_eq!(diff.changed_paths, vec!["README.md"]);
+    assert!(diff.diff.contains("-hello world"));
+    assert!(diff.diff.contains("+hello swarmit"));
+    assert!(!diff.truncated);
+
     owner.shutdown().await.unwrap();
 }

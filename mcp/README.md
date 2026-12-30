@@ -32,6 +32,8 @@ outputs and attachments from a Swarmit Master.
 | `swarmit_metrics` | `swarmit status --metrics --json` |
 | `swarmit_activity` | `swarmit status --activity [--details] --json` |
 | `swarmit_artifacts` | `swarmit artifact list --json` |
+| `swarmit_artifact_read` | `swarmit artifact read <id> [--revision <rev>] [--path <rel>] [--max-bytes <n>] --json` |
+| `swarmit_artifact_diff` | `swarmit artifact diff <id> [--base <rev>] [--target <rev>] [--path <prefix>...] --json` |
 | `swarmit_task_show` | `swarmit task show <id> --json` |
 | `swarmit_task_history` | `swarmit task history <id> --json` |
 | `swarmit_task_failures` | `swarmit task failures --json` |

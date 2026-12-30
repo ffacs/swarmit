@@ -13,6 +13,20 @@ impl Shared {
         checkout: &Path,
         cancel: &CancellationToken,
     ) -> Result<Option<ArtifactChange>> {
+        self.stage_git_with_metadata(project, pin, scope, checkout, false, cancel)
+    }
+
+    /// Stage a commit from a checkout, optionally ignoring the synthetic
+    /// top-level `.git` directory created by `checkout_git_with_metadata`.
+    pub fn stage_git_with_metadata(
+        &self,
+        project: &str,
+        pin: &PinnedArtifact,
+        scope: &[Grant],
+        checkout: &Path,
+        ignore_top_level_git: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ArtifactChange>> {
         active(cancel)?;
         let (repo, base) = self.git_base(project, pin, scope)?;
         if !scope
@@ -25,7 +39,15 @@ impl Shared {
             .map(|id| manifest(&repo, id, cancel))
             .transpose()?
             .unwrap_or_default();
-        let next = collect(&repo, &pin.id, scope, &original, checkout, cancel)?;
+        let next = collect(
+            &repo,
+            &pin.id,
+            scope,
+            &original,
+            checkout,
+            ignore_top_level_git,
+            cancel,
+        )?;
         let paths = changes(&original, &next, scope, &pin.id, cancel)?;
         if paths.is_empty() {
             return Ok(None);
@@ -162,6 +184,7 @@ fn collect(
     scope: &[Grant],
     base: &Manifest,
     root: &Path,
+    ignore_top_level_git: bool,
     cancel: &CancellationToken,
 ) -> Result<Manifest> {
     let mut files = Manifest::new();
@@ -189,6 +212,10 @@ fn collect(
                 .file_name()
                 .into_string()
                 .map_err(|_| Error::InvalidTree)?;
+            let kind = item.file_type()?;
+            if ignore_top_level_git && prefix.is_empty() && name == ".git" && kind.is_dir() {
+                continue;
+            }
             if !valid_component(&name) {
                 return Err(Error::InvalidTree);
             }
@@ -197,7 +224,6 @@ fn collect(
             } else {
                 format!("{prefix}/{name}")
             };
-            let kind = item.file_type()?;
             if kind.is_dir() {
                 pending.push(path);
                 continue;

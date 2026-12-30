@@ -34,6 +34,7 @@ pub struct AgentRequest {
     pub tools: Vec<String>,
     pub timeout_ms: Option<u64>,
     pub progress_file: Option<std::path::PathBuf>,
+    pub extra_env: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -119,6 +120,7 @@ impl Agent for Process {
         let role = request.role;
         let task_timeout = request.timeout_ms;
         let progress_file = request.progress_file.clone();
+        let owned_env = request.extra_env.clone();
         let deadline = self.effective_deadline(
             match role {
                 AgentRole::Worker => None,
@@ -129,6 +131,9 @@ impl Agent for Process {
         let input = codec(cancel, deadline, move || request.encode()).await?;
         check_active(cancel, deadline)?;
         let mut extra_env: Vec<(&str, &std::ffi::OsStr)> = Vec::new();
+        for (k, v) in &owned_env {
+            extra_env.push((k.as_str(), std::ffi::OsStr::new(v)));
+        }
         if let Some(ref path) = progress_file {
             extra_env.push(("SWARMIT_PROGRESS_FILE", path.as_os_str()));
         }
@@ -231,6 +236,7 @@ impl AgentRequest {
             tools: vec![],
             timeout_ms: None,
             progress_file: None,
+            extra_env: BTreeMap::new(),
         })
     }
 

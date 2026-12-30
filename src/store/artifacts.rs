@@ -64,7 +64,83 @@ pub struct ProjectArtifacts {
     pub artifacts: Vec<ArtifactSummary>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ArtifactLocation {
+    pub shared: std::sync::Arc<Shared>,
+    pub kind: ArtifactKind,
+    pub revision: String,
+    pub uri: String,
+}
+
 impl Store {
+    /// Administrator-only lookup of a registered artifact's shared storage
+    /// location for remote bounded file previews and Git diffs.
+    pub(crate) fn inspect_artifact(
+        &self,
+        call: Call<'_>,
+        artifact_id: &str,
+        requested_revision: Option<&str>,
+    ) -> Result<ArtifactLocation> {
+        call.authorize(Role::Admin)?;
+        if artifact_id.trim().is_empty() {
+            return Err(Rejection::InvalidScope.into());
+        }
+        let shared = self.shared.clone().ok_or(Error::SharedUnavailable)?;
+        let row: Option<(ArtifactKind, Option<String>, Option<String>)> = self
+            .db
+            .prepare_cached(
+                "SELECT kind, revision, uri FROM current_artifacts
+                 WHERE project_id=?1 AND artifact_id=?2",
+            )?
+            .query_row([call.project, artifact_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let (kind, head_rev, head_uri) = row.ok_or(Rejection::InvalidScope)?;
+        let revision = match requested_revision {
+            Some(rev) if !rev.trim().is_empty() => rev.to_owned(),
+            Some(_) => return Err(Rejection::InvalidRevision.into()),
+            None => head_rev.ok_or(Rejection::InvalidRevision)?,
+        };
+        let uri = match kind {
+            ArtifactKind::Git => head_uri.ok_or(Rejection::InvalidRevision)?,
+            ArtifactKind::File => {
+                if requested_revision.is_none() {
+                    head_uri.ok_or(Rejection::InvalidRevision)?
+                } else {
+                    let from_pub: Option<String> = self
+                        .db
+                        .prepare_cached(
+                            "SELECT uri FROM artifact_publications
+                             WHERE project_id=?1 AND artifact_id=?2 AND result_revision=?3
+                             LIMIT 1",
+                        )?
+                        .query_row([call.project, artifact_id, &revision], |r| r.get(0))
+                        .optional()?;
+                    match from_pub {
+                        Some(u) => u,
+                        None => self
+                            .db
+                            .prepare_cached(
+                                "SELECT initial_uri FROM artifact_sources
+                                 WHERE project_id=?1 AND artifact_id=?2 AND initial_revision=?3",
+                            )?
+                            .query_row([call.project, artifact_id, &revision], |r| r.get(0))
+                            .optional()?
+                            .flatten()
+                            .ok_or(Rejection::InvalidRevision)?,
+                    }
+                }
+            }
+        };
+        Ok(ArtifactLocation {
+            shared,
+            kind,
+            revision,
+            uri,
+        })
+    }
+
     /// Live member-visible listing of registered artifacts without storage URIs.
     pub fn list_artifacts(&mut self, call: Call<'_>) -> Result<ProjectArtifacts> {
         call.authorize(Role::Member)?;

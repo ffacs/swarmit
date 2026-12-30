@@ -230,7 +230,12 @@ async fn review_and_delete_use_the_exact_failed_version_and_request_identity() {
     assert!(task.get("guidance").is_none());
     failure(
         as_user("owner").args(["task", "retry", id]),
-        "unrecognized subcommand 'retry'",
+        "--expected-node-version",
+    )
+    .await;
+    failure(
+        as_user("owner").args(["task", "retry", id, "--expected-node-version", "2"]),
+        "STALE_FAILURE",
     )
     .await;
     let remove = |key: &str, version: &str| {

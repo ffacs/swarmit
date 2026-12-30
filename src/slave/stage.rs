@@ -43,6 +43,7 @@ impl Prepared {
         let task = self.task.clone();
         let workspace = self.workspace.clone();
         let shared = self.shared.clone().ok_or(Error::MissingShared)?;
+        let git_metadata = self.git_metadata;
         let signal = cancel.clone();
         blocking(move || {
             active(&signal)?;
@@ -89,11 +90,12 @@ impl Prepared {
                         let file = workspace.open_output(&path)?;
                         shared.stage_file(&project, pin, file, &signal)?
                     }
-                    ArtifactKind::Git => shared.stage_git(
+                    ArtifactKind::Git => shared.stage_git_with_metadata(
                         &project,
                         pin,
                         &task.scope,
                         &workspace.path().join(path),
+                        git_metadata,
                         &signal,
                     )?,
                 };

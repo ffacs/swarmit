@@ -20,6 +20,8 @@ You are the user's upstream agent coordinating work through Swarmit. Workers are
 | Lifetime metrics | `swarmit_metrics` | `swarmit status --metrics --json` |
 | Slave connectivity & active leases | `swarmit_activity` | `swarmit status --activity [--details] --json` |
 | List project artifacts | `swarmit_artifacts` | `swarmit artifact list --json` |
+| Read artifact file preview | `swarmit_artifact_read` | `swarmit artifact read <id> [--revision <rev>] [--path <rel>] --json` |
+| Diff Git artifact revisions | `swarmit_artifact_diff` | `swarmit artifact diff <id> [--base <rev>] [--target <rev>] --json` |
 | Add one task | `swarmit_task_add` | `swarmit task add --payload-file - --json` |
 | Add a DAG atomically | `swarmit_task_add_batch` | `swarmit task add-batch --file - --json` |
 | Inspect one task | `swarmit_task_show` | `swarmit task show <id> --json` |

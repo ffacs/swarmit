@@ -242,8 +242,8 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
   const all = listTools({ readOnly: false });
   const ro = listTools({ readOnly: true });
   assert.equal(all.length, TOOL_DEFINITIONS.length);
-  assert.equal(all.length, 21);
-  assert.equal(ro.length, 12);
+  assert.equal(all.length, 23);
+  assert.equal(ro.length, 14);
   assert.deepEqual(
     ro.map((t) => t.name),
     [
@@ -252,6 +252,8 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
       "swarmit_metrics",
       "swarmit_activity",
       "swarmit_artifacts",
+      "swarmit_artifact_read",
+      "swarmit_artifact_diff",
       "swarmit_task_show",
       "swarmit_task_history",
       "swarmit_task_failures",
@@ -329,7 +331,7 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
 
     // 2. List tools
     const listed = await client.request(4, "tools/list");
-    assert.equal(listed.result.tools.length, 21);
+    assert.equal(listed.result.tools.length, 23);
 
     // 3. Status & metrics
     const statusRes = await client.request(5, "tools/call", {
@@ -621,6 +623,57 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     assert.equal(updateOut.stdin_raw, '{"big":9007199254740993}');
     assert.deepEqual(updateOut.argv.slice(-2), ["--", "pend-1"]);
 
+    const artReadOut = JSON.parse(
+      (await client.request("15e", "tools/call", {
+        name: "swarmit_artifact_read",
+        arguments: {
+          artifact_id: "repo",
+          revision: "abc123",
+          path: "src/lib.rs",
+          max_bytes: 8192,
+        },
+      })).result.content[0].text,
+    );
+    assert.deepEqual(artReadOut.argv.slice(0, 8), [
+      "artifact",
+      "read",
+      "--revision",
+      "abc123",
+      "--path",
+      "src/lib.rs",
+      "--max-bytes",
+      "8192",
+    ]);
+    assert.deepEqual(artReadOut.argv.slice(-2), ["--", "repo"]);
+
+    const artDiffOut = JSON.parse(
+      (await client.request("15f", "tools/call", {
+        name: "swarmit_artifact_diff",
+        arguments: {
+          artifact_id: "repo",
+          base_revision: "rev1",
+          target_revision: "rev2",
+          paths: ["src", "tests"],
+          max_bytes: 16384,
+        },
+      })).result.content[0].text,
+    );
+    assert.deepEqual(artDiffOut.argv.slice(0, 12), [
+      "artifact",
+      "diff",
+      "--base",
+      "rev1",
+      "--target",
+      "rev2",
+      "--path",
+      "src",
+      "--path",
+      "tests",
+      "--max-bytes",
+      "16384",
+    ]);
+    assert.deepEqual(artDiffOut.argv.slice(-2), ["--", "repo"]);
+
     // 10. task_download confined inside --download-root
     const dlOk = JSON.parse(
       (await client.request(16, "tools/call", {
@@ -712,30 +765,34 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
 });
 
 test("MCP server reports missing CLI as isError and honors --read-only over stdio", async () => {
-  const client = startMcpProcess({
+  let client = startMcpProcess({
     args: ["--read-only", "--swarmit-bin", "/missing/swarmit"],
     env: {},
   });
+  try {
+    const listed = await client.request(1, "tools/list");
+    assert.equal(listed.result.tools.length, 14);
 
-  const listed = await client.request(1, "tools/list");
-  assert.equal(listed.result.tools.length, 12);
+    const denied = await client.request(2, "tools/call", {
+      name: "swarmit_task_delete",
+      arguments: { task_id: "t1" },
+    });
+    assert.equal(denied.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
+    assert.match(denied.error.message, /--read-only/);
 
-  const denied = await client.request(2, "tools/call", {
-    name: "swarmit_task_delete",
-    arguments: { task_id: "t1" },
-  });
-  assert.equal(denied.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
-  assert.match(denied.error.message, /--read-only/);
+    const missingCfg = await client.request(3, "tools/call", {
+      name: "swarmit_status",
+      arguments: {},
+    });
+    assert.equal(missingCfg.result.isError, true);
+    assert.match(missingCfg.result.content[0].text, /Failed to start .*swarmit/);
 
-  const missingCfg = await client.request(3, "tools/call", {
-    name: "swarmit_status",
-    arguments: {},
-  });
-  assert.equal(missingCfg.result.isError, true);
-  assert.match(missingCfg.result.content[0].text, /Failed to start .*swarmit/);
-
-  const { exitCode } = await client.close();
-  assert.equal(exitCode, 0);
+    const { exitCode } = await client.close();
+    client = null;
+    assert.equal(exitCode, 0);
+  } finally {
+    if (client) await client.close().catch(() => {});
+  }
 });
 
 test("MCP server supports prompts, 2025-06-18 structuredContent, and --projects allowlist", async () => {

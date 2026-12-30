@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use swarmit::{
     artifact::Shared,
-    rpc::{self, ListArtifactsRequest},
+    rpc::{self, GetArtifactDiffRequest, ListArtifactsRequest, ReadArtifactFileRequest},
     store::{Artifact, ArtifactKind, ArtifactSummary, ProjectArtifacts},
 };
 use tokio_util::sync::CancellationToken;
@@ -24,6 +24,53 @@ use super::{
 pub enum Command {
     /// List registered artifacts for one project without exposing storage URIs.
     List(Project),
+    /// Read a bounded UTF-8 text preview of a File artifact or a file inside a Git artifact.
+    Read {
+        /// Registered artifact ID.
+        #[arg(value_name = "ARTIFACT_ID")]
+        artifact_id: String,
+        /// Specific revision to read (defaults to the artifact's current head revision).
+        #[arg(long, value_name = "REV")]
+        revision: Option<String>,
+        /// Relative file path inside a Git artifact (omit for File artifacts).
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// Maximum bytes to return (default 65536, max 1048576).
+        #[arg(
+            long,
+            value_name = "BYTES",
+            default_value_t = 65_536,
+            value_parser = clap::value_parser!(u32).range(1..=1_048_576)
+        )]
+        max_bytes: u32,
+        #[command(flatten)]
+        project: Project,
+    },
+    /// Show a bounded unified diff between two Git artifact revisions.
+    Diff {
+        /// Registered Git artifact ID.
+        #[arg(value_name = "ARTIFACT_ID")]
+        artifact_id: String,
+        /// Base revision (omit to diff from an empty tree).
+        #[arg(long, value_name = "REV")]
+        base: Option<String>,
+        /// Target revision (defaults to the artifact's current head revision).
+        #[arg(long, value_name = "REV")]
+        target: Option<String>,
+        /// Optional relative path prefixes to restrict the diff (repeatable).
+        #[arg(long = "path", value_name = "PREFIX")]
+        paths: Vec<String>,
+        /// Maximum UTF-8 bytes of diff text to return (default 131072, max 1048576).
+        #[arg(
+            long,
+            value_name = "BYTES",
+            default_value_t = 131_072,
+            value_parser = clap::value_parser!(u32).range(1..=1_048_576)
+        )]
+        max_bytes: u32,
+        #[command(flatten)]
+        project: Project,
+    },
     /// Copy a file into immutable storage and print its JSON descriptor.
     ImportFile {
         #[command(flatten)]
@@ -84,15 +131,41 @@ impl Target {
 impl Command {
     pub fn wants_json(&self) -> bool {
         match self {
-            Self::List(project) => project.json,
+            Self::List(project) | Self::Read { project, .. } | Self::Diff { project, .. } => {
+                project.json
+            }
             Self::ImportFile { .. } | Self::ImportGit { .. } => false,
         }
     }
 
     pub async fn run(self) -> Result<ExitCode> {
-        if let Self::List(project) = self {
-            list(project).await?;
-            return Ok(ExitCode::SUCCESS);
+        match self {
+            Self::List(project) => {
+                list(project).await?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Self::Read {
+                artifact_id,
+                revision,
+                path,
+                max_bytes,
+                project,
+            } => {
+                read_artifact(project, artifact_id, revision, path, max_bytes).await?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Self::Diff {
+                artifact_id,
+                base,
+                target,
+                paths,
+                max_bytes,
+                project,
+            } => {
+                diff_artifact(project, artifact_id, base, target, paths, max_bytes).await?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            _ => (),
         }
         let signal = daemon::stop_signal().context("cannot register shutdown signals")?;
         tokio::pin!(signal);
@@ -132,7 +205,9 @@ impl Command {
 
     fn import(self, cancel: &CancellationToken) -> Result<Artifact> {
         Ok(match self {
-            Self::List(_) => unreachable!("handled before spawning import"),
+            Self::List(_) | Self::Read { .. } | Self::Diff { .. } => {
+                unreachable!("handled before spawning import")
+            }
             Self::ImportFile { target, source } => target
                 .open()?
                 .import_file(&target.project, &target.artifact_id, source, cancel)
@@ -216,6 +291,129 @@ async fn list(project: Project) -> Result<()> {
                 },
                 machine,
             )
+        },
+    )
+    .await
+}
+
+async fn read_artifact(
+    project: Project,
+    artifact_id: String,
+    revision: Option<String>,
+    path: Option<String>,
+    max_bytes: u32,
+) -> Result<()> {
+    let s = project.open()?;
+    let body = ReadArtifactFileRequest {
+        project_id: s.project.clone(),
+        request_id: s.request_id.clone(),
+        artifact_id,
+        revision,
+        path,
+        max_bytes: Some(max_bytes),
+    };
+    s.invoke(
+        &body,
+        |mut client, request| async move { client.read_artifact_file(request).await },
+        |out, reply, machine| {
+            let kind = match rpc::ArtifactKind::try_from(reply.kind)? {
+                rpc::ArtifactKind::File => "file",
+                rpc::ArtifactKind::Git => "git",
+                rpc::ArtifactKind::Unspecified => bail!("missing artifact kind"),
+            };
+            if machine {
+                return json(
+                    out,
+                    serde_json::json!({
+                        "project_id": reply.project_id,
+                        "artifact_id": reply.artifact_id,
+                        "kind": kind,
+                        "revision": reply.revision,
+                        "path": reply.path,
+                        "total_bytes": reply.total_bytes,
+                        "truncated": reply.truncated,
+                        "encoding": reply.encoding,
+                        "content": reply.content,
+                    }),
+                );
+            }
+            if let Some(content) = reply.content {
+                out.write_all(content.as_bytes())?;
+                if !content.ends_with('\n') {
+                    writeln!(out)?;
+                }
+                if reply.truncated {
+                    writeln!(
+                        out,
+                        "[truncated: returned {} of {} bytes]",
+                        content.len(),
+                        reply.total_bytes
+                    )?;
+                }
+            } else {
+                writeln!(
+                    out,
+                    "Binary {} artifact {}@{} ({} bytes)",
+                    kind,
+                    text(&reply.artifact_id),
+                    text(&reply.revision),
+                    reply.total_bytes
+                )?;
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+async fn diff_artifact(
+    project: Project,
+    artifact_id: String,
+    base_revision: Option<String>,
+    target_revision: Option<String>,
+    paths: Vec<String>,
+    max_bytes: u32,
+) -> Result<()> {
+    let s = project.open()?;
+    let body = GetArtifactDiffRequest {
+        project_id: s.project.clone(),
+        request_id: s.request_id.clone(),
+        artifact_id,
+        base_revision,
+        target_revision,
+        paths,
+        max_bytes: Some(max_bytes),
+    };
+    s.invoke(
+        &body,
+        |mut client, request| async move { client.get_artifact_diff(request).await },
+        |out, reply, machine| {
+            if machine {
+                return json(
+                    out,
+                    serde_json::json!({
+                        "project_id": reply.project_id,
+                        "artifact_id": reply.artifact_id,
+                        "base_revision": reply.base_revision,
+                        "target_revision": reply.target_revision,
+                        "changed_paths": reply.changed_paths,
+                        "diff": reply.diff,
+                        "truncated": reply.truncated,
+                    }),
+                );
+            }
+            if reply.diff.is_empty() {
+                writeln!(out, "No changes.")?;
+            } else {
+                out.write_all(reply.diff.as_bytes())?;
+                if !reply.diff.ends_with('\n') {
+                    writeln!(out)?;
+                }
+            }
+            if reply.truncated {
+                writeln!(out, "[diff truncated at {max_bytes} bytes]")?;
+            }
+            Ok(())
         },
     )
     .await

@@ -221,3 +221,111 @@ fn names_that_alias_on_the_workspace_filesystem_do_not_silently_merge() {
         assert_eq!(fs::read_dir(result.unwrap().path()).unwrap().count(), 2);
     }
 }
+
+#[test]
+fn checkout_with_git_metadata_creates_scoped_single_commit_repo_and_stages_cleanly() {
+    let (_root, shared, pin) = backend(ObjectFormat::Sha1);
+    let token = CancellationToken::new();
+    let attempt = tempfile::tempdir().unwrap();
+    let scope = [grant(Read, &["api"]), grant(Write, &["api"])];
+    let dir = shared
+        .checkout_git_with_metadata("library", &pin, &scope, attempt.path(), true, &token)
+        .unwrap();
+
+    // Top-level .git exists and contains only one synthetic root commit with ONLY readable files.
+    assert!(dir.path().join(".git").is_dir());
+    let local = git2::Repository::open(dir.path()).unwrap();
+    let head = local.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(head.parent_count(), 0);
+    let tree = head.tree().unwrap();
+    assert!(
+        tree.get_path(std::path::Path::new("api/books.yaml"))
+            .is_ok()
+    );
+    assert!(tree.get_path(std::path::Path::new("api-key")).is_err());
+    assert!(tree.get_path(std::path::Path::new("data.bin")).is_err());
+
+    // Working tree starts clean; after editing an authorized file, diff shows the edit.
+    let before_diff = local.diff_index_to_workdir(None, None).unwrap();
+    assert_eq!(before_diff.deltas().len(), 0);
+    fs::write(dir.path().join("api/books.yaml"), b"query: author\n").unwrap();
+    let after_diff = local.diff_index_to_workdir(None, None).unwrap();
+    assert_eq!(after_diff.deltas().len(), 1);
+
+    // Staging with ignore_top_level_git=true publishes the edit cleanly and preserves hidden files.
+    let change = shared
+        .stage_git_with_metadata("library", &pin, &scope, dir.path(), true, &token)
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.paths, vec!["api/books.yaml"]);
+
+    // Verify remote read_git_file and diff_git_revisions on the published revision!
+    let preview = shared
+        .read_git_file(
+            "library",
+            "backend",
+            &change.result_revision,
+            &change.uri,
+            "api/books.yaml",
+            4096,
+            &token,
+        )
+        .unwrap();
+    assert_eq!(preview.encoding, "utf-8");
+    assert!(!preview.truncated);
+    assert_eq!(preview.content.as_deref(), Some("query: author\n"));
+
+    // Hidden files untouched in the new revision.
+    let hidden = shared
+        .read_git_file(
+            "library",
+            "backend",
+            &change.result_revision,
+            &change.uri,
+            "api-key",
+            4096,
+            &token,
+        )
+        .unwrap();
+    assert_eq!(hidden.content.as_deref(), Some("unrelated"));
+
+    // Binary file classified as binary without content.
+    let bin = shared
+        .read_git_file(
+            "library",
+            "backend",
+            &change.result_revision,
+            &change.uri,
+            "data.bin",
+            4096,
+            &token,
+        )
+        .unwrap();
+    assert_eq!(bin.encoding, "binary");
+    assert_eq!(bin.content, None);
+
+    // Unified diff between base and new revision shows only api/books.yaml.
+    let diff = shared
+        .diff_git_revisions(
+            "library",
+            "backend",
+            &change.uri,
+            pin.base_revision.as_deref(),
+            &change.result_revision,
+            &[],
+            65_536,
+            &token,
+        )
+        .unwrap();
+    assert_eq!(diff.changed_paths, vec!["api/books.yaml"]);
+    assert!(!diff.truncated);
+    assert!(diff.diff.contains("-query: title"));
+    assert!(diff.diff.contains("+query: author"));
+
+    // Nested .git directory is STILL rejected even when ignore_top_level_git=true.
+    fs::create_dir(dir.path().join("api/.git")).unwrap();
+    assert!(matches!(
+        shared.stage_git_with_metadata("library", &pin, &scope, dir.path(), true, &token),
+        Err(Error::InvalidTree)
+    ));
+}

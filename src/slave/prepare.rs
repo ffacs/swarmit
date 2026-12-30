@@ -20,6 +20,7 @@ pub struct Prepared {
     pub(super) workspace: Arc<Workspace>,
     pub(super) shared: Option<Shared>,
     pub(super) local: LocalInputs,
+    pub(super) git_metadata: bool,
 }
 
 impl Remote {
@@ -30,6 +31,18 @@ impl Remote {
         task: Arc<Assignment>,
         scratch: &Path,
         shared: Option<Shared>,
+        cancel: &CancellationToken,
+    ) -> Result<(Prepared, AgentRequest)> {
+        self.prepare_inputs_with_options(task, scratch, shared, false, cancel)
+            .await
+    }
+
+    pub(super) async fn prepare_inputs_with_options(
+        &self,
+        task: Arc<Assignment>,
+        scratch: &Path,
+        shared: Option<Shared>,
+        git_metadata: bool,
         cancel: &CancellationToken,
     ) -> Result<(Prepared, AgentRequest)> {
         active(cancel)?;
@@ -74,6 +87,7 @@ impl Remote {
                         workspace: checkout_ws,
                         shared: checkout_shared,
                         local: LocalInputs::default(),
+                        git_metadata,
                     };
                     prepared.checkout(&stop)?;
                     Ok(prepared)
@@ -148,8 +162,14 @@ impl Prepared {
                     name
                 }
                 ArtifactKind::Git => {
-                    let checkout =
-                        shared.checkout_git(&self.project, pin, scope, self.path(), cancel)?;
+                    let checkout = shared.checkout_git_with_metadata(
+                        &self.project,
+                        pin,
+                        scope,
+                        self.path(),
+                        self.git_metadata,
+                        cancel,
+                    )?;
                     let name = checkout
                         .path()
                         .file_name()

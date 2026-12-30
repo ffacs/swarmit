@@ -69,6 +69,172 @@ impl Master {
         auth.check()?;
         Ok(Response::new(reply))
     }
+
+    pub async fn read_artifact_file(
+        &self,
+        request: Request<rpc::ReadArtifactFileRequest>,
+    ) -> Result<Response<rpc::ReadArtifactFileResponse>, Status> {
+        const DEFAULT_MAX_BYTES: u32 = 65_536;
+        const HARD_MAX_BYTES: u32 = 1_048_576;
+        let (auth, body) =
+            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        let max_bytes = body.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+        if max_bytes == 0 || max_bytes > HARD_MAX_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "max_bytes must be between 1 and {HARD_MAX_BYTES}"
+            )));
+        }
+        let artifact_id = body.artifact_id.clone();
+        let req_rev = body.revision.clone();
+        let loc = auth
+            .execute(move |s, c| s.inspect_artifact(c, &artifact_id, req_rev.as_deref()))
+            .await?;
+        let slot = self
+            .reads
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::unavailable("artifact reads busy"))?;
+        let project = body.project_id.clone();
+        let artifact_id = body.artifact_id.clone();
+        let path = body.path.clone();
+        let kind = loc.kind;
+        let revision = loc.revision.clone();
+        let uri = loc.uri;
+        let shared = loc.shared;
+        let cancel = self.shutdown.child_token();
+        let preview = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            match kind {
+                store::ArtifactKind::File => {
+                    if path.is_some() {
+                        return Err(crate::artifact::Error::InvalidScope);
+                    }
+                    shared.read_file_preview(
+                        &project,
+                        &artifact_id,
+                        &revision,
+                        &uri,
+                        max_bytes as usize,
+                        &cancel,
+                    )
+                }
+                store::ArtifactKind::Git => {
+                    let rel = path
+                        .as_deref()
+                        .ok_or(crate::artifact::Error::InvalidScope)?;
+                    shared.read_git_file(
+                        &project,
+                        &artifact_id,
+                        &revision,
+                        &uri,
+                        rel,
+                        max_bytes as usize,
+                        &cancel,
+                    )
+                }
+            }
+        })
+        .await
+        .map_err(|_| Status::unavailable("artifact read interrupted"))?
+        .map_err(map_artifact_inspect_error)?;
+        auth.check()?;
+        Ok(Response::new(rpc::ReadArtifactFileResponse {
+            project_id: body.project_id,
+            artifact_id: body.artifact_id,
+            kind: match kind {
+                store::ArtifactKind::File => rpc::ArtifactKind::File,
+                store::ArtifactKind::Git => rpc::ArtifactKind::Git,
+            }
+            .into(),
+            revision: loc.revision,
+            path: body.path,
+            total_bytes: preview.total_bytes,
+            truncated: preview.truncated,
+            encoding: preview.encoding.into(),
+            content: preview.content,
+        }))
+    }
+
+    pub async fn get_artifact_diff(
+        &self,
+        request: Request<rpc::GetArtifactDiffRequest>,
+    ) -> Result<Response<rpc::GetArtifactDiffResponse>, Status> {
+        const DEFAULT_MAX_BYTES: u32 = 131_072;
+        const HARD_MAX_BYTES: u32 = 1_048_576;
+        let (auth, body) =
+            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        let max_bytes = body.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+        if max_bytes == 0 || max_bytes > HARD_MAX_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "max_bytes must be between 1 and {HARD_MAX_BYTES}"
+            )));
+        }
+        let artifact_id = body.artifact_id.clone();
+        let target_req = body.target_revision.clone();
+        let loc = auth
+            .execute(move |s, c| s.inspect_artifact(c, &artifact_id, target_req.as_deref()))
+            .await?;
+        if loc.kind != store::ArtifactKind::Git {
+            return Err(Status::failed_precondition(
+                "GetArtifactDiff is only supported for Git artifacts",
+            ));
+        }
+        let slot = self
+            .reads
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::unavailable("artifact reads busy"))?;
+        let project = body.project_id.clone();
+        let artifact_id = body.artifact_id.clone();
+        let base_rev = body.base_revision.clone();
+        let target_rev = loc.revision.clone();
+        let paths = body.paths.clone();
+        let uri = loc.uri;
+        let shared = loc.shared;
+        let cancel = self.shutdown.child_token();
+        let diff = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            shared.diff_git_revisions(
+                &project,
+                &artifact_id,
+                &uri,
+                base_rev.as_deref(),
+                &target_rev,
+                &paths,
+                max_bytes as usize,
+                &cancel,
+            )
+        })
+        .await
+        .map_err(|_| Status::unavailable("artifact diff interrupted"))?
+        .map_err(map_artifact_inspect_error)?;
+        auth.check()?;
+        Ok(Response::new(rpc::GetArtifactDiffResponse {
+            project_id: body.project_id,
+            artifact_id: body.artifact_id,
+            base_revision: body.base_revision,
+            target_revision: loc.revision,
+            changed_paths: diff.changed_paths,
+            diff: diff.diff,
+            truncated: diff.truncated,
+        }))
+    }
+}
+
+fn map_artifact_inspect_error(err: crate::artifact::Error) -> Status {
+    use crate::artifact::Error as AE;
+    match err {
+        AE::InvalidScope => Status::invalid_argument("invalid artifact path or scope"),
+        AE::InvalidRevision | AE::InvalidFile | AE::InvalidTree => {
+            Status::invalid_argument(err.to_string())
+        }
+        AE::MissingRevision => Status::not_found(err.to_string()),
+        AE::Cancelled => Status::cancelled(err.to_string()),
+        other => {
+            tracing::error!(%other, "artifact inspection failed");
+            Status::unavailable("artifact storage temporarily unavailable")
+        }
+    }
 }
 
 impl TryFrom<rpc::AttachmentList> for Vec<store::Attachment> {

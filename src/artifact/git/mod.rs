@@ -8,6 +8,7 @@ use super::*;
 use crate::store::{valid_component, valid_path};
 
 mod checkout;
+mod inspect;
 mod merge;
 mod stage;
 mod verify;

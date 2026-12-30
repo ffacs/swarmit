@@ -329,6 +329,7 @@ fn only_maintainers_have_a_default_invocation_timeout() {
                 tools: vec![],
                 timeout_ms: None,
                 progress_file: None,
+                extra_env: Default::default(),
             };
             process.invoke(request, Path::new("."), &cancel)
         };

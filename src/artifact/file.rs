@@ -187,6 +187,44 @@ impl Shared {
         Ok(())
     }
 
+    /// Read a verified, bounded preview of one published File artifact revision.
+    pub fn read_file_preview(
+        &self,
+        project: &str,
+        id: &str,
+        revision: &str,
+        location: &str,
+        max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<ArtifactFilePreview> {
+        struct BoundedBuf {
+            buf: Vec<u8>,
+            limit: usize,
+            total: u64,
+        }
+        impl Write for BoundedBuf {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.total += data.len() as u64;
+                if self.buf.len() < self.limit {
+                    let take = (self.limit - self.buf.len()).min(data.len());
+                    self.buf.extend_from_slice(&data[..take]);
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = BoundedBuf {
+            buf: Vec::new(),
+            limit: max_bytes,
+            total: 0,
+        };
+        self.read_file(project, id, revision, location, &mut sink, cancel)?;
+        self.check_root()?;
+        Ok(classify_preview(&sink.buf, sink.total))
+    }
+
     /// Make a private copy only after a full digest check. The destination
     /// must be a new pathname in an attempt directory owned by the Slave.
     pub fn checkout_file(

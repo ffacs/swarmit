@@ -187,6 +187,20 @@ impl MasterService for Master {
         Master::list_artifacts(self, request).await
     }
 
+    async fn read_artifact_file(
+        &self,
+        request: Request<rpc::ReadArtifactFileRequest>,
+    ) -> Result<Response<rpc::ReadArtifactFileResponse>, Status> {
+        Master::read_artifact_file(self, request).await
+    }
+
+    async fn get_artifact_diff(
+        &self,
+        request: Request<rpc::GetArtifactDiffRequest>,
+    ) -> Result<Response<rpc::GetArtifactDiffResponse>, Status> {
+        Master::get_artifact_diff(self, request).await
+    }
+
     async fn get_task(
         &self,
         request: Request<rpc::GetTaskRequest>,

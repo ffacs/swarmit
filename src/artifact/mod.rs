@@ -47,6 +47,57 @@ pub enum GitMerge {
     Conflict,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactFilePreview {
+    pub total_bytes: u64,
+    pub truncated: bool,
+    pub encoding: &'static str,
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactDiff {
+    pub changed_paths: Vec<String>,
+    pub diff: String,
+    pub truncated: bool,
+}
+
+pub(super) fn classify_preview(buf: &[u8], total_bytes: u64) -> ArtifactFilePreview {
+    let truncated_by_size = (buf.len() as u64) < total_bytes;
+    if buf.contains(&0) {
+        return ArtifactFilePreview {
+            total_bytes,
+            truncated: total_bytes > 0,
+            encoding: "binary",
+            content: None,
+        };
+    }
+    match std::str::from_utf8(buf) {
+        Ok(text) => ArtifactFilePreview {
+            total_bytes,
+            truncated: truncated_by_size,
+            encoding: "utf-8",
+            content: Some(text.to_owned()),
+        },
+        Err(err) if truncated_by_size && err.error_len().is_none() => {
+            let valid = err.valid_up_to();
+            let text = std::str::from_utf8(&buf[..valid]).expect("valid utf-8 prefix");
+            ArtifactFilePreview {
+                total_bytes,
+                truncated: true,
+                encoding: "utf-8",
+                content: Some(text.to_owned()),
+            }
+        }
+        Err(_) => ArtifactFilePreview {
+            total_bytes,
+            truncated: total_bytes > 0,
+            encoding: "binary",
+            content: None,
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Shared {
     root: PathBuf,
