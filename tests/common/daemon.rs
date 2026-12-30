@@ -111,6 +111,7 @@ impl Running {
                 GetProjectStatusRequest {
                     project_id: project.into(),
                     request_id: uuid::Uuid::new_v4().to_string(),
+                    ..Default::default()
                 },
             ))
             .await

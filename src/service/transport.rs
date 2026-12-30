@@ -184,6 +184,13 @@ impl MasterService for Master {
         Master::get_project_status(self, request).await
     }
 
+    async fn wait_for_status(
+        &self,
+        request: Request<rpc::WaitForStatusRequest>,
+    ) -> Result<Response<rpc::WaitForStatusResponse>, Status> {
+        Master::wait_for_status(self, request).await
+    }
+
     async fn get_project_metrics(
         &self,
         request: Request<rpc::GetProjectMetricsRequest>,

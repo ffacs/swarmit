@@ -226,12 +226,13 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
   const all = listTools({ readOnly: false });
   const ro = listTools({ readOnly: true });
   assert.equal(all.length, TOOL_DEFINITIONS.length);
-  assert.equal(all.length, 12);
-  assert.equal(ro.length, 7);
+  assert.equal(all.length, 13);
+  assert.equal(ro.length, 8);
   assert.deepEqual(
     ro.map((t) => t.name),
     [
       "swarmit_status",
+      "swarmit_wait",
       "swarmit_metrics",
       "swarmit_artifacts",
       "swarmit_task_show",
@@ -311,7 +312,7 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
 
     // 2. List tools
     const listed = await client.request(4, "tools/list");
-    assert.equal(listed.result.tools.length, 12);
+    assert.equal(listed.result.tools.length, 13);
 
     // 3. Status & metrics
     const statusRes = await client.request(5, "tools/call", {
@@ -332,6 +333,37 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
       "--request-id",
       "req-status",
     ]);
+
+    const statusFiltered = JSON.parse(
+      (await client.request("5b", "tools/call", {
+        name: "swarmit_status",
+        arguments: { current_only: true, since: "epoch.true.3" },
+      })).result.content[0].text,
+    );
+    assert.ok(statusFiltered.argv.includes("--current-only"));
+    assert.ok(statusFiltered.argv.includes("--since"));
+    assert.ok(statusFiltered.argv.includes("epoch.true.3"));
+
+    const waitRes = JSON.parse(
+      (await client.request("5c", "tools/call", {
+        name: "swarmit_wait",
+        arguments: {
+          since_graph_version: 2,
+          task_ids: ["t1", "t2"],
+          current_only: true,
+          timeout_ms: 12000,
+        },
+      })).result.content[0].text,
+    );
+    assert.deepEqual(waitRes.argv.slice(0, 2), ["status", "--wait"]);
+    assert.ok(waitRes.argv.includes("--since-graph-version"));
+    assert.ok(waitRes.argv.includes("2"));
+    assert.ok(waitRes.argv.includes("--task"));
+    assert.ok(waitRes.argv.includes("t1"));
+    assert.ok(waitRes.argv.includes("t2"));
+    assert.ok(waitRes.argv.includes("--current-only"));
+    assert.ok(waitRes.argv.includes("--timeout-ms"));
+    assert.ok(waitRes.argv.includes("12000"));
 
     const metricsRes = await client.request(6, "tools/call", {
       name: "swarmit_metrics",
@@ -514,7 +546,7 @@ test("MCP server reports missing startup config as isError and honors --read-onl
   });
 
   const listed = await client.request(1, "tools/list");
-  assert.equal(listed.result.tools.length, 7);
+  assert.equal(listed.result.tools.length, 8);
 
   const denied = await client.request(2, "tools/call", {
     name: "swarmit_task_delete",

@@ -77,6 +77,30 @@ impl Client {
         self.unary_until(body, None, invoke).await
     }
 
+    /// Call one long-running unary method (e.g. WaitForStatus) with an explicit timeout.
+    pub async fn unary_with_timeout<
+        I: Clone,
+        O,
+        F: Future<Output = Result<Response<O>, Status>>,
+    >(
+        &self,
+        body: &I,
+        timeout: Duration,
+        invoke: impl FnOnce(GrpcClient, Request<I>) -> F,
+    ) -> Result<Reply<O>, Status> {
+        let mut request = Request::new(body.clone());
+        let sent_at = Instant::now();
+        let end = sent_at + timeout;
+        request.set_timeout(timeout);
+        let reply = time::timeout_at(end, invoke(self.stub.clone(), request))
+            .await
+            .map_err(|_| Status::deadline_exceeded("Master request timed out"))??;
+        Ok(Reply {
+            sent_at,
+            body: reply.into_inner(),
+        })
+    }
+
     /// Bound attempts and backoff by the same local deadline. A timeout
     /// does not say whether a request has already committed.
     pub async fn unary_until<I: Clone, O, F: Future<Output = Result<Response<O>, Status>>>(

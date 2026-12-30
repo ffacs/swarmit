@@ -7,6 +7,8 @@ package swarmit.v1;
 // operation with its original request_id. New waits and heartbeats need new IDs.
 service MasterService {
   rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
+  // Wait until project status satisfies the requested condition or timeout_ms elapses.
+  rpc WaitForStatus(WaitForStatusRequest) returns (WaitForStatusResponse);
   rpc GetProjectMetrics(GetProjectMetricsRequest) returns (GetProjectMetricsResponse);
   // Member-visible listing of registered project artifacts without storage URIs.
   rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
@@ -66,6 +68,10 @@ message GetProjectStatusRequest {
   string project_id = 1;
   string request_id = 2;
   reserved 3;
+  // When true, omit DELETED and REPLACED historical tasks.
+  bool current_only = 4;
+  // Opaque cursor from a prior response to request incremental changes.
+  optional string since = 5;
 }
 
 message GetProjectStatusResponse {
@@ -76,6 +82,24 @@ message GetProjectStatusResponse {
   repeated Decision pending_decisions = 5;
   reserved 6;
   repeated TaskStatus tasks = 7;
+  optional string cursor = 8;
+  bool delta = 9;
+}
+
+message WaitForStatusRequest {
+  string project_id = 1;
+  string request_id = 2;
+  optional string since_cursor = 3;
+  optional uint64 since_graph_version = 4;
+  repeated string task_ids = 5;
+  bool until_complete = 6;
+  bool current_only = 7;
+  uint32 timeout_ms = 8;
+}
+
+message WaitForStatusResponse {
+  GetProjectStatusResponse status = 1;
+  bool timed_out = 2;
 }
 
 message GetProjectMetricsRequest {

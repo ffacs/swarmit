@@ -204,6 +204,38 @@ impl Session {
         .await;
         result.with_context(|| format!("request {:?}", self.request_id))
     }
+
+    pub async fn invoke_with_timeout<
+        I: Clone + prost::Message,
+        O,
+        F: Future<Output = Result<Response<O>, Status>>,
+    >(
+        &self,
+        body: &I,
+        timeout: Duration,
+        method: impl FnOnce(GrpcClient, Request<I>) -> F,
+        render: impl FnOnce(&mut dyn Write, O, bool) -> Result<()>,
+    ) -> Result<()> {
+        let result = async {
+            ensure!(
+                body.encoded_len() <= service::MAX_REQUEST_BYTES,
+                "request exceeds the {} byte gRPC limit",
+                service::MAX_REQUEST_BYTES
+            );
+            let reply = self
+                .client
+                .unary_with_timeout(body, timeout, method)
+                .await
+                .map_err(diagnostic)?
+                .body;
+            let mut out = io::stdout().lock();
+            render(&mut out, reply, self.json)?;
+            out.flush()?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        result.with_context(|| format!("request {:?}", self.request_id))
+    }
 }
 
 // Preserve punctuation and non-ASCII text without letting a remote line

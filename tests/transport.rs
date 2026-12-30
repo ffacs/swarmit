@@ -24,6 +24,7 @@ fn read() -> GetProjectStatusRequest {
     GetProjectStatusRequest {
         project_id: project(),
         request_id: "view".into(),
+        ..Default::default()
     }
 }
 

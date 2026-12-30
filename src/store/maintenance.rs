@@ -177,6 +177,7 @@ impl Store {
             *schedule = next;
         }
         self.notify_waiters(project);
+        self.notify_status(project);
         self.try_cleanup_uploads(project);
         Ok(result)
     }

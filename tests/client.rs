@@ -99,6 +99,7 @@ async fn a_lost_response_after_commit_creates_one_task_and_reuses_the_receipt() 
     let check = GetProjectStatusRequest {
         project_id: "survey".into(),
         request_id: "read".into(),
+        ..Default::default()
     };
     let current = client
         .unary(&check, |mut stub, request| async move {

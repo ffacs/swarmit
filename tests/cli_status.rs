@@ -155,3 +155,93 @@ async fn task_history_maps_splits_and_blocked_successors() {
     live.close().await;
     thread.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn status_supports_current_only_incremental_cursor_and_wait() {
+    let (master, _, writer, thread) = support::setup(|| Store::open(":memory:")).await;
+    let live = grpc::Running::start(master).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let (active_id, deleted_id) = writer
+        .call(|s| {
+            let active = add(s, "active", b"1", &[]);
+            let retired = add(s, "retired", b"2", &[]);
+            s.delete_task(admin("del"), &retired, None)?;
+            Ok((active, retired))
+        })
+        .await
+        .unwrap();
+
+    // --current-only omits historical tasks and returns a cursor
+    let cur =
+        json(client(dir.path(), &live.endpoint, "member").args(["status", "--current-only"])).await;
+    assert_eq!(cur["current_only"], true);
+    assert_eq!(cur["delta"], false);
+    let cursor = cur["cursor"].as_str().unwrap().to_owned();
+    let ids: Vec<&str> = cur["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![active_id.as_str()]);
+    assert!(!ids.contains(&deleted_id.as_str()));
+
+    // --since with unchanged cursor returns empty delta
+    let same = json(client(dir.path(), &live.endpoint, "member").args([
+        "status",
+        "--current-only",
+        "--since",
+        &cursor,
+    ]))
+    .await;
+    assert_eq!(same["delta"], true);
+    assert_eq!(same["cursor"], cursor);
+    assert!(same["tasks"].as_array().unwrap().is_empty());
+
+    // --wait times out cleanly when task remains pending
+    let timed = json(client(dir.path(), &live.endpoint, "member").args([
+        "status",
+        "--wait",
+        "--current-only",
+        "--task",
+        &active_id,
+        "--timeout-ms",
+        "120",
+    ]))
+    .await;
+    assert_eq!(timed["timed_out"], true);
+    assert_eq!(timed["project_complete"], false);
+
+    // --wait wakes immediately when the watched task completes
+    let writer_bg = writer.clone();
+    let bg = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        writer_bg
+            .call(|s| {
+                let take = claim(s, "worker", "take");
+                common::success(s, "worker", "done", &take, b"{\"ok\":true}");
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    let woken = json(client(dir.path(), &live.endpoint, "member").args([
+        "status",
+        "--wait",
+        "--current-only",
+        "--task",
+        &active_id,
+        "--timeout-ms",
+        "5000",
+    ]))
+    .await;
+    bg.await.unwrap();
+    assert_eq!(woken["timed_out"], false);
+    assert_eq!(woken["project_complete"], true);
+    assert_eq!(woken["tasks"][0]["status"], "DONE");
+    assert_ne!(woken["cursor"].as_str().unwrap(), cursor);
+
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}

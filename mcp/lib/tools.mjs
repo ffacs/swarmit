@@ -231,7 +231,7 @@ export const TOOL_DEFINITIONS = [
     name: "swarmit_status",
     readOnly: true,
     description:
-      "Get live project status from Swarmit: graph version, completion state, pending decisions requiring attention, current tasks, and task history.",
+      "Get live project status from Swarmit: graph version, completion state, pending decisions requiring attention, current tasks, and (unless current_only is true) task history. Pass current_only=true or a prior cursor in since to keep responses compact.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -242,6 +242,61 @@ export const TOOL_DEFINITIONS = [
       type: "object",
       additionalProperties: false,
       properties: {
+        current_only: {
+          type: "boolean",
+          description: "When true, omit historical DELETED and REPLACED tasks and return a cursor for incremental polling.",
+        },
+        since: {
+          type: "string",
+          description: "Opaque cursor from a previous swarmit_status or swarmit_wait response to fetch only changed tasks.",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_wait",
+    readOnly: true,
+    description:
+      "Block until project status changes, specified tasks finish/fail, the project completes, or pending_decisions appear (or until timeout_ms elapses). Prefer this over repeated polling of swarmit_status.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        since_cursor: {
+          type: "string",
+          description: "Return as soon as the project cursor advances past this value.",
+        },
+        since_graph_version: {
+          type: "integer",
+          minimum: 0,
+          description: "Return as soon as graph_version exceeds this value.",
+        },
+        task_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Return when all listed tasks reach a terminal state or any listed task becomes FAILED.",
+        },
+        until_complete: {
+          type: "boolean",
+          description: "Return when project_complete is true or pending_decisions is non-empty (default when no other condition is provided).",
+        },
+        current_only: {
+          type: "boolean",
+          description: "When true, omit historical DELETED and REPLACED tasks from the returned status.",
+        },
+        timeout_ms: {
+          type: "integer",
+          minimum: 0,
+          maximum: 300000,
+          description: "Maximum wait duration in milliseconds (default 30000, max 300000).",
+        },
         request_id: REQUEST_ID_PROP,
       },
     },
@@ -592,8 +647,69 @@ export function buildCliInvocation(toolName, rawArgs, config) {
   const common = buildCommonFlags(config, requestId);
 
   switch (toolName) {
-    case "swarmit_status":
-      return { argv: ["status", ...common], stdin: undefined };
+    case "swarmit_status": {
+      const argv = ["status"];
+      if (args.current_only !== undefined) {
+        if (typeof args.current_only !== "boolean") {
+          throw new ValidationError("current_only must be a boolean");
+        }
+        if (args.current_only) argv.push("--current-only");
+      }
+      const since = optionalNonBlankString(args.since, "since");
+      if (since !== undefined) {
+        argv.push("--since", since);
+      }
+      argv.push(...common);
+      return { argv, stdin: undefined };
+    }
+
+    case "swarmit_wait": {
+      const argv = ["status", "--wait"];
+      const sinceCursor = optionalNonBlankString(args.since_cursor, "since_cursor");
+      if (sinceCursor !== undefined) {
+        argv.push("--since", sinceCursor);
+      }
+      if (args.since_graph_version !== undefined) {
+        if (
+          typeof args.since_graph_version !== "number" ||
+          !Number.isSafeInteger(args.since_graph_version) ||
+          args.since_graph_version < 0
+        ) {
+          throw new ValidationError("since_graph_version must be a non-negative safe integer");
+        }
+        argv.push("--since-graph-version", String(args.since_graph_version));
+      }
+      for (const id of optionalStringArray(args.task_ids, "task_ids")) {
+        argv.push("--task", id);
+      }
+      if (args.until_complete !== undefined) {
+        if (typeof args.until_complete !== "boolean") {
+          throw new ValidationError("until_complete must be a boolean");
+        }
+        if (args.until_complete) argv.push("--until-complete");
+      }
+      if (args.current_only !== undefined) {
+        if (typeof args.current_only !== "boolean") {
+          throw new ValidationError("current_only must be a boolean");
+        }
+        if (args.current_only) argv.push("--current-only");
+      }
+      let waitTimeoutMs = 30_000;
+      if (args.timeout_ms !== undefined) {
+        if (
+          typeof args.timeout_ms !== "number" ||
+          !Number.isSafeInteger(args.timeout_ms) ||
+          args.timeout_ms < 0 ||
+          args.timeout_ms > 300_000
+        ) {
+          throw new ValidationError("timeout_ms must be an integer between 0 and 300000");
+        }
+        waitTimeoutMs = args.timeout_ms;
+        argv.push("--timeout-ms", String(waitTimeoutMs));
+      }
+      argv.push(...common);
+      return { argv, stdin: undefined, minTimeoutMs: waitTimeoutMs + 10_000 };
+    }
 
     case "swarmit_metrics":
       return { argv: ["status", "--metrics", ...common], stdin: undefined };
@@ -777,12 +893,17 @@ export function runSwarmitCli({
 }
 
 export async function callTool(toolName, rawArgs, config, { signal, runner = runSwarmitCli } = {}) {
-  const { argv, stdin } = buildCliInvocation(toolName, rawArgs, config);
+  const { argv, stdin, minTimeoutMs } = buildCliInvocation(toolName, rawArgs, config);
+  const configuredTimeout = config.timeoutMs ?? 60_000;
+  const effectiveTimeout =
+    minTimeoutMs !== undefined && configuredTimeout > 0
+      ? Math.max(configuredTimeout, minTimeoutMs)
+      : configuredTimeout;
   const result = await runner({
     bin: config.swarmitBin || "swarmit",
     argv,
     stdin,
-    timeoutMs: config.timeoutMs ?? 60_000,
+    timeoutMs: effectiveTimeout,
     signal,
     env: config.env ?? process.env,
   });

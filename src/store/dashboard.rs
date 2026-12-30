@@ -1,17 +1,107 @@
 //! A cursor is valid for one project on one running writer. Each browser
 //! can resume independently. A new writer sends a fresh baseline.
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
 use super::*;
 
-#[derive(Serialize)]
-pub(crate) struct Dashboard {
-    cursor: String,
-    delta: bool,
-    current_only: bool,
+#[derive(Debug, Serialize)]
+pub struct Dashboard {
+    pub cursor: String,
+    pub delta: bool,
+    pub current_only: bool,
     #[serde(flatten)]
-    status: ProjectStatus,
+    pub status: ProjectStatus,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StatusWait {
+    pub since_cursor: Option<String>,
+    pub since_graph_version: Option<u64>,
+    pub task_ids: Vec<String>,
+    pub until_complete: bool,
+    pub current_only: bool,
+}
+
+pub(crate) enum StatusWaitCheck {
+    Ready(Dashboard),
+    Pending {
+        changes: watch::Receiver<u64>,
+        expiry: Option<Instant>,
+    },
 }
 
 impl Store {
+    pub(crate) fn status_wait_check(
+        &mut self,
+        call: Call<'_>,
+        wait: &StatusWait,
+    ) -> Result<StatusWaitCheck> {
+        call.authorize(Role::Member)?;
+        let project = call.project;
+        let start = Instant::now();
+        let now = self.reclaim_due(project)?;
+        let dash = self.dashboard(call, wait.since_cursor.as_deref(), wait.current_only)?;
+        let any_explicit = wait.since_cursor.is_some()
+            || wait.since_graph_version.is_some()
+            || !wait.task_ids.is_empty()
+            || wait.until_complete;
+        let wait_complete = wait.until_complete || !any_explicit;
+
+        let mut ready = false;
+        if let Some(since) = wait.since_cursor.as_deref()
+            && dash.cursor != since
+        {
+            ready = true;
+        }
+        if let Some(ver) = wait.since_graph_version
+            && dash.status.graph_version > ver
+        {
+            ready = true;
+        }
+        if wait_complete
+            && (dash.status.project_complete || !dash.status.pending_decisions.is_empty())
+        {
+            ready = true;
+        }
+        if !ready && !wait.task_ids.is_empty() {
+            let mut all_settled = true;
+            let mut stmt = self
+                .db
+                .prepare_cached("SELECT status FROM tasks WHERE project_id=?1 AND task_id=?2")?;
+            for id in &wait.task_ids {
+                let state: Option<Status> =
+                    stmt.query_row([project, id], |r| r.get(0)).optional()?;
+                match state {
+                    Some(Status::Failed) => {
+                        ready = true;
+                        break;
+                    }
+                    Some(Status::Pending | Status::Running) => {
+                        all_settled = false;
+                    }
+                    _ => (),
+                }
+            }
+            if all_settled {
+                ready = true;
+            }
+        }
+        if ready {
+            return Ok(StatusWaitCheck::Ready(dash));
+        }
+        let expires_at: Option<i64> = self
+            .db
+            .prepare_cached(
+                "SELECT min(expires_at) FROM attempts WHERE project_id=?1 AND ended_at IS NULL",
+            )?
+            .query_row([project], |r| r.get(0))?;
+        let expiry =
+            expires_at.and_then(|end| start.checked_add(Duration::from_millis(end.abs_diff(now))));
+        let changes = self.subscribe_status(project);
+        Ok(StatusWaitCheck::Pending { changes, expiry })
+    }
+
     pub(crate) fn dashboard(
         &mut self,
         call: Call<'_>,

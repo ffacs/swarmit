@@ -1,12 +1,14 @@
 mod snapshot;
 
 use super::connect::{Project, json, text, utc};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Args;
-use std::io::Write;
+use serde::Serialize;
+use std::{io::Write, time::Duration};
 use swarmit::{
     rpc::{
         GetProjectMetricsRequest, GetProjectMetricsResponse, GetProjectStatusRequest, TaskState,
+        WaitForStatusRequest,
     },
     schedule::Status as State,
     store::{Decision, ProjectStatus, TaskStatus},
@@ -15,10 +17,57 @@ use swarmit::{
 #[derive(Args)]
 pub struct Status {
     /// Show lifetime queue, execution, failure and retry statistics.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["wait", "current_only", "since"])]
     metrics: bool,
+    /// Omit historical DELETED and REPLACED tasks and return an incremental cursor.
+    #[arg(long)]
+    current_only: bool,
+    /// Opaque cursor from a prior status response to fetch incremental changes.
+    #[arg(long, value_name = "CURSOR")]
+    since: Option<String>,
+    /// Wait until project state satisfies the requested condition or --timeout-ms elapses.
+    #[arg(long)]
+    wait: bool,
+    /// Wait until graph_version exceeds this value (requires --wait).
+    #[arg(long, value_name = "VERSION", requires = "wait")]
+    since_graph_version: Option<u64>,
+    /// Wait until all listed tasks reach a terminal state or any fails (requires --wait).
+    #[arg(long = "task", value_name = "ID", requires = "wait")]
+    task_ids: Vec<String>,
+    /// Wait until project_complete is true or pending_decisions is non-empty (requires --wait).
+    #[arg(long, requires = "wait")]
+    until_complete: bool,
+    /// Maximum wait duration in milliseconds, 0..=300000 (requires --wait).
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 30_000,
+        value_parser = clap::value_parser!(u32).range(..=300_000),
+        requires = "wait"
+    )]
+    timeout_ms: u32,
     #[command(flatten)]
     project: Project,
+}
+
+#[derive(Serialize)]
+struct CursorStatus<'a> {
+    cursor: &'a str,
+    delta: bool,
+    current_only: bool,
+    #[serde(flatten)]
+    status: &'a ProjectStatus,
+}
+
+#[derive(Serialize)]
+struct WaitStatus<'a> {
+    timed_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<&'a str>,
+    delta: bool,
+    current_only: bool,
+    #[serde(flatten)]
+    status: &'a ProjectStatus,
 }
 
 impl Status {
@@ -47,19 +96,77 @@ impl Status {
                 )
                 .await;
         }
+        if self.wait {
+            let current_only = self.current_only;
+            let body = WaitForStatusRequest {
+                project_id: s.project.clone(),
+                request_id: s.request_id.clone(),
+                since_cursor: self.since,
+                since_graph_version: self.since_graph_version,
+                task_ids: self.task_ids,
+                until_complete: self.until_complete,
+                current_only,
+                timeout_ms: self.timeout_ms,
+            };
+            let client_timeout = Duration::from_millis(u64::from(self.timeout_ms))
+                .saturating_add(Duration::from_secs(10));
+            return s
+                .invoke_with_timeout(
+                    &body,
+                    client_timeout,
+                    |mut c, r| async move { c.wait_for_status(r).await },
+                    |out, reply, machine| {
+                        let status = reply.status.context("missing status in wait response")?;
+                        let decoded = snapshot::decode(&body.project_id, status)?;
+                        if machine {
+                            json(
+                                out,
+                                WaitStatus {
+                                    timed_out: reply.timed_out,
+                                    cursor: decoded.cursor.as_deref(),
+                                    delta: decoded.delta,
+                                    current_only,
+                                    status: &decoded.status,
+                                },
+                            )
+                        } else {
+                            if reply.timed_out {
+                                writeln!(out, "Timed out waiting for status change.")?;
+                            }
+                            report(out, &decoded.status)
+                        }
+                    },
+                )
+                .await;
+        }
+        let current_only = self.current_only;
         let body = GetProjectStatusRequest {
             project_id: s.project.clone(),
             request_id: s.request_id.clone(),
+            current_only,
+            since: self.since,
         };
         s.invoke(
             &body,
             |mut c, r| async move { c.get_project_status(r).await },
             |out, reply, machine| {
-                let view = snapshot::decode(&body, reply)?;
+                let decoded = snapshot::decode(&body.project_id, reply)?;
                 if machine {
-                    json(out, &view)
+                    if let Some(cursor) = decoded.cursor.as_deref() {
+                        json(
+                            out,
+                            CursorStatus {
+                                cursor,
+                                delta: decoded.delta,
+                                current_only,
+                                status: &decoded.status,
+                            },
+                        )
+                    } else {
+                        json(out, &decoded.status)
+                    }
                 } else {
-                    report(out, &view)
+                    report(out, &decoded.status)
                 }
             },
         )

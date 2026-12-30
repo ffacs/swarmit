@@ -190,6 +190,7 @@ impl Store {
         }
         self.maintenance_inputs.remove(project);
         self.notify_waiters(project);
+        self.notify_status(project);
         self.try_cleanup_uploads(project);
         Ok(now)
     }

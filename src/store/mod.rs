@@ -37,6 +37,7 @@ pub use artifacts::{Artifact, ArtifactKind, ArtifactSummary, PinnedArtifact, Pro
 pub use attachments::{Attachment, Download, PreparedUpload, Upload, UploadHeader};
 pub(crate) use attachments::{DownloadReader, valid_name as valid_attachment_name};
 pub use batch::{BatchCreated, BatchTask, Rebuild};
+pub(crate) use dashboard::{Dashboard, StatusWait, StatusWaitCheck};
 pub use delivery::{
     CheckedDelivery, Delivered, DeliveryExtras, DeliveryPreflight, Outcome, RevisionCheck,
 };
@@ -220,6 +221,7 @@ pub struct Store {
     db: Connection,
     schedules: HashMap<String, Schedule>,
     dispatch_changes: HashMap<String, leases::Waiters>,
+    status_changes: HashMap<String, tokio::sync::watch::Sender<u64>>,
     maintenance_timers: HashMap<String, std::sync::Weak<()>>,
     maintenance_inputs: HashMap<String, std::sync::Arc<MaintenanceInput>>,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
@@ -458,6 +460,7 @@ impl Store {
             shared: startup.and_then(|s| s.shared).map(Into::into),
             schedules,
             dispatch_changes: HashMap::new(),
+            status_changes: HashMap::new(),
             maintenance_timers: HashMap::new(),
             maintenance_inputs: HashMap::new(),
             policy,
@@ -474,6 +477,23 @@ impl Store {
     /// Replays observe time as well, even when they leave the deadline alone.
     pub(crate) fn observed_at(&self) -> i64 {
         self.observed_at
+    }
+
+    pub(crate) fn subscribe_status(&mut self, project: &str) -> tokio::sync::watch::Receiver<u64> {
+        self.status_changes
+            .entry(project.to_owned())
+            .or_insert_with(|| tokio::sync::watch::channel(0).0)
+            .subscribe()
+    }
+
+    pub(super) fn notify_status(&mut self, project: &str) {
+        if let Some(tx) = self.status_changes.get(project) {
+            let next = tx.borrow().wrapping_add(1);
+            let _ = tx.send(next);
+            if tx.receiver_count() == 0 {
+                self.status_changes.remove(project);
+            }
+        }
     }
 
     /// A deterministic rejection rolls back the operation but keeps its
@@ -584,6 +604,7 @@ impl Store {
             {
                 self.maintenance_inputs.remove(call.project);
                 self.notify_waiters(call.project);
+                self.notify_status(call.project);
             }
         }
         self.try_cleanup_uploads(call.project);

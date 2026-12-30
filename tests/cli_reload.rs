@@ -39,6 +39,7 @@ async fn existing_connections_lose_admin_details_and_replay_rights_after_reload(
             GetProjectStatusRequest {
                 project_id: "survey".into(),
                 request_id: "same".into(),
+                ..Default::default()
             },
         )
     };
