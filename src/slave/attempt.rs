@@ -215,9 +215,13 @@ async fn publish(
     shutdown: &CancellationToken,
 ) -> Result<Delivered> {
     active(cancel)?;
-    match exchange(submission.request_id(), cancel, shutdown, || {
-        submission.send()
-    })
+    match exchange(
+        submission.request_id(),
+        cancel,
+        shutdown,
+        || submission.send_once(),
+        || submission.send(),
+    )
     .await
     {
         Err(error) => Err(submission.unconfirmed(error)),
@@ -244,11 +248,12 @@ impl Submission {
     }
 }
 
-async fn exchange<F: Future<Output = Result<Delivered>>>(
+async fn exchange<F: Future<Output = Result<Delivered>>, G: Future<Output = Result<Delivered>>>(
     request_id: &str,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
     mut send: impl FnMut() -> F,
+    final_lookup: impl FnOnce() -> G,
 ) -> Result<Delivered> {
     // Retry only this immutable request during a disconnect. Bound the
     // window even if a broken Master still accepts every renewal.
@@ -283,7 +288,7 @@ async fn exchange<F: Future<Output = Result<Delivered>>>(
     tokio::select! {
         biased;
         _ = shutdown.cancelled() => Err(Error::Cancelled),
-        result = time::timeout(Duration::from_secs(5), send()) =>
+        result = time::timeout(Duration::from_secs(5), final_lookup()) =>
             result.map_err(|_| interrupted())?,
     }
 }
@@ -299,19 +304,25 @@ mod tests {
             let cancel = CancellationToken::new();
             let start = Instant::now();
             let mut sent = Vec::new();
-            let result = exchange("delivery", &cancel, &cancel, || {
-                sent.push(start.elapsed().as_secs());
-                std::future::ready(if recovers && sent.len() == 4 {
-                    Ok(Delivered {
-                        delivery_id: "accepted".into(),
-                        status: crate::schedule::Status::Done,
-                        integrated_revision: Some("S0".into()),
-                        replacements: Default::default(),
+            let result = exchange(
+                "delivery",
+                &cancel,
+                &cancel,
+                || {
+                    sent.push(start.elapsed().as_secs());
+                    std::future::ready(if recovers && sent.len() == 4 {
+                        Ok(Delivered {
+                            delivery_id: "accepted".into(),
+                            status: crate::schedule::Status::Done,
+                            integrated_revision: Some("S0".into()),
+                            replacements: Default::default(),
+                        })
+                    } else {
+                        Err(tonic::Status::unavailable("offline").into())
                     })
-                } else {
-                    Err(tonic::Status::unavailable("offline").into())
-                })
-            })
+                },
+                || std::future::ready(Err(tonic::Status::unavailable("offline").into())),
+            )
             .await;
             assert_eq!(sent[..4], [0, 1, 3, 7]);
             if recovers {

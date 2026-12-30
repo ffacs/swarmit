@@ -17,6 +17,7 @@ impl<A: Agent> Runner<A> {
         let project_id = self.remote.project();
         let mut stopped = None;
         let mut rejected = None;
+        let mut empty_delay = Duration::ZERO;
         loop {
             let id = uuid::Uuid::new_v4().to_string();
             let lease = match reconnect(shutdown, &id, || self.remote.wait_for_task(&id)).await {
@@ -26,8 +27,19 @@ impl<A: Agent> Runner<A> {
                     pause(shutdown, Duration::from_millis(250)).await?;
                     continue;
                 }
-                Ok(Some(lease)) => lease,
-                Ok(None) => continue,
+                Ok(Some(lease)) => {
+                    empty_delay = Duration::ZERO;
+                    lease
+                }
+                Ok(None) => {
+                    empty_delay = if empty_delay.is_zero() {
+                        Duration::from_millis(100)
+                    } else {
+                        (empty_delay * 2).min(Duration::from_secs(1))
+                    };
+                    pause(shutdown, transfer::jitter(empty_delay)).await?;
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             let binding = lease.task.binding.clone();
@@ -94,7 +106,8 @@ async fn confirm(result: Result<Delivered>, shutdown: &CancellationToken) -> Res
     match result {
         Err(Error::Unconfirmed { submission, cause }) if matches!(&*cause, Error::Rpc(s) if service::retryable(s)) =>
         {
-            let replay = reconnect(shutdown, submission.request_id(), || submission.send()).await;
+            let replay =
+                reconnect(shutdown, submission.request_id(), || submission.send_once()).await;
             replay.map_err(|error| submission.unconfirmed(error))
         }
         other => other,
@@ -115,8 +128,9 @@ async fn reconnect<T, F: Future<Output = Result<T>>>(
         };
         match result {
             Err(Error::Rpc(s)) if service::retryable(&s) => {
-                tracing::warn!(request_id, code=?s.code(), ?delay, "reconnecting to Master");
-                pause(shutdown, delay).await?;
+                let wait = transfer::jitter(delay);
+                tracing::warn!(request_id, code=?s.code(), delay=?wait, "reconnecting to Master");
+                pause(shutdown, wait).await?;
                 delay = (delay * 2).min(Duration::from_secs(30));
             }
             other => return other,

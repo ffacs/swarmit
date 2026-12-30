@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path, sync::Arc};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{transfer::*, *};
@@ -172,25 +173,44 @@ async fn receive(
     expected: &Attachment,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let mut hash = Sha256::new();
-    let mut left = expected.size_bytes;
-    while let Some(chunk) = progress(cancel, stream.message()).await? {
-        if chunk.data.is_empty() || chunk.data.len() as u64 > left {
-            return Err(Error::CorruptInput);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
+    let guard = batch.clone();
+    let writer = tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
+        let _guard = guard;
+        let mut hash = Sha256::new();
+        while let Some(data) = rx.blocking_recv() {
+            file.write_all(&data)?;
+            hash.update(&data);
         }
-        left -= chunk.data.len() as u64;
-        (file, hash) = batch
-            .disk(move || {
-                file.write_all(&chunk.data)?;
-                hash.update(&chunk.data);
-                Ok((file, hash))
-            })
-            .await?;
+        Ok(hash.finalize().into())
+    });
+
+    let mut left = expected.size_bytes;
+    let stream_result: Result<()> = async {
+        while let Some(chunk) = progress(cancel, stream.message()).await? {
+            if chunk.data.is_empty() || chunk.data.len() as u64 > left {
+                return Err(Error::CorruptInput);
+            }
+            left -= chunk.data.len() as u64;
+            if tx.send(chunk.data).await.is_err() {
+                // Writer exited early with an I/O error; collect it below.
+                break;
+            }
+        }
+        Ok(())
     }
-    if left != 0 || !expected.matches_sha256(&hash.finalize()) {
+    .await;
+
+    // Always close the channel and join the writer so the file handle and
+    // batch guard are released before any partial cleanup or Arc::try_unwrap.
+    drop(tx);
+    let write_result = writer.await.map_err(|_| Error::Stopped)?;
+    stream_result?;
+    let digest = write_result?;
+    if left != 0 || !expected.matches_sha256(&digest) {
         return Err(Error::CorruptInput);
     }
-    batch.disk(move || Ok(file.flush()?)).await
+    Ok(())
 }
 
 #[cfg(test)]

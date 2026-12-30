@@ -118,6 +118,16 @@ impl Submission {
             .await?;
         receipt(&self.body, reply.body)
     }
+
+    pub(super) async fn send_once(&self) -> Result<Delivered> {
+        let reply = self
+            .client
+            .unary_once(&self.body, None, |mut stub, req| async move {
+                stub.deliver_task(req).await
+            })
+            .await?;
+        receipt(&self.body, reply.body)
+    }
 }
 
 fn receipt(

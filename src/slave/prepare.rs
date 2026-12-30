@@ -1,6 +1,6 @@
 //! Prepare the Worker context and its private inputs as one operation.
 //! Only the Slave retains the assignment, locations, and local path mapping.
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use tokio_util::sync::CancellationToken;
 
@@ -46,25 +46,58 @@ impl Remote {
             Ok((Arc::new(Workspace::create(parent)?), shared))
         })
         .await?;
-        let attachments = self.download_inputs(&task, workspace.clone(), cancel).await;
+        let step = cancel.child_token();
+        let download_stop = step.clone();
+        let checkout_stop = step.clone();
         let project = self.project.clone();
+        let checkout_ws = workspace.clone();
+        let checkout_task = task.clone();
+        let checkout_shared = shared.clone();
+
+        let (attachments, checked_out) = tokio::join!(
+            async {
+                let res = self
+                    .download_inputs(&task, workspace.clone(), &download_stop)
+                    .await;
+                if res.is_err() {
+                    download_stop.cancel();
+                }
+                res
+            },
+            async {
+                let stop = checkout_stop.clone();
+                let res = blocking(move || {
+                    active(&stop)?;
+                    let mut prepared = Prepared {
+                        project,
+                        task: checkout_task,
+                        workspace: checkout_ws,
+                        shared: checkout_shared,
+                        local: LocalInputs::default(),
+                    };
+                    prepared.checkout(&stop)?;
+                    Ok(prepared)
+                })
+                .await;
+                if res.is_err() {
+                    checkout_stop.cancel();
+                }
+                res
+            }
+        );
+
         let signal = cancel.clone();
-        // On any error, including a failed download, drop the entire
-        // workspace on the blocking pool before reporting the failure.
+        // On any error, including a failed download or checkout, drop the
+        // entire workspace on the blocking pool before reporting the failure.
         blocking(move || {
-            let attachments = attachments?;
-            active(&signal)?;
-            let mut prepared = Prepared {
-                project,
-                task,
-                workspace,
-                shared,
-                local: LocalInputs {
-                    attachments,
-                    artifacts: BTreeMap::new(),
-                },
+            let _workspace = workspace;
+            let (attachments, mut prepared) = match (attachments, checked_out) {
+                (Ok(attachments), Ok(prepared)) => (attachments, prepared),
+                (Err(Error::Cancelled), Err(err)) if !signal.is_cancelled() => return Err(err),
+                (Err(err), _) | (_, Err(err)) => return Err(err),
             };
-            prepared.checkout(&signal)?;
+            prepared.local.attachments = attachments;
+            active(&signal)?;
             let request = AgentRequest::worker(&prepared.project, &prepared.task, &prepared.local)?;
             active(&signal)?;
             Ok((prepared, request))

@@ -10,6 +10,15 @@ use super::*;
 pub(super) const IDLE: Duration = Duration::from_secs(60);
 pub(super) const CHUNK: usize = 256 * 1024;
 
+/// Spread synchronized retries upward by [0%, +25%] so backoff floors stay
+/// deterministic while breaking up thundering herds across parallel Slaves.
+pub(super) fn jitter(base: Duration) -> Duration {
+    let mut byte = [0u8; 1];
+    let _ = getrandom::fill(&mut byte);
+    let extra = base.mul_f64(f64::from(byte[0]) / 1024.0);
+    base.saturating_add(extra)
+}
+
 pub(super) fn active(cancel: &CancellationToken) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
@@ -66,7 +75,7 @@ pub(super) async fn retry<T, F: Future<Output = Result<T>>>(
             None if matches!(error, Error::Rpc(_))
                 && time::Instant::now() + Duration::from_millis(backoff) < reconnect =>
             {
-                let ms = backoff;
+                let ms = jitter(Duration::from_millis(backoff)).as_millis() as u64;
                 backoff = (2 * backoff).min(10_000);
                 ms
             }
