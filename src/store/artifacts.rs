@@ -50,7 +50,48 @@ pub struct PinnedArtifact {
     pub uri: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactSummary {
+    pub id: String,
+    pub kind: ArtifactKind,
+    pub revision: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectArtifacts {
+    pub project_id: String,
+    pub observed_at: i64,
+    pub artifacts: Vec<ArtifactSummary>,
+}
+
 impl Store {
+    /// Live member-visible listing of registered artifacts without storage URIs.
+    pub fn list_artifacts(&mut self, call: Call<'_>) -> Result<ProjectArtifacts> {
+        call.authorize(Role::Member)?;
+        let observed_at = self.reclaim_due(call.project)?;
+        let db = self.db.transaction()?;
+        let mut stmt = db.prepare_cached(
+            "SELECT artifact_id,kind,revision FROM current_artifacts
+             WHERE project_id=?1 ORDER BY artifact_id",
+        )?;
+        let artifacts = stmt
+            .query_map([call.project], |row| {
+                Ok(ArtifactSummary {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    revision: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        db.commit()?;
+        Ok(ProjectArtifacts {
+            project_id: call.project.to_owned(),
+            observed_at,
+            artifacts,
+        })
+    }
+
     /// Trusted Master configuration. Registration is additive. Reopening with
     /// an original seed must never overwrite a revision published since then.
     pub fn configure_project(&mut self, project: &str, seeds: &[Artifact]) -> Result<String> {

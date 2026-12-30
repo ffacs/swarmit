@@ -8,6 +8,8 @@ package swarmit.v1;
 service MasterService {
   rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
   rpc GetProjectMetrics(GetProjectMetricsRequest) returns (GetProjectMetricsResponse);
+  // Member-visible listing of registered project artifacts without storage URIs.
+  rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
   // Administrator-only live read, including tasks retained in history.
   rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
   // Administrator-only snapshot of a failed task and all active descendants.
@@ -79,6 +81,23 @@ message GetProjectStatusResponse {
 message GetProjectMetricsRequest {
   string project_id = 1;
   string request_id = 2;
+}
+
+message ListArtifactsRequest {
+  string project_id = 1;
+  string request_id = 2;
+}
+
+message ArtifactSummary {
+  string id = 1;
+  ArtifactKind kind = 2;
+  optional string revision = 3;
+}
+
+message ListArtifactsResponse {
+  string project_id = 1;
+  int64 observed_at = 2;
+  repeated ArtifactSummary artifacts = 3;
 }
 
 // Project lifetime aggregates. Unknown means and rates are absent.

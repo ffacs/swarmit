@@ -266,6 +266,25 @@ export const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "swarmit_artifacts",
+    readOnly: true,
+    description:
+      "List registered file and Git artifacts in the project with their IDs, kinds (\"file\" or \"git\"), and current revisions (without exposing storage URIs). Call this before submitting tasks with scope grants.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
     name: "swarmit_task_show",
     readOnly: true,
     description:
@@ -578,6 +597,9 @@ export function buildCliInvocation(toolName, rawArgs, config) {
 
     case "swarmit_metrics":
       return { argv: ["status", "--metrics", ...common], stdin: undefined };
+
+    case "swarmit_artifacts":
+      return { argv: ["artifact", "list", ...common], stdin: undefined };
 
     case "swarmit_task_show": {
       const taskId = assertNonBlankString(args.task_id, "task_id");

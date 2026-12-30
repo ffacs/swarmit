@@ -226,13 +226,14 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
   const all = listTools({ readOnly: false });
   const ro = listTools({ readOnly: true });
   assert.equal(all.length, TOOL_DEFINITIONS.length);
-  assert.equal(all.length, 11);
-  assert.equal(ro.length, 6);
+  assert.equal(all.length, 12);
+  assert.equal(ro.length, 7);
   assert.deepEqual(
     ro.map((t) => t.name),
     [
       "swarmit_status",
       "swarmit_metrics",
+      "swarmit_artifacts",
       "swarmit_task_show",
       "swarmit_task_failures",
       "swarmit_task_export",
@@ -310,7 +311,7 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
 
     // 2. List tools
     const listed = await client.request(4, "tools/list");
-    assert.equal(listed.result.tools.length, 11);
+    assert.equal(listed.result.tools.length, 12);
 
     // 3. Status & metrics
     const statusRes = await client.request(5, "tools/call", {
@@ -339,6 +340,13 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     const metricsOut = JSON.parse(metricsRes.result.content[0].text);
     assert.equal(metricsOut.argv[0], "status");
     assert.equal(metricsOut.argv[1], "--metrics");
+
+    const artifactsRes = await client.request("6b", "tools/call", {
+      name: "swarmit_artifacts",
+      arguments: {},
+    });
+    const artifactsOut = JSON.parse(artifactsRes.result.content[0].text);
+    assert.deepEqual(artifactsOut.argv.slice(0, 2), ["artifact", "list"]);
 
     // 4. Hyphenated task ID safely separated by `--`
     const showRes = await client.request(7, "tools/call", {
@@ -506,7 +514,7 @@ test("MCP server reports missing startup config as isError and honors --read-onl
   });
 
   const listed = await client.request(1, "tools/list");
-  assert.equal(listed.result.tools.length, 6);
+  assert.equal(listed.result.tools.length, 7);
 
   const denied = await client.request(2, "tools/call", {
     name: "swarmit_task_delete",

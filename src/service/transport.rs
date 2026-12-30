@@ -191,6 +191,13 @@ impl MasterService for Master {
         Master::get_project_metrics(self, request).await
     }
 
+    async fn list_artifacts(
+        &self,
+        request: Request<rpc::ListArtifactsRequest>,
+    ) -> Result<Response<rpc::ListArtifactsResponse>, Status> {
+        Master::list_artifacts(self, request).await
+    }
+
     async fn get_task(
         &self,
         request: Request<rpc::GetTaskRequest>,

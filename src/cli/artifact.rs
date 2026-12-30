@@ -8,16 +8,22 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
-use swarmit::{artifact::Shared, store::Artifact};
+use swarmit::{
+    artifact::Shared,
+    rpc::{self, ListArtifactsRequest},
+    store::{Artifact, ArtifactKind, ArtifactSummary, ProjectArtifacts},
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    connect::{json, text},
+    connect::{Project, json, text, utc},
     daemon,
 };
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// List registered artifacts for one project without exposing storage URIs.
+    List(Project),
     /// Copy a file into immutable storage and print its JSON descriptor.
     ImportFile {
         #[command(flatten)]
@@ -77,6 +83,10 @@ impl Target {
 
 impl Command {
     pub async fn run(self) -> Result<ExitCode> {
+        if let Self::List(project) = self {
+            list(project).await?;
+            return Ok(ExitCode::SUCCESS);
+        }
         let signal = daemon::stop_signal().context("cannot register shutdown signals")?;
         tokio::pin!(signal);
         let cancel = CancellationToken::new();
@@ -115,6 +125,7 @@ impl Command {
 
     fn import(self, cancel: &CancellationToken) -> Result<Artifact> {
         Ok(match self {
+            Self::List(_) => unreachable!("handled before spawning import"),
             Self::ImportFile { target, source } => target
                 .open()?
                 .import_file(&target.project, &target.artifact_id, source, cancel)
@@ -137,6 +148,70 @@ impl Command {
             }
         })
     }
+}
+
+fn list_report(out: &mut dyn Write, listed: &ProjectArtifacts, machine: bool) -> Result<()> {
+    if machine {
+        return json(out, listed);
+    }
+    writeln!(
+        out,
+        "{}  {} artifact(s)  observed at {}",
+        text(&listed.project_id),
+        listed.artifacts.len(),
+        utc(listed.observed_at)
+    )?;
+    for item in &listed.artifacts {
+        let kind = match item.kind {
+            ArtifactKind::File => "file",
+            ArtifactKind::Git => "git",
+        };
+        let rev = item.revision.as_deref().unwrap_or("unpublished");
+        writeln!(out, "  {}  {}  {}", text(&item.id), kind, text(rev))?;
+    }
+    Ok(())
+}
+
+async fn list(project: Project) -> Result<()> {
+    let s = project.open()?;
+    let body = ListArtifactsRequest {
+        project_id: s.project.clone(),
+        request_id: s.request_id.clone(),
+    };
+    s.invoke(
+        &body,
+        |mut client, request| async move { client.list_artifacts(request).await },
+        |out, reply, machine| {
+            ensure!(
+                reply.project_id == body.project_id,
+                "unexpected project in artifact list"
+            );
+            let mut artifacts = Vec::with_capacity(reply.artifacts.len());
+            for item in reply.artifacts {
+                ensure!(!item.id.trim().is_empty(), "missing artifact ID");
+                let kind = match rpc::ArtifactKind::try_from(item.kind)? {
+                    rpc::ArtifactKind::File => ArtifactKind::File,
+                    rpc::ArtifactKind::Git => ArtifactKind::Git,
+                    rpc::ArtifactKind::Unspecified => bail!("missing artifact kind"),
+                };
+                artifacts.push(ArtifactSummary {
+                    id: item.id,
+                    kind,
+                    revision: item.revision,
+                });
+            }
+            list_report(
+                out,
+                &ProjectArtifacts {
+                    project_id: reply.project_id,
+                    observed_at: reply.observed_at,
+                    artifacts,
+                },
+                machine,
+            )
+        },
+    )
+    .await
 }
 
 fn report(result: Result<Artifact>) -> ExitCode {

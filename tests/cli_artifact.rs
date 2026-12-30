@@ -2,6 +2,10 @@
 mod cli;
 #[path = "common/git.rs"]
 mod git;
+#[path = "common/grpc.rs"]
+mod grpc;
+#[path = "common/service.rs"]
+mod support;
 
 use cli::*;
 use git2::ObjectFormat;
@@ -277,4 +281,70 @@ async fn blocked_descriptor_output_can_be_interrupted_after_the_import_commits()
     // A default signal death would have no exit code.
     assert_eq!(status.code(), Some(1));
     drop(reader);
+}
+
+#[tokio::test]
+async fn artifact_list_exposes_ids_kinds_and_revisions_without_uris() {
+    let dir = tempfile::tempdir().unwrap();
+    let seeds = BTreeMap::from([(
+        "survey".to_owned(),
+        vec![
+            Artifact {
+                id: "repo".into(),
+                kind: ArtifactKind::Git,
+                revision: Some("rev-git-1".into()),
+                uri: Some("/secret/shared/repo.git".into()),
+            },
+            Artifact {
+                id: "report".into(),
+                kind: ArtifactKind::File,
+                revision: None,
+                uri: None,
+            },
+            Artifact {
+                id: "dataset".into(),
+                kind: ArtifactKind::File,
+                revision: Some("sha-file-1".into()),
+                uri: Some("/secret/shared/dataset.bin".into()),
+            },
+        ],
+    )]);
+    let (master, _, _writer, thread) =
+        support::setup(move || Store::open_configured(":memory:", LeasePolicy::default(), &seeds))
+            .await;
+    let live = grpc::Running::start(master).await;
+
+    let mut list_member = client(dir.path(), &live.endpoint, "member");
+    list_member.args(["artifact", "list"]);
+    let body = json(&mut list_member).await;
+    assert_eq!(body["project_id"], "survey");
+    let items = body["artifacts"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["id"], "dataset");
+    assert_eq!(items[0]["kind"], "file");
+    assert_eq!(items[0]["revision"], "sha-file-1");
+    assert!(items[0].get("uri").is_none());
+    assert_eq!(items[1]["id"], "repo");
+    assert_eq!(items[1]["kind"], "git");
+    assert_eq!(items[1]["revision"], "rev-git-1");
+    assert!(items[1].get("uri").is_none());
+    assert_eq!(items[2]["id"], "report");
+    assert_eq!(items[2]["kind"], "file");
+    assert!(items[2]["revision"].is_null());
+
+    let text_out =
+        success(client(dir.path(), &live.endpoint, "owner").args(["artifact", "list"])).await;
+    assert!(text_out.contains("dataset  file  sha-file-1"));
+    assert!(text_out.contains("repo  git  rev-git-1"));
+    assert!(text_out.contains("report  file  unpublished"));
+    assert!(!text_out.contains("/secret/shared/"));
+
+    failure(
+        client(dir.path(), &live.endpoint, "worker").args(["artifact", "list"]),
+        "PermissionDenied",
+    )
+    .await;
+
+    live.close().await;
+    thread.shutdown().await.unwrap();
 }

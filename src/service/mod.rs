@@ -113,6 +113,33 @@ impl Master {
         }))
     }
 
+    pub async fn list_artifacts(
+        &self,
+        request: Request<rpc::ListArtifactsRequest>,
+    ) -> Result<Response<rpc::ListArtifactsResponse>, Status> {
+        let (auth, _) = self.request(request, Role::Member, |r| (&r.project_id, &r.request_id))?;
+        let listed = auth.execute(|s, c| s.list_artifacts(c)).await?;
+        let reply = rpc::ListArtifactsResponse {
+            project_id: listed.project_id,
+            observed_at: listed.observed_at,
+            artifacts: listed
+                .artifacts
+                .into_iter()
+                .map(|a| rpc::ArtifactSummary {
+                    id: a.id,
+                    kind: match a.kind {
+                        store::ArtifactKind::File => rpc::ArtifactKind::File,
+                        store::ArtifactKind::Git => rpc::ArtifactKind::Git,
+                    }
+                    .into(),
+                    revision: a.revision,
+                })
+                .collect(),
+        };
+        auth.check()?;
+        Ok(Response::new(reply))
+    }
+
     pub async fn get_project_status(
         &self,
         request: Request<rpc::GetProjectStatusRequest>,
