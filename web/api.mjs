@@ -34,7 +34,10 @@ function validResult(method, result) {
         && (result.cursor === undefined && result.delta === undefined ||
           id(result.cursor) && typeof result.delta === "boolean");
     case "GetProjectActivity":
-      return [result.waiting_connections, result.active_leases].every(n => id(n) && /^\d+$/.test(n));
+      return [result.waiting_connections, result.active_leases].every(n => id(n) && /^\d+$/.test(n)) &&
+        (result.slaves === undefined || Array.isArray(result.slaves) && result.slaves.every(s =>
+          id(s?.holder) && /^\d+$/.test(s.waiting_connections) && (s.task_id === null || id(s.task_id)) &&
+          [s.started_at, s.last_heartbeat_at, s.expires_at].every(t => t === null || id(t))));
     case "GetProjectHistory":
       return id(result.graph_version) && Number.isInteger(result.page) && result.page >= 0 &&
         Number.isInteger(result.page_size) && result.page_size > 0 && /^\d+$/.test(result.total) &&

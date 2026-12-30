@@ -96,7 +96,7 @@ The Master schedules these tasks directly. By default, it serves a read-only das
 
 Open **依赖图** to follow the arrows from prerequisites to successors. Select a node to highlight its direct connections and inspect the full ID. Zoom between 25% and 200%, or choose **仅看相邻任务** to follow a task through its direct prerequisites and successors. Click the percentage to reset and center the selection. Enter a name or a complete or partial task ID and choose **定位** to find it across current tasks and history. Use **下一项** to cycle through matches across all pages. **历史记录** loads deleted and replaced tasks on demand, 50 per page.
 
-The **Slave 状态** row counts idle connections waiting for an assignment and active leases. A lease can stay active through a disconnect. Administrators can select a current or historical task to see each attempt's executor, times, outcome and any failure or question. Older attempts may have no recorded start time.
+The **Slave 状态** row counts idle connections waiting for an assignment and active leases. A lease can stay active through a disconnect. Administrators can expand **查看执行者、当前任务和心跳** for the current holder, task, start time, last successful renewal and lease deadline. An idle Slave sends no extra heartbeat. Administrators can select a current or historical task to see each attempt's executor, times, outcome and any failure or question. Older attempts may have no recorded start time.
 
 You can also run `swarmit status --project survey`. This example summarizes the project when a Worker asks for help, using short names for the task IDs.
 

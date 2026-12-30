@@ -162,6 +162,20 @@ header { background: white; border-bottom: 1px solid var(--line); }
 .activity b { margin-left: 4px; color: #172c35; }
 #activity-note { color: #885412; }
 #activity-note:empty { display: none; }
+.slave-details { border-top: 1px solid var(--line); padding: 10px 2.5%; }
+.slave-details summary { cursor: pointer; color: var(--teal); font-size: 13px; }
+.slave-details > p { margin: 10px 0; }
+.slave {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(120px, 1fr) minmax(180px, 2fr) minmax(210px, 1.2fr);
+  gap: 10px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.slave p { white-space: pre-line; }
+@media (max-width: 700px) { .slave { grid-template-columns: 1fr; gap: 3px; } }
 .summary > div { flex: 1; padding: 0 2.5%; border-left: 1px solid var(--line); }
 .summary strong { display: block; color: #172c35; font-size: 26px; line-height: 1.35; font-weight: 600; }
 .summary .progress { flex: 2; border: 0; }

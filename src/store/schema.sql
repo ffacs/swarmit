@@ -135,6 +135,16 @@ CREATE TABLE IF NOT EXISTS attempt_details (
     FOREIGN KEY (project_id,lease_id) REFERENCES attempts(project_id,lease_id)
 ) STRICT;
 
+-- A fresh renewal records the Master's observation. Claims and RPC
+-- replays never manufacture a heartbeat for an unconfirmed lease.
+CREATE TABLE IF NOT EXISTS lease_heartbeats (
+    project_id TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    last_heartbeat_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id,lease_id),
+    FOREIGN KEY (project_id,lease_id) REFERENCES attempts(project_id,lease_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS attempt_snapshots (
     project_id TEXT NOT NULL,
     lease_id TEXT NOT NULL,

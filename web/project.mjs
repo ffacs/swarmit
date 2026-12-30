@@ -102,19 +102,28 @@ export async function readProject(api, previous) {
   return view;
 }
 
-export async function readDashboard(api, previous) {
+export async function readDashboard(api, previous, showSlaves = false) {
   const view = await readProject(api, previous);
+  const details = showSlaves && view.role === "admin";
+  const activity = include => api.prepare({ method: "GetProjectActivity", details: include }).send();
   try {
-    const { role, result } = await api.prepare({ method: "GetProjectActivity" }).send();
+    const { role, result } = await activity(details).catch(error => {
+      if (!details || api.closed || !(error.denied || error.code === "RESPONSE_TOO_LARGE")) throw error;
+      if (error.denied) view.role = "member";
+      return activity(false);
+    });
     view.activity = result;
-    if (role !== "admin") {
+    if (role !== "admin" || view.role !== "admin") {
       view.role = "member";
-      view.failures.clear();
-      delete view.pendingList;
+      delete result.slaves;
     }
   } catch (error) {
     // A missing activity snapshot is different from an idle project.
     if (api.closed || error.denied) throw error;
+  }
+  if (view.role !== "admin") {
+    view.failures.clear();
+    delete view.pendingList;
   }
   return view;
 }

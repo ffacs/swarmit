@@ -73,6 +73,9 @@ function openDashboard() {
   byId("workspace").append(byId("dashboard").content.cloneNode(true));
   byId("disconnect").onclick = () => disconnect();
   byId("reload").onclick = refresh;
+  byId("slave-details").ontoggle = event => {
+    if (view && event.target.open && !byId("reload").disabled) refresh();
+  };
   for (const tab of ["current", "graph", "history"]) {
     byId(tab).onclick = () => {
       if (mode === "graph") byId("filter").value = "";
@@ -119,7 +122,7 @@ async function refresh() {
   if (view) byId("reload").disabled = true;
   let next;
   try {
-    next = await readDashboard(client, view);
+    next = await readDashboard(client, view, byId("slave-details")?.open);
   } catch (error) {
     if (api !== client) return;
     if (!view || client.closed || error.denied) return disconnect(error);
@@ -167,6 +170,36 @@ function renderSummary() {
   byId("activity-note").textContent = !view.activity ? "暂时无法获取运行状态" :
     counts.READY && view.activity.waiting_connections === "0" && view.activity.active_leases === "0" ?
       "有任务已就绪，暂无 Slave 等待领取" : "";
+  renderSlaves();
+}
+
+function renderSlaves() {
+  const details = byId("slave-details"), list = byId("slaves");
+  details.hidden = view.role !== "admin";
+  list.replaceChildren();
+  if (details.hidden) {
+    details.open = false;
+    return;
+  }
+  const slaves = view.activity?.slaves;
+  if (!slaves?.length) {
+    list.append(element("p", slaves ? "当前没有等待连接或活跃租约。" : "暂未获取执行者明细。", "note"));
+    return;
+  }
+  for (const slave of slaves) {
+    const row = element("article", "", "slave");
+    const who = element("div", "");
+    who.append(element("strong", slave.holder));
+    if (slave.waiting_connections !== "0") who.append(element("p", `等待连接 ${slave.waiting_connections}`, "note"));
+    row.append(who);
+    if (slave.task_id) {
+      const task = view.byId.has(slave.task_id) ? taskLink(slave.task_id) : element("code", slave.task_id);
+      const times = "开始 " + localTime(slave.started_at) + "\n最近心跳 " + localTime(slave.last_heartbeat_at)
+        + "\n租约到期 " + localTime(slave.expires_at);
+      row.append(task, element("p", times, "note"));
+    } else row.append(element("span", "等待派发", "note"));
+    list.append(row);
+  }
 }
 
 const queryText = () => byId("query").value.trim();
@@ -424,6 +457,7 @@ function showDetail(task) {
 
 function demote() {
   view.role = "member";
+  if (view.activity) delete view.activity.slaves;
   view.failures.clear();
   delete view.pendingList;
   renderSummary();

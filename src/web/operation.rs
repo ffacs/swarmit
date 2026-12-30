@@ -18,7 +18,10 @@ pub(super) enum Operation {
         #[serde(default)]
         query: String,
     },
-    GetProjectActivity {},
+    GetProjectActivity {
+        #[serde(default)]
+        details: bool,
+    },
     GetTaskResult {
         task_id: String,
     },
@@ -61,8 +64,9 @@ impl Operation {
         match self {
             Self::GetProjectStatus { .. }
             | Self::GetProjectHistory { .. }
-            | Self::GetProjectActivity {} => Role::Member,
-            Self::GetTaskResult { .. }
+            | Self::GetProjectActivity { details: false } => Role::Member,
+            Self::GetProjectActivity { details: true }
+            | Self::GetTaskResult { .. }
             | Self::ListTaskAttachments { .. }
             | Self::DownloadTaskAttachment { .. }
             | Self::GetTaskHistory { .. }
@@ -94,7 +98,11 @@ impl Operation {
                     .execute(move |s, c| s.project_history(c, page, query.trim()))
                     .await
             }
-            Self::GetProjectActivity {} => session.execute(|s, c| s.project_activity(c)).await,
+            Self::GetProjectActivity { details } => {
+                session
+                    .execute(move |s, c| s.project_activity(c, details))
+                    .await
+            }
             Self::GetTaskResult { task_id } => session.result(task_id).await,
             Self::ListTaskAttachments { task_id, offset } => session.files(task_id, offset).await,
             Self::DownloadTaskAttachment {

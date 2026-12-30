@@ -5,6 +5,18 @@ pub(crate) struct ProjectActivity {
     observed_at: i64,
     waiting_connections: u64,
     active_leases: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slaves: Option<Vec<SlaveActivity>>,
+}
+
+#[derive(Serialize)]
+struct SlaveActivity {
+    holder: String,
+    waiting_connections: u64,
+    task_id: Option<String>,
+    started_at: Option<i64>,
+    last_heartbeat_at: Option<i64>,
+    expires_at: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -29,9 +41,16 @@ struct Attempt {
 }
 
 impl Store {
-    pub(crate) fn project_activity(&mut self, call: Call<'_>) -> Result<ProjectActivity> {
-        call.authorize(Role::Member)?;
+    pub(crate) fn project_activity(
+        &mut self,
+        call: Call<'_>,
+        details: bool,
+    ) -> Result<ProjectActivity> {
+        call.authorize(if details { Role::Admin } else { Role::Member })?;
         let observed_at = self.reclaim_due(call.project)?;
+        if details {
+            return self.slave_activity(call.project, observed_at);
+        }
         // Only an idle WaitForTask stream owns a receiver. Assignment or
         // cancellation drops it without a separate Slave registry or ping.
         let waiting_connections = self
@@ -47,6 +66,58 @@ impl Store {
             observed_at,
             waiting_connections,
             active_leases,
+            slaves: None,
+        })
+    }
+
+    fn slave_activity(&self, project: &str, observed_at: i64) -> Result<ProjectActivity> {
+        let mut slaves = BTreeMap::new();
+        let mut waiting_connections = 0;
+        if let Some(waiters) = self.dispatch_changes.get(project) {
+            for (holder, count) in waiters.waiting() {
+                waiting_connections += count;
+                slaves.insert(
+                    holder.to_owned(),
+                    SlaveActivity {
+                        holder: holder.to_owned(),
+                        waiting_connections: count,
+                        task_id: None,
+                        started_at: None,
+                        last_heartbeat_at: None,
+                        expires_at: None,
+                    },
+                );
+            }
+        }
+        let mut active_leases = 0;
+        let mut statement = self.db.prepare_cached(
+            "SELECT a.holder,a.task_id,d.started_at,h.last_heartbeat_at,a.expires_at
+             FROM attempts a LEFT JOIN attempt_details d USING(project_id,lease_id)
+             LEFT JOIN lease_heartbeats h USING(project_id,lease_id)
+             WHERE a.project_id=?1 AND a.ended_at IS NULL",
+        )?;
+        let mut rows = statement.query([project])?;
+        while let Some(row) = rows.next()? {
+            let holder: String = row.get(0)?;
+            let waiting = slaves.get(&holder).map_or(0, |s| s.waiting_connections);
+            active_leases += 1;
+            slaves.insert(
+                holder.clone(),
+                SlaveActivity {
+                    holder,
+                    waiting_connections: waiting,
+                    task_id: row.get(1)?,
+                    started_at: row.get(2)?,
+                    last_heartbeat_at: row.get(3)?,
+                    expires_at: row.get(4)?,
+                },
+            );
+        }
+        Ok(ProjectActivity {
+            observed_at,
+            waiting_connections,
+            active_leases,
+            slaves: Some(slaves.into_values().collect()),
         })
     }
 

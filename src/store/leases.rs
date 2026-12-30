@@ -96,11 +96,15 @@ pub(super) struct Waiters {
 }
 
 impl Waiters {
+    pub(super) fn waiting(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.holders.iter().filter_map(|(holder, signal)| {
+            let count = signal.receiver_count() as u64;
+            (count > 0).then_some((holder.as_str(), count))
+        })
+    }
+
     pub(super) fn count(&self) -> u64 {
-        self.holders
-            .values()
-            .map(|s| s.receiver_count() as u64)
-            .sum()
+        self.waiting().map(|(_, count)| count).sum()
     }
 }
 
@@ -404,6 +408,11 @@ impl Store {
             db.execute(
                 "UPDATE attempts SET expires_at=?3 WHERE project_id=?1 AND lease_id=?2",
                 params![call.project, binding.lease_id, deadline],
+            )?;
+            db.execute(
+                "INSERT INTO lease_heartbeats(project_id,lease_id,last_heartbeat_at) VALUES (?1,?2,?3)
+                 ON CONFLICT(project_id,lease_id) DO UPDATE SET last_heartbeat_at=excluded.last_heartbeat_at",
+                params![call.project, binding.lease_id, now],
             )?;
             Ok(((), |_: &mut Schedule| {}))
         })?;

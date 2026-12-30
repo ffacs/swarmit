@@ -99,6 +99,11 @@
           <span title="当前仍在有效期内的租约数">活跃租约 <b id="leases">—</b></span>
           <span id="activity-note"></span>
         </div>
+        <details id="slave-details" class="slave-details" hidden>
+          <summary>查看执行者、当前任务和心跳</summary>
+          <p class="note">等待连接表示 Slave 正在等候派发。租约有效期间，执行者仍可能已断线。心跳时间以 Master 成功续租为准。</p>
+          <div id="slaves"></div>
+        </details>
       </section>
       <div class="columns">
         <section class="panel tasks" id="tasks" aria-label="项目任务">

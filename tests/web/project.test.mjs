@@ -252,3 +252,29 @@ test("retired tasks leave the current index and search wraps across history page
   assert.deepEqual(searchPosition(view, "pick", "pick-first", last), { index: 3, total: 4, id: "pick" });
   assert.deepEqual(JSON.parse(requests.at(-1)).operation, { method: "GetProjectHistory", query: "pick", page: 1 });
 });
+
+test("only expanded administrator views request Slave details and demotions discard them", async () => {
+  const slave = {
+    holder: "worker", task_id: "count", started_at: "10", last_heartbeat_at: "35",
+    expires_at: "130", waiting_connections: "0",
+  };
+  const counts = { waiting_connections: "0", active_leases: "1" };
+  const activity = (role, result) => Response.json({ role, result });
+  const { api, requests } = session(
+    status([]), activity("admin", counts),
+    status([]), activity("admin", { ...counts, slaves: [slave] }),
+    status([]), new Response(null, { status: 403 }), activity("member", counts),
+    status([], "member"), activity("member", counts),
+  );
+  const closed = await readDashboard(api);
+  assert.equal(JSON.parse(requests[1]).operation.details, false);
+  const expanded = await readDashboard(api, closed, true);
+  assert.deepEqual(expanded.activity.slaves, [slave]);
+  assert.equal(JSON.parse(requests[3]).operation.details, true);
+  const demoted = await readDashboard(api, expanded, true);
+  assert.equal(demoted.role, "member");
+  assert.equal(demoted.activity.slaves, undefined);
+  assert.equal(JSON.parse(requests[6]).operation.details, false);
+  await readDashboard(api, demoted, true);
+  assert.equal(JSON.parse(requests.at(-1)).operation.details, false);
+});

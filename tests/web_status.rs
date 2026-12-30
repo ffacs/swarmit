@@ -581,3 +581,77 @@ async fn minimum_response_capacity_always_fits_a_committed_receipt() {
     assert_eq!(call(&app, "owner", "delete", op, 200).await, deleted);
     thread.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn admin_slave_details_distinguish_idle_streams_leases_and_actual_heartbeats() {
+    use swarmit::rpc::WaitForTaskRequest;
+    use tokio_stream::StreamExt;
+    let clock = Clock::default();
+    let copy = clock.clone();
+    let (server, auth, writer, thread) = support::setup(move || Ok(copy.open(":memory:"))).await;
+    let app = api(&auth, &writer);
+    let details = json!({"method":"GetProjectActivity","details":true});
+    let read = || call(&app, "owner", "observe", details.clone(), 200);
+    for who in ["member", "worker"] {
+        call(&app, who, "details", details.clone(), 403).await;
+    }
+    let mut wait = server
+        .wait_for_task(support::request(
+            "worker",
+            WaitForTaskRequest {
+                project_id: "survey".into(),
+                request_id: "idle".into(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    wait.next().await.unwrap().unwrap();
+    let ready = read().await;
+    let idle = &ready["result"]["slaves"][0];
+    assert_eq!(idle["holder"], "worker");
+    assert_eq!(idle["waiting_connections"], "1");
+    assert!(idle["task_id"].is_null());
+    drop(wait);
+    assert_eq!(read().await["result"]["slaves"], json!([]));
+    clock.set(11);
+    let work = writer
+        .call(|s| {
+            add(s, "new", b"true", &[]);
+            Ok(claim(s, "next", "take"))
+        })
+        .await
+        .unwrap();
+    let first = read().await;
+    let lease = &first["result"]["slaves"][0];
+    assert_eq!(lease["holder"], "next");
+    assert_eq!(lease["started_at"], "11");
+    assert_eq!(lease["task_id"], work.binding.task_id);
+    assert!(lease["last_heartbeat_at"].is_null());
+    assert!(!first.to_string().contains(&work.binding.lease_id));
+    assert!(lease.get("instance_id").is_none());
+    for now in [44, 70] {
+        clock.set(now);
+        let binding = work.binding.clone();
+        writer
+            .call(move |s| s.renew_lease(slave("next", "renew"), &binding))
+            .await
+            .unwrap();
+        let updated = read().await;
+        let lease = &updated["result"]["slaves"][0];
+        assert_eq!(lease["last_heartbeat_at"], "44");
+        assert_eq!(lease["expires_at"], "144");
+    }
+    let member = call(
+        &app,
+        "member",
+        "poll",
+        json!({"method":"GetProjectActivity"}),
+        200,
+    )
+    .await;
+    assert!(member["result"].get("slaves").is_none());
+    clock.set(144);
+    assert_eq!(read().await["result"]["slaves"], json!([]));
+    thread.shutdown().await.unwrap();
+}
