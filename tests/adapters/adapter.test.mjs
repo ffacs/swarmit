@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   ProtocolError,
+  budgetMaintainerContext,
   buildPrompt,
   extractJsonObject,
   fenceFor,
@@ -691,4 +692,98 @@ process.stdout.write(JSON.stringify({
   } finally {
     await rm(fixtureDir, { recursive: true, force: true });
   }
+});
+
+test("budgetMaintainerContext compacts large maintainer inputs progressively while leaving workers intact", () => {
+  const largeHistory = Array.from({ length: 120 }, (_, i) => ({
+    task_id: `hist-${i}`,
+    node_version: 2,
+    status: "DELETED",
+    depends_on: [],
+    unfinished: [],
+    replacements: {},
+    needs_answer: false,
+  }));
+  const largeExecs = Array.from({ length: 160 }, (_, i) => ({
+    task_id: `t-${i}`,
+    node_version: 1,
+    attempt_no: 1,
+    outcome: i === 5 ? "FAILURE" : "SUCCESS",
+    reason: i === 5 ? `err-${"x".repeat(800)}` : null,
+    help_request: null,
+    ended_at: i * 1000,
+    delivery_id: null,
+    snapshot_id: null,
+    integrated_revision: null,
+  }));
+  const maintReq = parseAgentRequest(
+    JSON.stringify({
+      role: "maintainer",
+      system_prompt: "Review graph.",
+      context: {
+        project_id: "demo",
+        graph: {
+          graph_version: 9,
+          tasks: {
+            "active-1": {
+              node_version: 1,
+              status: "PENDING",
+              payload: { blob: "p".repeat(6000) },
+              scope: [],
+              depends_on: [],
+              outputs: { big: "o".repeat(6000) },
+            },
+          },
+          artifacts: { repo: { kind: "git", revision: "r1", uri: null } },
+        },
+        task_history: [
+          {
+            task_id: "active-1",
+            node_version: 1,
+            status: "PENDING",
+            depends_on: [],
+            unfinished: [],
+            replacements: {},
+            needs_answer: false,
+          },
+          ...largeHistory,
+        ],
+        executions: largeExecs,
+      },
+      tools: [],
+    }),
+  );
+
+  const disabled = budgetMaintainerContext(maintReq, 0);
+  assert.equal(disabled.truncated, false);
+  assert.equal(disabled.contextRaw, maintReq.contextRaw);
+
+  const compacted = budgetMaintainerContext(maintReq, 8192);
+  assert.equal(compacted.truncated, true);
+  assert.ok(Buffer.byteLength(compacted.contextRaw, "utf8") < Buffer.byteLength(maintReq.contextRaw, "utf8"));
+  const parsed = JSON.parse(compacted.contextRaw);
+  assert.equal(parsed._context_budget.truncated, true);
+  assert.equal(parsed.graph.tasks["active-1"].payload._truncated, true);
+  assert.equal(parsed.graph.tasks["active-1"].outputs._truncated, true);
+  assert.equal(parsed.graph.artifacts.repo.revision, "r1");
+  assert.ok(parsed.executions.some((e) => e.outcome === "FAILURE"));
+
+  const prompt = buildPrompt(maintReq, { mode: "schema", maxContextBytes: 8192 });
+  assert.match(prompt, /Maintainer context was compacted/);
+
+  const workerReq = parseAgentRequest(
+    JSON.stringify({
+      role: "worker",
+      system_prompt: "Work.",
+      context: { task_id: "w1", payload: "z".repeat(4000) },
+      tools: [],
+    }),
+  );
+  const workerBudget = budgetMaintainerContext(workerReq, 512);
+  assert.equal(workerBudget.truncated, false);
+  assert.equal(workerBudget.contextRaw, workerReq.contextRaw);
+
+  assert.equal(parseCliArgs(["--max-context-bytes", "65536"]).maxContextBytes, 65536);
+  assert.equal(parseCliArgs(["--max-context-bytes", "0"]).maxContextBytes, 0);
+  assert.throws(() => parseCliArgs(["--max-context-bytes", "-1"]), /non-negative integer/);
 });

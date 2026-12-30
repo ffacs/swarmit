@@ -73,7 +73,11 @@ export const codexBackend = {
         mode: 0o600,
       });
 
-      const prompt = buildPrompt(request, { mode: "schema", cwd });
+      const prompt = buildPrompt(request, {
+        mode: "schema",
+        cwd,
+        maxContextBytes: options.maxContextBytes,
+      });
       const args = buildCodexArgs({
         role: request.role,
         cwd,

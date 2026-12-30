@@ -91,7 +91,11 @@ export const claudeBackend = {
     const bin = options.bin ?? "claude";
     const schema = schemaForRole(request.role);
     const schemaJson = JSON.stringify(schema);
-    const prompt = buildPrompt(request, { mode: "schema", cwd });
+    const prompt = buildPrompt(request, {
+      mode: "schema",
+      cwd,
+      maxContextBytes: options.maxContextBytes,
+    });
     const args = buildClaudeArgs({
       role: request.role,
       schemaJson,

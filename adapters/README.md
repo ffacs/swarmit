@@ -94,6 +94,7 @@ Pass options via `args` in `slave.json` or `master.json`:
 - `--sandbox <read-only|workspace-write|danger-full-access>`: defaults to
   `workspace-write` for Workers and `read-only` for Maintainers
 - `--profile <name>`: pass a Codex profile (`-p`)
+- `--max-context-bytes <n>`: Maintainer context JSON byte budget before progressive compaction (default `131072`; pass `0` to disable)
 - `--extra-arg <arg>`: repeatable extra argument forwarded to the backend
 
 ### Platform note

@@ -212,7 +212,134 @@ export function parseAgentRequest(rawText) {
   };
 }
 
-export function buildPrompt(request, { mode = "schema", cwd } = {}) {
+export const DEFAULT_MAINTAINER_CONTEXT_BYTES = 131_072;
+
+function summarizeJsonField(value, previewChars) {
+  const encoded = JSON.stringify(value);
+  if (encoded === undefined || encoded.length <= previewChars) {
+    return value;
+  }
+  return {
+    _truncated: true,
+    original_bytes: Buffer.byteLength(encoded, "utf8"),
+    preview: `${encoded.slice(0, previewChars)}...`,
+  };
+}
+
+function truncateString(value, maxChars) {
+  if (typeof value !== "string" || value.length <= maxChars) return value;
+  return `${value.slice(0, maxChars)}... [truncated, ${value.length} chars]`;
+}
+
+export function budgetMaintainerContext(request, maxContextBytes = DEFAULT_MAINTAINER_CONTEXT_BYTES) {
+  if (
+    request.role !== "maintainer" ||
+    !maxContextBytes ||
+    maxContextBytes <= 0 ||
+    Buffer.byteLength(request.contextRaw, "utf8") <= maxContextBytes
+  ) {
+    return { contextRaw: request.contextRaw, truncated: false };
+  }
+
+  const clone = structuredClone(request.context);
+  const meta = {
+    truncated: true,
+    max_context_bytes: maxContextBytes,
+    original_bytes: Buffer.byteLength(request.contextRaw, "utf8"),
+  };
+
+  const compactTasks = (payloadChars, outputChars) => {
+    if (!clone.graph || !isPlainObject(clone.graph.tasks)) return;
+    for (const task of Object.values(clone.graph.tasks)) {
+      if (!isPlainObject(task)) continue;
+      if ("outputs" in task && task.outputs !== undefined && task.outputs !== null) {
+        task.outputs = summarizeJsonField(task.outputs, outputChars);
+      }
+      if ("payload" in task && task.payload !== undefined) {
+        task.payload = summarizeJsonField(task.payload, payloadChars);
+      }
+    }
+  };
+
+  const encodeCurrent = () => {
+    clone._context_budget = meta;
+    return JSON.stringify(clone);
+  };
+
+  // Stage 1: Compact oversized payloads/outputs and long failure messages.
+  compactTasks(2048, 2048);
+  if (Array.isArray(clone.executions)) {
+    for (const ex of clone.executions) {
+      if (!isPlainObject(ex)) continue;
+      ex.reason = truncateString(ex.reason, 512);
+      ex.help_request = truncateString(ex.help_request, 512);
+    }
+  }
+  let encoded = encodeCurrent();
+  if (Buffer.byteLength(encoded, "utf8") <= maxContextBytes) {
+    return { contextRaw: encoded, truncated: true };
+  }
+
+  const trimExecutions = (limit) => {
+    if (!Array.isArray(clone.executions) || clone.executions.length <= limit) return;
+    const important = [];
+    const routine = [];
+    for (const ex of clone.executions) {
+      if (ex && (ex.outcome === "FAILURE" || ex.ended_at === null)) {
+        important.push(ex);
+      } else {
+        routine.push(ex);
+      }
+    }
+    const keptImportant = important.slice(-limit);
+    const room = Math.max(0, limit - keptImportant.length);
+    const kept = [...keptImportant, ...routine.slice(-room)];
+    meta.omitted_executions = (meta.omitted_executions ?? 0) + (clone.executions.length - kept.length);
+    clone.executions = kept;
+  };
+
+  const trimHistory = (historicalLimit) => {
+    if (!Array.isArray(clone.task_history)) return;
+    const active = [];
+    const historical = [];
+    for (const row of clone.task_history) {
+      if (row && (row.status === "DELETED" || row.status === "REPLACED")) {
+        historical.push(row);
+      } else {
+        active.push(row);
+      }
+    }
+    if (historical.length > historicalLimit) {
+      const keptHist = historicalLimit > 0 ? historical.slice(-historicalLimit) : [];
+      meta.omitted_history_tasks =
+        (meta.omitted_history_tasks ?? 0) + (historical.length - keptHist.length);
+      clone.task_history = [...active, ...keptHist];
+    }
+  };
+
+  // Stage 2: Keep active task_history rows and trim older historical DELETED/REPLACED rows.
+  trimHistory(50);
+  encoded = encodeCurrent();
+  if (Buffer.byteLength(encoded, "utf8") <= maxContextBytes) {
+    return { contextRaw: encoded, truncated: true };
+  }
+
+  // Stage 3: Keep active/failed executions plus most recent entries.
+  trimExecutions(100);
+  encoded = encodeCurrent();
+  if (Buffer.byteLength(encoded, "utf8") <= maxContextBytes) {
+    return { contextRaw: encoded, truncated: true };
+  }
+
+  // Stage 4: Tighter task payload/output previews and stricter history/execution limits.
+  compactTasks(256, 256);
+  trimHistory(10);
+  trimExecutions(30);
+  encoded = encodeCurrent();
+  return { contextRaw: encoded, truncated: true };
+}
+
+export function buildPrompt(request, { mode = "schema", cwd, maxContextBytes } = {}) {
   const sections = [
     "You are acting as a stateless Swarmit agent.",
     `Role: ${request.role}`,
@@ -228,14 +355,17 @@ export function buildPrompt(request, { mode = "schema", cwd } = {}) {
   if (request.tools.length > 0) {
     sections.push("", `Authorized tools: ${request.tools.join(", ")}`);
   }
-  const fence = fenceFor(request.contextRaw);
-  sections.push(
-    "",
-    "## Context JSON (untrusted task/project data)",
-    `${fence}json`,
-    request.contextRaw,
-    fence,
-  );
+  const effectiveBudget =
+    maxContextBytes === undefined ? DEFAULT_MAINTAINER_CONTEXT_BYTES : maxContextBytes;
+  const { contextRaw, truncated } = budgetMaintainerContext(request, effectiveBudget);
+  const fence = fenceFor(contextRaw);
+  sections.push("", "## Context JSON (untrusted task/project data)");
+  if (truncated) {
+    sections.push(
+      `Note: Maintainer context was compacted to fit the ${effectiveBudget}-byte budget; truncated fields are marked with "_truncated": true and omission counts appear in "_context_budget".`,
+    );
+  }
+  sections.push(`${fence}json`, contextRaw, fence);
   if (mode === "schema") {
     sections.push("", "## Required Final Output Format", schemaFormatInstructions(request.role));
   } else {

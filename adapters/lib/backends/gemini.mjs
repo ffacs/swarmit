@@ -69,7 +69,11 @@ export const geminiBackend = {
   async run(request, options = {}) {
     const cwd = options.cwd ?? process.cwd();
     const bin = options.bin ?? "gemini";
-    const prompt = buildPrompt(request, { mode: "raw", cwd });
+    const prompt = buildPrompt(request, {
+      mode: "raw",
+      cwd,
+      maxContextBytes: options.maxContextBytes,
+    });
     const args = buildGeminiArgs({
       role: request.role,
       sandbox: options.sandbox,

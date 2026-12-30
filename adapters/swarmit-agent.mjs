@@ -23,6 +23,9 @@ Options:
   --effort <level>     Override reasoning effort passed to the backend
   --sandbox <mode>     Override sandbox (read-only, workspace-write, danger-full-access)
   --profile <name>     Pass backend config profile
+  --max-context-bytes <n>
+                       Max UTF-8 bytes for Maintainer context JSON before compaction
+                       (default: 131072; pass 0 to disable compaction)
   --extra-arg <arg>    Append one raw argument to the backend (repeatable)
   -h, --help           Show this help message
 `;
@@ -35,6 +38,7 @@ export function parseCliArgs(argv) {
     effort: undefined,
     sandbox: undefined,
     profile: undefined,
+    maxContextBytes: undefined,
     extraArgs: [],
     help: false,
   };
@@ -81,6 +85,15 @@ export function parseCliArgs(argv) {
         options.profile = requireValue(arg, i);
         i += 1;
         break;
+      case "--max-context-bytes": {
+        const raw = requireValue(arg, i);
+        if (!/^\d+$/.test(raw)) {
+          throw new Error("--max-context-bytes must be a non-negative integer");
+        }
+        options.maxContextBytes = Number.parseInt(raw, 10);
+        i += 1;
+        break;
+      }
       case "--extra-arg":
         options.extraArgs.push(requireValue(arg, i));
         i += 1;
@@ -114,6 +127,7 @@ export async function executeAdapter({ rawInput, options, cwd = process.cwd(), e
       effort: options.effort,
       sandbox: options.sandbox,
       profile: options.profile,
+      maxContextBytes: options.maxContextBytes,
       extraArgs: options.extraArgs,
     });
     const encoded = validateAndEncodeResponse(request.role, rawOutput, {
