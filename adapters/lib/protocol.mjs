@@ -214,7 +214,37 @@ export function parseAgentRequest(rawText) {
 
 export const DEFAULT_MAINTAINER_CONTEXT_BYTES = 131_072;
 
+function safePrefix(str, maxUnits) {
+  if (str.length <= maxUnits) return str;
+  let end = maxUnits;
+  if (end > 0) {
+    const code = str.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return str.slice(0, end);
+}
+
 function summarizeJsonField(value, previewChars) {
+  if (
+    isPlainObject(value) &&
+    value._truncated === true &&
+    typeof value.preview === "string" &&
+    typeof value.original_bytes === "number"
+  ) {
+    const rawPreview = value.preview.endsWith("...")
+      ? value.preview.slice(0, -3)
+      : value.preview;
+    if (rawPreview.length <= previewChars) {
+      return value;
+    }
+    return {
+      _truncated: true,
+      original_bytes: value.original_bytes,
+      preview: `${safePrefix(rawPreview, previewChars)}...`,
+    };
+  }
   const encoded = JSON.stringify(value);
   if (encoded === undefined || encoded.length <= previewChars) {
     return value;
@@ -222,22 +252,21 @@ function summarizeJsonField(value, previewChars) {
   return {
     _truncated: true,
     original_bytes: Buffer.byteLength(encoded, "utf8"),
-    preview: `${encoded.slice(0, previewChars)}...`,
+    preview: `${safePrefix(encoded, previewChars)}...`,
   };
 }
 
 function truncateString(value, maxChars) {
   if (typeof value !== "string" || value.length <= maxChars) return value;
-  return `${value.slice(0, maxChars)}... [truncated, ${value.length} chars]`;
+  return `${safePrefix(value, maxChars)}... [truncated, ${value.length} chars]`;
 }
 
 export function budgetMaintainerContext(request, maxContextBytes = DEFAULT_MAINTAINER_CONTEXT_BYTES) {
-  if (
-    request.role !== "maintainer" ||
-    !maxContextBytes ||
-    maxContextBytes <= 0 ||
-    Buffer.byteLength(request.contextRaw, "utf8") <= maxContextBytes
-  ) {
+  if (request.role !== "maintainer" || !maxContextBytes || maxContextBytes <= 0) {
+    return { contextRaw: request.contextRaw, truncated: false };
+  }
+  const originalBytes = Buffer.byteLength(request.contextRaw, "utf8");
+  if (originalBytes <= maxContextBytes) {
     return { contextRaw: request.contextRaw, truncated: false };
   }
 
@@ -245,7 +274,7 @@ export function budgetMaintainerContext(request, maxContextBytes = DEFAULT_MAINT
   const meta = {
     truncated: true,
     max_context_bytes: maxContextBytes,
-    original_bytes: Buffer.byteLength(request.contextRaw, "utf8"),
+    original_bytes: originalBytes,
   };
 
   const compactTasks = (payloadChars, outputChars) => {
@@ -281,7 +310,7 @@ export function budgetMaintainerContext(request, maxContextBytes = DEFAULT_MAINT
   }
 
   const trimExecutions = (limit) => {
-    if (!Array.isArray(clone.executions) || clone.executions.length <= limit) return;
+    if (!Array.isArray(clone.executions) || clone.executions.length <= limit) return false;
     const important = [];
     const routine = [];
     for (const ex of clone.executions) {
@@ -293,13 +322,16 @@ export function budgetMaintainerContext(request, maxContextBytes = DEFAULT_MAINT
     }
     const keptImportant = important.slice(-limit);
     const room = Math.max(0, limit - keptImportant.length);
-    const kept = [...keptImportant, ...routine.slice(-room)];
+    const keptRoutine = room > 0 ? routine.slice(-room) : [];
+    const kept = [...keptImportant, ...keptRoutine];
+    if (kept.length === clone.executions.length) return false;
     meta.omitted_executions = (meta.omitted_executions ?? 0) + (clone.executions.length - kept.length);
     clone.executions = kept;
+    return true;
   };
 
   const trimHistory = (historicalLimit) => {
-    if (!Array.isArray(clone.task_history)) return;
+    if (!Array.isArray(clone.task_history)) return false;
     const active = [];
     const historical = [];
     for (const row of clone.task_history) {
@@ -314,21 +346,25 @@ export function budgetMaintainerContext(request, maxContextBytes = DEFAULT_MAINT
       meta.omitted_history_tasks =
         (meta.omitted_history_tasks ?? 0) + (historical.length - keptHist.length);
       clone.task_history = [...active, ...keptHist];
+      return true;
     }
+    return false;
   };
 
   // Stage 2: Keep active task_history rows and trim older historical DELETED/REPLACED rows.
-  trimHistory(50);
-  encoded = encodeCurrent();
-  if (Buffer.byteLength(encoded, "utf8") <= maxContextBytes) {
-    return { contextRaw: encoded, truncated: true };
+  if (trimHistory(50)) {
+    encoded = encodeCurrent();
+    if (Buffer.byteLength(encoded, "utf8") <= maxContextBytes) {
+      return { contextRaw: encoded, truncated: true };
+    }
   }
 
   // Stage 3: Keep active/failed executions plus most recent entries.
-  trimExecutions(100);
-  encoded = encodeCurrent();
-  if (Buffer.byteLength(encoded, "utf8") <= maxContextBytes) {
-    return { contextRaw: encoded, truncated: true };
+  if (trimExecutions(100)) {
+    encoded = encodeCurrent();
+    if (Buffer.byteLength(encoded, "utf8") <= maxContextBytes) {
+      return { contextRaw: encoded, truncated: true };
+    }
   }
 
   // Stage 4: Tighter task payload/output previews and stricter history/execution limits.

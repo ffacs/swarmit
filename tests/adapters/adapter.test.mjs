@@ -787,3 +787,70 @@ test("budgetMaintainerContext compacts large maintainer inputs progressively whi
   assert.equal(parseCliArgs(["--max-context-bytes", "0"]).maxContextBytes, 0);
   assert.throws(() => parseCliArgs(["--max-context-bytes", "-1"]), /non-negative integer/);
 });
+
+test("budgetMaintainerContext enforces execution limit when important fills budget and avoids double-wrapping in stage 4", () => {
+  const bigPayload = { blob: "p".repeat(6000) };
+  const expectedPayloadBytes = Buffer.byteLength(JSON.stringify(bigPayload), "utf8");
+  const manyFailures = Array.from({ length: 40 }, (_, i) => ({
+    task_id: `fail-${i}`,
+    node_version: 1,
+    attempt_no: 1,
+    outcome: "FAILURE",
+    reason: "failed",
+    help_request: null,
+    ended_at: i * 1000,
+  }));
+  const manyRoutine = Array.from({ length: 80 }, (_, i) => ({
+    task_id: `ok-${i}`,
+    node_version: 1,
+    attempt_no: 1,
+    outcome: "SUCCESS",
+    reason: null,
+    help_request: null,
+    ended_at: i * 1000,
+  }));
+
+  const req = parseAgentRequest(
+    JSON.stringify({
+      role: "maintainer",
+      system_prompt: "Review graph.",
+      context: {
+        project_id: "demo",
+        graph: {
+          graph_version: 1,
+          tasks: {
+            t1: {
+              node_version: 1,
+              status: "PENDING",
+              payload: bigPayload,
+              scope: [],
+              depends_on: [],
+              outputs: null,
+            },
+          },
+          artifacts: {},
+        },
+        task_history: [],
+        executions: [...manyFailures, ...manyRoutine],
+      },
+      tools: [],
+    }),
+  );
+
+  // Force Stage 4 (limit = 30, preview = 256)
+  const compacted = budgetMaintainerContext(req, 1024);
+  assert.equal(compacted.truncated, true);
+  const parsed = JSON.parse(compacted.contextRaw);
+
+  // room === 0 must NOT retain routine executions via slice(-0)
+  assert.equal(parsed.executions.length, 30);
+  assert.ok(parsed.executions.every((e) => e.outcome === "FAILURE"));
+  assert.equal(parsed._context_budget.omitted_executions, 90);
+
+  // Stage 4 must keep original_bytes and not double-wrap Stage 1's _truncated wrapper
+  const payload = parsed.graph.tasks.t1.payload;
+  assert.equal(payload._truncated, true);
+  assert.equal(payload.original_bytes, expectedPayloadBytes);
+  assert.ok(!payload.preview.includes('"_truncated"'), `unexpected double-wrap: ${payload.preview}`);
+  assert.ok(payload.preview.length <= 259);
+});
