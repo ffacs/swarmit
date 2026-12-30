@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -853,4 +853,76 @@ test("budgetMaintainerContext enforces execution limit when important fills budg
   assert.equal(payload.original_bytes, expectedPayloadBytes);
   assert.ok(!payload.preview.includes('"_truncated"'), `unexpected double-wrap: ${payload.preview}`);
   assert.ok(payload.preview.length <= 259);
+});
+
+test("adapter repairs invalid worker JSON in read-only mode without discarding workspace edits", async () => {
+  const fixtureDir = await mkdtemp(path.join(os.tmpdir(), "swarmit-repair-test-"));
+  const workspaceDir = path.join(fixtureDir, "work");
+  const countFile = path.join(fixtureDir, "calls.txt");
+  await mkdir(workspaceDir);
+
+  const mockBin = path.join(fixtureDir, "mock-codex-repair");
+  const script = `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const outIdx = args.indexOf("-o");
+const outPath = args[outIdx + 1];
+const countPath = process.env.COUNT_FILE;
+const prev = fs.existsSync(countPath) ? Number(fs.readFileSync(countPath, "utf8")) : 0;
+const next = prev + 1;
+fs.writeFileSync(countPath, String(next));
+
+let stdin = "";
+process.stdin.on("data", (d) => (stdin += d.toString("utf8")));
+process.stdin.on("end", () => {
+  if (next === 1) {
+    // First attempt writes a real artifact file, then emits malformed JSON.
+    fs.writeFileSync("done.txt", "precious work\\n");
+    fs.writeFileSync(outPath, "not valid json at all");
+  } else {
+    // Second (repair) attempt must run read-only and receive validation_error.
+    if (!args.includes("read-only")) process.exit(9);
+    if (!stdin.includes("repair_mode")) process.exit(8);
+    fs.writeFileSync(
+      outPath,
+      JSON.stringify({
+        outcome: "SUCCESS",
+        outputs_json: JSON.stringify({ repaired: true }),
+        files: ["done.txt"],
+        artifacts: null,
+        reason: null,
+        help_request: null,
+        tasks: null,
+      }),
+    );
+  }
+});
+`;
+  await writeFile(mockBin, script, { mode: 0o755 });
+
+  try {
+    const req = JSON.stringify({
+      role: "worker",
+      system_prompt: "Do work.",
+      context: { task_id: "t-repair", payload: { ok: true } },
+      tools: [],
+    });
+    const res = await runAdapter(
+      ["--backend", "codex", "--bin", mockBin, "--repair-attempts", "1"],
+      req,
+      {
+        cwd: workspaceDir,
+        env: { ...process.env, COUNT_FILE: countFile },
+      },
+    );
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(
+      res.stdout.trim(),
+      '{"outcome":"SUCCESS","outputs":{"repaired":true},"files":["done.txt"]}',
+    );
+    assert.equal(await readFile(countFile, "utf8"), "2");
+    assert.equal(await readFile(path.join(workspaceDir, "done.txt"), "utf8"), "precious work\n");
+  } finally {
+    await rm(fixtureDir, { recursive: true, force: true });
+  }
 });

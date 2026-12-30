@@ -392,3 +392,59 @@ fn a_blind_case_variant_preserves_the_hidden_blob_and_never_merges_on_checkout()
         );
     }
 }
+
+#[test]
+fn stage_ignore_skips_untracked_build_caches_without_hiding_tracked_files() {
+    let (_root, shared, pin) = backend(ObjectFormat::Sha1);
+    let attempt = tempfile::tempdir().unwrap();
+    let token = CancellationToken::new();
+    let scope = [grant(Read, &[]), grant(Write, &["api"])];
+    let worker = shared
+        .checkout_git("library", &pin, &scope, attempt.path(), &token)
+        .unwrap();
+
+    // Write authorized change + untracked build caches outside write scope.
+    fs::write(worker.path().join("api/books.yaml"), b"query: author\n").unwrap();
+    fs::create_dir_all(worker.path().join("__pycache__")).unwrap();
+    fs::write(worker.path().join("__pycache__/mod.pyc"), b"bytecode").unwrap();
+    fs::create_dir_all(worker.path().join("build/tmp")).unwrap();
+    fs::write(worker.path().join("build/tmp/cache.bin"), b"junk").unwrap();
+
+    // Without stage_ignore, untracked caches outside scope fail with InvalidScope.
+    assert!(matches!(
+        shared.stage_git("library", &pin, &scope, worker.path(), &token),
+        Err(Error::InvalidScope)
+    ));
+
+    // With stage_ignore, untracked build caches are skipped and only authorized changes stage.
+    let ignore = vec!["__pycache__".into(), "build/tmp".into()];
+    let change = shared
+        .stage_git_with_options(
+            "library",
+            &pin,
+            &scope,
+            worker.path(),
+            false,
+            &ignore,
+            &token,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.paths, vec!["api/books.yaml"]);
+
+    // Ignored patterns can never hide edits/deletions of tracked files (e.g. `api-key`).
+    let ignore_tracked = vec!["api-key".into()];
+    fs::remove_file(worker.path().join("api-key")).unwrap();
+    assert!(matches!(
+        shared.stage_git_with_options(
+            "library",
+            &pin,
+            &scope,
+            worker.path(),
+            false,
+            &ignore_tracked,
+            &token,
+        ),
+        Err(Error::InvalidScope)
+    ));
+}

@@ -7,8 +7,8 @@ pub(super) fn system(role: AgentRole) -> String {
     let prompt = match role {
         AgentRole::Worker => {
             r#"Carry out the payload using direct inputs, read-only input attachments, and the local artifact copies within scope. Check attempt_no/attempt_limit, last_failure, retry_hint (administrator guidance or answer to a prior help_request), and timeout_ms when present to avoid repeating prior mistakes. If SWARMIT_PROGRESS_FILE is set in the environment, you may periodically overwrite it with {"message":"...","percent":0..100} to report live progress. Choose one outcome.
-Use each artifact's supplied relative path. Unpublished and write-only files start absent. Create them there when authorized. Git directories contain only readable paths, without Git metadata.
-{"outcome":"SUCCESS","outputs":null,"files":[],"artifacts":[]} requires outputs, any JSON value. Optionally list relative file paths to attach, then IDs of changed artifacts to publish from the supplied paths.
+Use each artifact's supplied relative path from context.artifacts. Unpublished and write-only files start absent; create them at their supplied path when authorized. Git directories contain only readable paths (and optional synthetic single-commit .git metadata for local git status/diff).
+{"outcome":"SUCCESS","outputs":null,"files":[],"artifacts":[]} requires outputs (any JSON value). Put relative paths of new attachment files created in cwd in "files", and put the shared artifact IDs (keys of context.artifacts, NOT local directory names) of modified shared artifacts in "artifacts".
 {"outcome":"FAILURE","reason":"..."} requires a specific reason. If human intervention is necessary, include a nonblank help_request describing what is needed. This stops automatic retries.
 {"outcome":"SPLIT","tasks":[]} requires a nonempty replacement DAG. Use only local dependency IDs and stay within the parent scope. Entries automatically inherit the original prerequisites."#
         }

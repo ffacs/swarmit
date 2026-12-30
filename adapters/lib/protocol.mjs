@@ -567,6 +567,7 @@ function normalizeAndEncodeWorker(obj, { schemaMode }) {
   const knownSchemaKeys = new Set([
     "outcome",
     "outputs_json",
+    "outputs",
     "files",
     "artifacts",
     "reason",
@@ -596,7 +597,9 @@ function normalizeAndEncodeWorker(obj, { schemaMode }) {
       );
     }
     const outputsRaw = schemaMode
-      ? validateJsonString(obj.outputs_json, "outputs_json")
+      ? (obj.outputs_json !== undefined && obj.outputs_json !== null
+        ? validateJsonString(obj.outputs_json, "outputs_json")
+        : encodeAnyJson(obj, "outputs", "outputs"))
       : encodeAnyJson(obj, "outputs", "outputs");
     const files = obj.files === undefined || obj.files === null
       ? []
@@ -733,4 +736,27 @@ export function workerFailureJson(message, diagnostics) {
     payload.diagnostics = trimmed.length > 16384 ? trimmed.slice(trimmed.length - 16384) : trimmed;
   }
   return JSON.stringify(payload);
+}
+
+export function buildRepairRequest(originalRequest, invalidOutput, validationError) {
+  const rawText =
+    typeof invalidOutput === "string"
+      ? invalidOutput
+      : JSON.stringify(invalidOutput ?? null);
+  const boundedRaw =
+    rawText.length > 8192 ? `${rawText.slice(0, 8192)}\n...[truncated]` : rawText;
+  const repairContextObj = {
+    repair_mode: true,
+    validation_error: String(validationError ?? "Invalid response format"),
+    previous_response: boundedRaw,
+    instructions:
+      "Do NOT modify any files in the workspace. Your previous response failed schema/protocol validation. Return ONLY a repaired JSON response that preserves your completed outcome/work and satisfies the required schema.",
+  };
+  return {
+    role: originalRequest.role,
+    systemPrompt: originalRequest.systemPrompt,
+    context: repairContextObj,
+    contextRaw: JSON.stringify(repairContextObj),
+    tools: originalRequest.tools ?? [],
+  };
 }

@@ -22,6 +22,7 @@ pub struct Runner<A> {
     shared: Option<Shared>,
     git_metadata: bool,
     caches: BTreeMap<String, String>,
+    stage_ignore: Vec<String>,
 }
 
 impl<A: Agent> Runner<A> {
@@ -38,6 +39,7 @@ impl<A: Agent> Runner<A> {
             shared,
             git_metadata: false,
             caches: BTreeMap::new(),
+            stage_ignore: Vec::new(),
         }
     }
 
@@ -48,6 +50,11 @@ impl<A: Agent> Runner<A> {
 
     pub fn with_caches(mut self, caches: BTreeMap<String, String>) -> Self {
         self.caches = caches;
+        self
+    }
+
+    pub fn with_stage_ignore(mut self, patterns: Vec<String>) -> Self {
+        self.stage_ignore = patterns;
         self
     }
 
@@ -75,13 +82,21 @@ impl<A: Agent> Runner<A> {
         let agent = self.agent.clone();
         let git_metadata = self.git_metadata;
         let caches = self.caches.clone();
+        let stage_ignore = self.stage_ignore.clone();
         let stop = cancel.child_token();
         let _guard = stop.clone().drop_guard();
         // The supervisor retains the working directory while the process
         // is being reaped, even if the caller drops the execute future.
         let result = tokio::spawn(async move {
             let (work, mut request) = remote
-                .prepare_inputs_with_options(task.clone(), &scratch, shared, git_metadata, &stop)
+                .prepare_inputs_with_options(
+                    task.clone(),
+                    &scratch,
+                    shared,
+                    git_metadata,
+                    stage_ignore,
+                    &stop,
+                )
                 .await?;
             request.progress_file = progress_file;
             request.extra_env = caches;

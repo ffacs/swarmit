@@ -46,6 +46,8 @@ struct Config {
     git_metadata: bool,
     #[serde(default)]
     caches: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    stage_ignore: Vec<String>,
 }
 
 fn default_response() -> u32 {
@@ -108,6 +110,20 @@ impl Slave {
             caches.insert(env_name, canonical.to_string_lossy().into_owned());
         }
         let git_metadata = config.git_metadata;
+        for entry in &config.stage_ignore {
+            ensure!(
+                !entry.trim().is_empty()
+                    && !entry.contains('\0')
+                    && !entry.starts_with('/')
+                    && !entry.ends_with('/')
+                    && !entry
+                        .split('/')
+                        .any(|c| c.is_empty() || c == "." || c == ".." || c == ".git"),
+                "invalid stage_ignore pattern {}",
+                text(entry)
+            );
+        }
+        let stage_ignore = config.stage_ignore;
         let key = match config.identity {
             Some(path) => ssh::read_key(&daemon::resolve(&base, &path)?)?,
             None => keys::load_or_generate(&base.join("slave_ed25519"))?,
@@ -125,7 +141,8 @@ impl Slave {
                 Remote::new(&config.project, client)?.with_capabilities(config.capabilities);
             let runner = Runner::new(remote, process, scratch, shared)
                 .with_git_metadata(git_metadata)
-                .with_caches(caches);
+                .with_caches(caches)
+                .with_stage_ignore(stage_ignore);
             let run = runner.run(&stop);
             tokio::pin!(run);
             let result = tokio::select! {
@@ -153,7 +170,8 @@ impl Slave {
                 .with_capabilities(config.capabilities.clone());
             let runner = Runner::new(remote, process.clone(), scratch.clone(), shared.clone())
                 .with_git_metadata(git_metadata)
-                .with_caches(caches.clone());
+                .with_caches(caches.clone())
+                .with_stage_ignore(stage_ignore.clone());
             let stop_slot = stop.clone();
             workers.spawn(async move { runner.run(&stop_slot).await });
         }

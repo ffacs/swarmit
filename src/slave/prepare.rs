@@ -21,6 +21,7 @@ pub struct Prepared {
     pub(super) shared: Option<Shared>,
     pub(super) local: LocalInputs,
     pub(super) git_metadata: bool,
+    pub(super) stage_ignore: Vec<String>,
 }
 
 impl Remote {
@@ -33,7 +34,7 @@ impl Remote {
         shared: Option<Shared>,
         cancel: &CancellationToken,
     ) -> Result<(Prepared, AgentRequest)> {
-        self.prepare_inputs_with_options(task, scratch, shared, false, cancel)
+        self.prepare_inputs_with_options(task, scratch, shared, false, Vec::new(), cancel)
             .await
     }
 
@@ -43,6 +44,7 @@ impl Remote {
         scratch: &Path,
         shared: Option<Shared>,
         git_metadata: bool,
+        stage_ignore: Vec<String>,
         cancel: &CancellationToken,
     ) -> Result<(Prepared, AgentRequest)> {
         active(cancel)?;
@@ -88,6 +90,7 @@ impl Remote {
                         shared: checkout_shared,
                         local: LocalInputs::default(),
                         git_metadata,
+                        stage_ignore,
                     };
                     prepared.checkout(&stop)?;
                     Ok(prepared)
@@ -154,7 +157,7 @@ impl Prepared {
                     }
                     // A write grant alone must never expose the old bytes.
                     // A null base represents absence, not a zero-byte file.
-                    let name = format!("file-{index}");
+                    let name = file_workspace_name(&pin.id, index);
                     if readable && pin.base_revision.is_some() {
                         let destination = self.path().join(&name);
                         shared.checkout_file(&self.project, pin, &destination, writable, cancel)?;
@@ -187,5 +190,25 @@ impl Prepared {
         }
         shared.check_root()?;
         self.workspace.check()
+    }
+}
+
+fn file_workspace_name(id: &str, index: usize) -> String {
+    let mut slug: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    slug = slug.trim_matches('_').to_owned();
+    if slug.is_empty() {
+        format!("file-{index}")
+    } else {
+        format!("file-{slug}-{index}")
     }
 }

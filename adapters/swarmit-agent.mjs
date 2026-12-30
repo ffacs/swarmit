@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 
 import { getBackend, listBackends } from "./lib/backends/index.mjs";
 import {
+  ProtocolError,
+  buildRepairRequest,
   parseAgentRequest,
   validateAndEncodeResponse,
   workerFailureJson,
@@ -26,6 +28,9 @@ Options:
   --max-context-bytes <n>
                        Max UTF-8 bytes for Maintainer context JSON before compaction
                        (default: 131072; pass 0 to disable compaction)
+  --repair-attempts <n>
+                       Number of read-only JSON format repair retries on validation error
+                       (default: 1, max: 3, 0 to disable)
   --extra-arg <arg>    Append one raw argument to the backend (repeatable)
   -h, --help           Show this help message
 `;
@@ -39,6 +44,7 @@ export function parseCliArgs(argv) {
     sandbox: undefined,
     profile: undefined,
     maxContextBytes: undefined,
+    repairAttempts: 1,
     extraArgs: [],
     help: false,
   };
@@ -94,6 +100,19 @@ export function parseCliArgs(argv) {
         i += 1;
         break;
       }
+      case "--repair-attempts": {
+        const raw = requireValue(arg, i);
+        if (!/^\d+$/.test(raw)) {
+          throw new Error("--repair-attempts must be an integer between 0 and 3");
+        }
+        const parsed = Number.parseInt(raw, 10);
+        if (parsed < 0 || parsed > 3) {
+          throw new Error("--repair-attempts must be an integer between 0 and 3");
+        }
+        options.repairAttempts = parsed;
+        i += 1;
+        break;
+      }
       case "--extra-arg":
         options.extraArgs.push(requireValue(arg, i));
         i += 1;
@@ -116,9 +135,11 @@ async function readStdin(stream = process.stdin) {
 export async function executeAdapter({ rawInput, options, cwd = process.cwd(), env = process.env, signal }) {
   const request = parseAgentRequest(rawInput);
   const backend = getBackend(options.backend);
+  const maxRepairs =
+    typeof options.repairAttempts === "number" ? options.repairAttempts : 1;
 
   try {
-    const rawOutput = await backend.run(request, {
+    let rawOutput = await backend.run(request, {
       cwd,
       env,
       signal,
@@ -130,9 +151,37 @@ export async function executeAdapter({ rawInput, options, cwd = process.cwd(), e
       maxContextBytes: options.maxContextBytes,
       extraArgs: options.extraArgs,
     });
-    const encoded = validateAndEncodeResponse(request.role, rawOutput, {
-      mode: backend.outputMode,
-    });
+    let encoded;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        encoded = validateAndEncodeResponse(request.role, rawOutput, {
+          mode: backend.outputMode,
+        });
+        break;
+      } catch (validationError) {
+        if (
+          !(validationError instanceof ProtocolError) ||
+          attempt >= maxRepairs ||
+          signal?.aborted ||
+          backend.name === "noop"
+        ) {
+          throw validationError;
+        }
+        const repairRequest = buildRepairRequest(request, rawOutput, validationError.message);
+        rawOutput = await backend.run(repairRequest, {
+          cwd,
+          env,
+          signal,
+          bin: options.bin,
+          model: options.model,
+          effort: options.effort,
+          sandbox: "read-only",
+          profile: options.profile,
+          maxContextBytes: options.maxContextBytes,
+          extraArgs: options.extraArgs,
+        });
+      }
+    }
     return { exitCode: 0, stdout: `${encoded}\n`, stderr: "" };
   } catch (error) {
     if (signal?.aborted) {

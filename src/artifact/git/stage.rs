@@ -27,6 +27,32 @@ impl Shared {
         ignore_top_level_git: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<ArtifactChange>> {
+        self.stage_git_with_options(
+            project,
+            pin,
+            scope,
+            checkout,
+            ignore_top_level_git,
+            &[],
+            cancel,
+        )
+    }
+
+    /// Stage a commit from a checkout with optional synthetic `.git` handling
+    /// and untracked build-artifact ignore patterns (`stage_ignore`).
+    /// Ignored patterns only skip untracked plain files/directories absent from
+    /// the base revision and never skip `.git` or tracked files.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_git_with_options(
+        &self,
+        project: &str,
+        pin: &PinnedArtifact,
+        scope: &[Grant],
+        checkout: &Path,
+        ignore_top_level_git: bool,
+        stage_ignore: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<Option<ArtifactChange>> {
         active(cancel)?;
         let (repo, base) = self.git_base(project, pin, scope)?;
         if !scope
@@ -46,6 +72,7 @@ impl Shared {
             &original,
             checkout,
             ignore_top_level_git,
+            stage_ignore,
             cancel,
         )?;
         let paths = changes(&original, &next, scope, &pin.id, cancel)?;
@@ -178,6 +205,7 @@ fn changes(
     Ok(paths.into_iter().collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect(
     repo: &Repository,
     id: &str,
@@ -185,6 +213,7 @@ fn collect(
     base: &Manifest,
     root: &Path,
     ignore_top_level_git: bool,
+    stage_ignore: &[String],
     cancel: &CancellationToken,
 ) -> Result<Manifest> {
     let mut files = Manifest::new();
@@ -220,10 +249,17 @@ fn collect(
                 return Err(Error::InvalidTree);
             }
             let path = if prefix.is_empty() {
-                name
+                name.clone()
             } else {
                 format!("{prefix}/{name}")
             };
+            if !stage_ignore.is_empty()
+                && !kind.is_symlink()
+                && matches_stage_ignore(&name, &path, stage_ignore)
+                && !is_tracked_in_base(base, &path, kind.is_dir())
+            {
+                continue;
+            }
             if kind.is_dir() {
                 pending.push(path);
                 continue;
@@ -438,4 +474,25 @@ fn write_tree(
         ));
     }
     Err(Error::InvalidTree)
+}
+
+fn matches_stage_ignore(component: &str, rel_path: &str, patterns: &[String]) -> bool {
+    patterns.iter().any(|pattern| {
+        if pattern.contains('/') {
+            rel_path == pattern
+                || rel_path
+                    .strip_prefix(pattern)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        } else {
+            component == pattern
+        }
+    })
+}
+
+fn is_tracked_in_base(base: &Manifest, rel_path: &str, is_dir: bool) -> bool {
+    if !is_dir {
+        return base.contains_key(rel_path);
+    }
+    let prefix = format!("{rel_path}/");
+    base.keys().any(|k| k.starts_with(&prefix))
 }
