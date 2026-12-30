@@ -26,10 +26,12 @@ async fn file_descriptors_pin_bytes_and_are_ready_for_the_master() {
     fs::write(&source, b"raw\x00data").unwrap();
     let import = || {
         let mut cmd = app(root);
-        cmd.env("SWARMIT_PROJECT", "survey").args([
+        cmd.args([
             "artifact",
             "import-file",
             "responses",
+            "--project",
+            "survey",
             "--source",
             "survey.csv",
             "--shared",

@@ -4,26 +4,41 @@ use tokio::process::Command;
 
 pub fn app(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_swarmit"));
-    cmd.current_dir(dir).kill_on_drop(true);
-    for key in [
-        "SWARMIT_TOKEN_FILE",
-        "SWARMIT_PROJECT",
-        "SWARMIT_MASTER",
-        "SWARMIT_CA_CERT",
-        "SWARMIT_RESPONSE_BYTES",
-    ] {
-        cmd.env_remove(key);
-    }
+    cmd.current_dir(dir)
+        .env("HOME", dir)
+        .env("USERPROFILE", dir)
+        .kill_on_drop(true);
     cmd
 }
 
 pub fn client(dir: &Path, endpoint: &str, caller: &str) -> Command {
+    let home = dir.join(format!("home-{caller}"));
+    let root = home.join(".swarmit");
+    fs::create_dir_all(root.join("credentials")).unwrap();
+    let token = "credentials/00000000-0000-0000-0000-000000000001.swarmit-token";
+    fs::write(root.join(token), format!("test-{caller}\n")).unwrap();
+    let config = serde_json::json!({
+        "master": endpoint, "project": "survey", "token_file": token
+    });
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    let mut cmd = app(dir);
+    cmd.env("HOME", &home).env("USERPROFILE", &home);
+    cmd
+}
+
+pub fn slave_command(dir: &Path, endpoint: &str, caller: &str) -> Command {
     let token = dir.join(format!("{caller}.swarmit-token"));
     fs::write(&token, format!("test-{caller}\n")).unwrap();
     let mut cmd = app(dir);
-    cmd.env("SWARMIT_MASTER", endpoint)
-        .env("SWARMIT_TOKEN_FILE", token)
-        .env("SWARMIT_PROJECT", "survey");
+    cmd.args([
+        "slave",
+        "--master",
+        endpoint,
+        "--project",
+        "survey",
+        "--token-file",
+    ])
+    .arg(token);
     cmd
 }
 

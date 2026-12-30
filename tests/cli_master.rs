@@ -87,8 +87,7 @@ fi"#,
     )
     .unwrap();
     let child = run_slave(
-        live.cli(&home, "worker")
-            .args(["slave", "--config", "worker.json"]),
+        cli::slave_command(home.root(), &live.endpoint, "worker").args(["--config", "worker.json"]),
     )
     .await;
     assert!(

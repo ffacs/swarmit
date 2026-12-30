@@ -76,8 +76,7 @@ The Maintainer defaults to `--sandbox read-only`.
 ### 3. Submit a task
 
 ```sh
-export SWARMIT_PROJECT=demo
-export SWARMIT_TOKEN_FILE=.swarmit/codex/admin.swarmit-token
+./target/debug/swarmit login --project demo --token-file .swarmit/codex/admin.swarmit-token
 ./target/debug/swarmit task add --name "Analyze data" \
   --payload '"Summarize the numbers [12, 18, 30] and return mean and total in outputs."'
 ./target/debug/swarmit status

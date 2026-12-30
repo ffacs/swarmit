@@ -88,18 +88,49 @@ async fn a_matching_key_does_not_make_an_expired_or_future_leaf_usable() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn login_keeps_the_private_ca_when_the_working_directory_changes() {
+    let home = Home::new();
+    let mut cfg = daemon::config(&home);
+    configure_tls(&home, &mut cfg);
+    let live = daemon::Running::start(&home, &cfg).await;
+    fs::write(home.root().join("member"), "test-member").unwrap();
+    cli::json(cli::app(home.root()).args([
+        "login",
+        "--master",
+        &live.endpoint,
+        "--project",
+        "survey",
+        "--token-file",
+        "member",
+        "--ca-cert",
+        "conf/cert.pem",
+    ]))
+    .await;
+    let status = cli::json(
+        cli::app(home.root())
+            .current_dir(home.config())
+            .arg("status"),
+    )
+    .await;
+    assert_eq!(status["project_id"], "survey");
+    live.shutdown_events().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn tls_master_serves_cli_and_slave_without_plaintext_fallback() {
     let home = Home::new();
     let mut cfg = daemon::config(&home);
     configure_tls(&home, &mut cfg);
     let live = daemon::Running::start(&home, &cfg).await;
     assert_eq!(live.ready["tls"], true);
-    let trusted = |user: &str| {
-        let mut cmd = live.cli(&home, user);
-        cmd.env("SWARMIT_CA_CERT", "conf/cert.pem");
-        cmd
-    };
-    let created = cli::json(trusted("owner").args(["task", "add", "--payload", "true"])).await;
+    let ca = ["--ca-cert", "conf/cert.pem"];
+    let created = cli::json(
+        live.cli(&home, "owner")
+            .args(["task", "add", "--payload", "true"])
+            .args(ca),
+    )
+    .await;
     let wrong = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     fs::write(home.root().join("wrong.pem"), wrong.cert.pem()).unwrap();
     let err = cli::failure(
@@ -115,20 +146,29 @@ async fn tls_master_serves_cli_and_slave_without_plaintext_fallback() {
         "request",
     )
     .await;
-    cli::failure(trusted("worker").arg("status"), "PermissionDenied").await;
+    cli::failure(
+        live.cli(&home, "worker").arg("status").args(ca),
+        "PermissionDenied",
+    )
+    .await;
     let worker = daemon::process(r#"cat >/dev/null; echo '{"outcome":"SUCCESS","outputs":null}'"#);
     fs::write(
         home.root().join("worker.json"),
         json!({"worker":worker}).to_string(),
     )
     .unwrap();
-    let done = cli::run_slave(trusted("worker").args(["slave", "--config", "worker.json"])).await;
+    let done = cli::run_slave(
+        cli::slave_command(home.root(), &live.endpoint, "worker")
+            .args(["--config", "worker.json"])
+            .args(ca),
+    )
+    .await;
     assert!(
         done.status.success(),
         "{}",
         String::from_utf8_lossy(&done.stderr)
     );
-    let status = cli::json(trusted("member").arg("status")).await;
+    let status = cli::json(live.cli(&home, "member").arg("status").args(ca)).await;
     assert_eq!(status["tasks"][0]["task_id"], created["task_id"]);
     assert_eq!(status["tasks"][0]["status"], "DONE");
     assert_eq!(status["project_complete"], true);

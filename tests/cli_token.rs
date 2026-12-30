@@ -7,7 +7,7 @@ use swarmit::access::{Authority, Credential};
 
 fn command(dir: &Path) -> Command {
     let mut app = Command::new(env!("CARGO_BIN_EXE_swarmit"));
-    app.current_dir(dir).env_remove("SWARMIT_TOKEN_FILE");
+    app.current_dir(dir);
     app
 }
 
@@ -50,8 +50,8 @@ fn the_new_binary_creates_credentials_accepted_by_the_master() {
     }]});
     Authority::new(["survey".into()], &serde_json::to_vec(&config).unwrap()).unwrap();
     let again = command(dir.path())
-        .args(["token", "digest"])
-        .env("SWARMIT_TOKEN_FILE", &path)
+        .args(["token", "digest", "--token-file"])
+        .arg(&path)
         .output()
         .unwrap();
     assert_eq!(stdout(again), digest);

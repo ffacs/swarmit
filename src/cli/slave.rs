@@ -19,7 +19,7 @@ use super::{
 #[derive(Args)]
 pub struct Slave {
     /// Project for this enrollment.
-    #[arg(long, env = "SWARMIT_PROJECT", hide_env_values = true)]
+    #[arg(long)]
     project: String,
     /// JSON with worker process and optional scratch and shared directories.
     #[arg(long, value_name = "PATH")]

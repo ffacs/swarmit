@@ -18,37 +18,46 @@ use tonic::{
     transport::{Certificate, ClientTlsConfig, Endpoint, Uri},
 };
 
-use super::token::TokenFile;
+use super::{login, token::TokenFile};
 
 #[derive(Args)]
 pub struct Connection {
-    /// Master gRPC URL. HTTP is loopback-only. Use [::1] for IPv6, localhost for IPv4.
-    #[arg(
-        long,
-        env = "SWARMIT_MASTER",
-        default_value = "http://127.0.0.1:7331",
-        hide_env_values = true
-    )]
-    master: String,
+    #[command(flatten)]
+    server: Server,
     #[command(flatten)]
     token: TokenFile,
-    /// PEM trust anchor for a private HTTPS Master, in place of public roots.
-    #[arg(long, env = "SWARMIT_CA_CERT", hide_env_values = true)]
-    ca_cert: Option<PathBuf>,
-    /// Maximum response bytes. A Slave must match or exceed the Master.
-    #[arg(
-        long,
-        env = "SWARMIT_RESPONSE_BYTES",
-        default_value_t = DEFAULT_RESPONSE_BYTES.get(),
-        value_parser = clap::value_parser!(u32).range(1024..),
-        hide_env_values = true
-    )]
-    response_bytes: u32,
 }
 
 impl Connection {
     pub fn client(self) -> Result<Client> {
-        let uri = address(&self.master)?;
+        self.server.client(&self.token.read()?)
+    }
+}
+
+#[derive(Args)]
+pub(super) struct Server {
+    /// Master gRPC URL (default http://127.0.0.1:7331). HTTP is loopback-only.
+    #[arg(long)]
+    pub master: Option<String>,
+    /// PEM trust anchor for a private HTTPS Master, in place of public roots.
+    #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
+    /// Maximum response bytes. A Slave must match or exceed the Master.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_RESPONSE_BYTES.get(),
+        value_parser = clap::value_parser!(u32).range(1024..)
+    )]
+    response_bytes: u32,
+}
+
+impl Server {
+    pub fn master(&self) -> &str {
+        self.master.as_deref().unwrap_or("http://127.0.0.1:7331")
+    }
+
+    pub fn client(&self, token: &str) -> Result<Client> {
+        let uri = address(self.master())?;
         // An idle Slave may have only a pending WaitForTask stream. Detect
         // broken connections without issuing application-level requests.
         let mut endpoint = Endpoint::from(uri.clone())
@@ -57,7 +66,7 @@ impl Connection {
             .keep_alive_timeout(Duration::from_secs(10));
         if uri.scheme_str() == Some("https") {
             let tls = ClientTlsConfig::new();
-            let tls = match self.ca_cert {
+            let tls = match &self.ca_cert {
                 Some(path) => tls.ca_certificate(Certificate::from_pem(
                     fs::read(path).context("cannot read CA certificate")?,
                 )),
@@ -70,13 +79,12 @@ impl Connection {
             ensure!(self.ca_cert.is_none(), "--ca-cert requires an HTTPS Master");
         }
         let limit = ResponseLimit::new(self.response_bytes).context("invalid response limit")?;
-        let token = self.token.read()?;
-        Client::new(endpoint.connect_lazy(), limit, &token)
+        Client::new(endpoint.connect_lazy(), limit, token)
             .map_err(|_| anyhow!("expected one valid bearer token in the file"))
     }
 }
 
-fn address(value: &str) -> Result<Uri> {
+pub(super) fn address(value: &str) -> Result<Uri> {
     let uri: Uri = value.parse().context("invalid Master URL")?;
     let host = uri.host().context("expected a Master URL with a host")?;
     let authority = uri.authority().context("missing Master address")?;
@@ -122,9 +130,9 @@ fn address(value: &str) -> Result<Uri> {
 
 #[derive(Args)]
 pub struct Project {
-    /// Project identifier.
-    #[arg(long, env = "SWARMIT_PROJECT", hide_env_values = true)]
-    pub project: String,
+    /// Override the saved project for this command.
+    #[arg(long)]
+    project: Option<String>,
     /// Reuse this ID only to replay the same request.
     #[arg(long)]
     pub request_id: Option<String>,
@@ -132,7 +140,7 @@ pub struct Project {
     #[arg(long)]
     pub json: bool,
     #[command(flatten)]
-    connection: Connection,
+    connection: login::Options,
 }
 
 impl Project {
@@ -141,12 +149,13 @@ impl Project {
             .request_id
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         ensure!(
-            !request_id.trim().is_empty() && !self.project.trim().is_empty(),
-            "project and request ID must not be blank"
+            !request_id.trim().is_empty(),
+            "request ID must not be blank"
         );
+        let (client, project) = self.connection.open(self.project)?;
         Ok(Session {
-            client: self.connection.client()?,
-            project: self.project,
+            client,
+            project,
             request_id,
             json: self.json,
         })

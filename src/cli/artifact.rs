@@ -64,7 +64,7 @@ pub struct Target {
     /// Artifact ID within the project.
     artifact_id: String,
     /// Project that will use the artifact.
-    #[arg(long, env = "SWARMIT_PROJECT", hide_env_values = true)]
+    #[arg(long)]
     project: String,
     /// Existing shared directory mounted by the Master and Slaves.
     #[arg(long, value_name = "DIR")]

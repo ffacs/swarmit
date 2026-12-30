@@ -73,12 +73,11 @@ sh examples/setup.sh
   --token-file .swarmit/survey/slave.swarmit-token
 ```
 
-**3. Submit tasks and download results** in a third terminal:
+**3. Log in, submit tasks and download results** in a third terminal. A successful login replaces your saved CLI connection.
 
 ```sh
 export PATH="$PWD/target/debug:$PATH"
-export SWARMIT_PROJECT=survey
-export SWARMIT_TOKEN_FILE=.swarmit/survey/admin.swarmit-token
+swarmit login --project survey --token-file .swarmit/survey/admin.swarmit-token
 
 count=$(swarmit task add --payload '{"action":"count","responses":[["r1","email"],["r1","email"],["r2","email"],["r1","password"]]}')
 count_id=${count%% *}
@@ -90,6 +89,19 @@ swarmit task download "$brief_id" --output ./results && cat ./results/brief.txt
 ```
 
 Open [http://127.0.0.1:7330](http://127.0.0.1:7330) with project `survey` and `.swarmit/survey/member.swarmit-token` (or `admin.swarmit-token` for execution details).
+
+### CLI login and project selection
+
+The CLI verifies access before saving one connection in `~/.swarmit/config.json` and a private token copy in `~/.swarmit/credentials/`. A failed login leaves your previous connection intact. For a remote Master, use HTTPS and add `--ca-cert <path>` for a private CA.
+
+```sh
+swarmit login --master https://swarmit.example.com:7331 --project demo --token-file ./admin.swarmit-token
+swarmit status --json
+swarmit status --project reports --json  # This command only
+swarmit login --project reports          # Save a new default on the same Master
+```
+
+`status`, `task` and `artifact list` use the saved login across sessions. To run a command independently, pass `--project` and `--token-file` together, plus `--master` for a remote server. The Rust CLI no longer reads `SWARMIT_*` connection variables. The MCP server retains its own startup settings.
 
 ## Architecture
 

@@ -16,8 +16,8 @@ fn slave(root: &Path, live: &grpc::Running, who: &str, config: Value) -> Command
     let file = root.join("config/slave.json");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
-    let mut cmd = client(root, &live.endpoint, who);
-    cmd.args(["slave", "--config", "config/slave.json"]);
+    let mut cmd = slave_command(root, &live.endpoint, who);
+    cmd.args(["--config", "config/slave.json"]);
     cmd
 }
 
@@ -118,8 +118,13 @@ printf '%s' '{"outcome":"SUCCESS","outputs":{"count":9007199254740993}}'
     .unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
     let config = json!({"worker":{"program":"./worker","args":[root],"env":["OPTION"]},"scratch":"workspace","shared":"."});
-    let result =
-        run_slave(slave(root, &live, "worker", config).env("OPTION", "literal value")).await;
+    let result = run_slave(
+        slave(root, &live, "worker", config)
+            .env("SWARMIT_TOKEN_FILE", "not-for-workers")
+            .env("SWARMIT_MASTER", "not-for-workers")
+            .env("OPTION", "literal value"),
+    )
+    .await;
     let logs = String::from_utf8(result.stderr).unwrap();
     assert!(result.status.success(), "{logs}");
     assert!(result.stdout.is_empty());

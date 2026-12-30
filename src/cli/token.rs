@@ -23,8 +23,8 @@ pub enum Command {
 #[derive(Args)]
 pub struct TokenFile {
     /// File containing one bearer token.
-    #[arg(long, env = "SWARMIT_TOKEN_FILE", hide_env_values = true)]
-    token_file: PathBuf,
+    #[arg(long)]
+    pub(super) token_file: PathBuf,
 }
 
 impl Command {

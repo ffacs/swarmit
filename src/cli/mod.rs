@@ -2,6 +2,7 @@ mod artifact;
 mod connect;
 mod daemon;
 mod logging;
+mod login;
 mod master;
 mod slave;
 mod status;
@@ -26,6 +27,8 @@ enum Command {
     Artifact(artifact::Command),
     /// Validate a Master configuration, access list and initial artifacts offline.
     Check(master::Check),
+    /// Verify and save a connection, or switch the saved project.
+    Login(login::Login),
     /// Recover local project state and serve the Master.
     Master(master::MasterFile),
     /// Run one enrolled Slave and wait for assignments from the Master until stopped.
@@ -44,6 +47,7 @@ impl Command {
     fn wants_json(&self) -> bool {
         match self {
             Self::Check(c) => c.json,
+            Self::Login(login) => login.json,
             Self::Status(s) => s.wants_json(),
             Self::Task(t) => t.wants_json(),
             Self::Artifact(a) => a.wants_json(),
@@ -59,6 +63,9 @@ pub fn run() -> Result<std::process::ExitCode> {
         Command::Check(command) => command
             .file
             .check(command.json)
+            .map(|()| std::process::ExitCode::SUCCESS),
+        Command::Login(command) => tokio::runtime::Runtime::new()?
+            .block_on(command.run())
             .map(|()| std::process::ExitCode::SUCCESS),
         Command::Master(command) => command.run(),
         Command::Artifact(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),

@@ -10,7 +10,8 @@ You are the user's upstream agent coordinating work through Swarmit. Workers are
 ## Tool selection
 
 - **Prefer Swarmit MCP tools (`swarmit_*`)** when they are available in your tool list.
-- **Fallback to the `swarmit` CLI** with `--json` when MCP tools are absent (requires `SWARMIT_PROJECT` and `SWARMIT_TOKEN_FILE`, plus `SWARMIT_MASTER` if remote). Never inspect, print, or copy the contents of `.swarmit-token` files.
+- **Use the `swarmit` CLI** with `--json` when MCP tools are absent. The CLI uses the saved login. Check `project_id` in `swarmit status --current-only --json` before submitting work. Use `--project <id>` on each command for a temporary override.
+- To set up a login when requested, use `swarmit login --project <id> --token-file <path> --json` with the user's token file path. Include `--master https://<host>:<port>` for a remote Master and `--ca-cert <path>` for a private CA. Use `swarmit login --project <id> --json` only when the user wants to change the saved default. Never inspect, print, or copy token contents.
 
 | Goal | MCP tool | CLI equivalent |
 | --- | --- | --- |
