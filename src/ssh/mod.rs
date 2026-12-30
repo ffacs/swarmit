@@ -213,6 +213,7 @@ impl Target {
 
     fn endpoint() -> Endpoint {
         Endpoint::from_static("http://localhost")
+            .http2_adaptive_window(true)
             .http2_keep_alive_interval(Duration::from_secs(30))
             .keep_alive_timeout(Duration::from_secs(10))
     }

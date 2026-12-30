@@ -3,7 +3,7 @@ use crate::{
     access::{Authority, Credential},
     service::Master,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::{Extension, Router};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -17,10 +17,13 @@ use russh::{
 use std::{sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
-    sync::{Notify, oneshot, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
+
+const MAX_SESSIONS: usize = 1024;
+const MAX_PRE_AUTH_SESSIONS: usize = 64;
 
 #[derive(Clone)]
 struct Services {
@@ -84,6 +87,12 @@ impl server::Handler for Session {
                     .service(self.services.master.clone().grpc_service());
                 reply.accept().await;
                 let connection = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .timer(TokioTimer::new())
+                    .keep_alive_interval(Duration::from_secs(30))
+                    .keep_alive_timeout(Duration::from_secs(10))
+                    .max_concurrent_streams(64)
+                    .adaptive_window(true)
+                    .max_frame_size(64 * 1024)
                     .serve_connection(
                         TokioIo::new(channel.into_stream()),
                         TowerToHyperService::new(service),
@@ -144,6 +153,7 @@ async fn connection(
     config: Arc<server::Config>,
     socket: tokio::net::TcpStream,
     services: Services,
+    pre_auth: OwnedSemaphorePermit,
 ) -> Result<()> {
     let authority = services.authority.clone();
     let stop = services.stop.clone();
@@ -173,6 +183,7 @@ async fn connection(
         _ = stop.cancelled() => return Ok(()),
         _ = tokio::time::sleep_until(deadline) => return Ok(()),
     };
+    drop(pre_auth);
     // Keep polling SSH while Hyper finishes admitted requests. Queue the
     // disconnect behind their response data, then let russh flush the socket.
     let disconnect = async {
@@ -220,15 +231,18 @@ pub async fn serve(
         web,
         stop: stop.clone(),
     };
+    let pre_auth = Arc::new(Semaphore::new(MAX_PRE_AUTH_SESSIONS));
     let mut sessions = JoinSet::new();
     loop {
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
             Some(result) = sessions.join_next() => {
-                result.context("SSH session failed")?;
+                if let Err(error) = result {
+                    tracing::error!(%error, "SSH session task failed");
+                }
             }
-            incoming = listener.accept(), if sessions.len() < 1024 => {
+            incoming = listener.accept(), if sessions.len() < MAX_SESSIONS => {
                 let (socket, _) = match incoming {
                     Ok(pair) => pair,
                     Err(error) => {
@@ -237,11 +251,16 @@ pub async fn serve(
                         continue;
                     }
                 };
+                let Ok(permit) = pre_auth.clone().try_acquire_owned() else {
+                    tracing::warn!("too many unauthenticated SSH handshakes; dropping connection");
+                    drop(socket);
+                    continue;
+                };
                 let config = config.clone();
                 let services = services.clone();
                 sessions.spawn(async move {
                     let _ = socket.set_nodelay(true);
-                    if let Err(error) = connection(config, socket, services).await {
+                    if let Err(error) = connection(config, socket, services, permit).await {
                         tracing::debug!(%error, "SSH connection ended");
                     }
                 });
@@ -252,7 +271,11 @@ pub async fn serve(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while !sessions.is_empty() {
         match tokio::time::timeout_at(deadline, sessions.join_next()).await {
-            Ok(Some(result)) => result.context("SSH session failed")?,
+            Ok(Some(result)) => {
+                if let Err(error) = result {
+                    tracing::error!(%error, "SSH session task failed during shutdown");
+                }
+            }
             Ok(None) => break,
             Err(_) => {
                 tracing::warn!("closing remaining SSH sessions");
@@ -262,4 +285,71 @@ pub async fn serve(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        access::{Authority, Gateway},
+        store::Store,
+        writer::Writer,
+    };
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn unauthenticated_burst_is_capped_without_blocking_existing_sessions() {
+        let client_key = crate::ssh::generate().unwrap();
+        let host_key = crate::ssh::generate().unwrap();
+        let host_fp = crate::ssh::fingerprint(host_key.public_key());
+        let authorized = client_key.public_key().to_openssh().unwrap();
+        let (writer, thread) = Writer::start(|| Store::open(":memory:")).await.unwrap();
+        let authority = Authority::from_keys(["demo".into()], authorized.as_bytes()).unwrap();
+        let master = Master::new(Gateway::new(writer, authority));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(serve(listener, host_key, master, None, stop.clone()));
+
+        // Establish one authenticated session first (releases its pre-auth permit).
+        let target = crate::ssh::Target::new(addr.to_string(), client_key, host_fp).unwrap();
+        let channel = target.connect().await.unwrap();
+        let mut rpc = crate::service::grpc_client(channel);
+
+        // Fill all MAX_PRE_AUTH_SESSIONS slots with silent TCP sockets.
+        let mut silent = Vec::with_capacity(MAX_PRE_AUTH_SESSIONS);
+        for _ in 0..MAX_PRE_AUTH_SESSIONS {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut banner = [0u8; 8];
+            s.read_exact(&mut banner).await.unwrap();
+            silent.push(s);
+        }
+
+        // Next unauthenticated connection is dropped immediately without hanging.
+        let mut overflow = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), overflow.read(&mut buf))
+            .await
+            .expect("overflow connection closed promptly")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        // Existing authenticated session continues serving RPCs normally.
+        let status = rpc
+            .get_project_status(crate::rpc::GetProjectStatusRequest {
+                project_id: "demo".into(),
+                request_id: "ok-1".into(),
+                current_only: false,
+                since: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(status.project_id, "demo");
+
+        drop(silent);
+        stop.cancel();
+        server.await.unwrap().unwrap();
+        thread.shutdown().await.unwrap();
+    }
 }
