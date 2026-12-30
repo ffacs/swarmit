@@ -130,6 +130,8 @@ fn workers_see_named_local_copies_and_retry_context_without_transport_secrets() 
     let parsed: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed["role"], "worker");
     let context = &parsed["context"];
+    assert_eq!(context["attempt_no"], 1);
+    assert_eq!(context["attempt_limit"], 3);
     assert_eq!(context["last_failure"]["help_request"], "which export?");
     assert!(context.get("guidance").is_none());
     assert_eq!(
@@ -430,4 +432,90 @@ fn agent_envelopes_do_not_reduce_the_supported_json_nesting_depth() {
             assert!(body.matches(&nested).count() >= 2);
         }
     }
+}
+
+#[test]
+fn split_and_maintenance_preserve_proposed_task_names_and_worker_attempt_metadata() {
+    let mut store = Clock::default().open(":memory:");
+    let root = store
+        .add_named_task(
+            admin("root"),
+            &NewTask {
+                payload: b"{\"go\":true}".to_vec(),
+                depends_on: vec![],
+                scope: vec![],
+            },
+            Some("Root task"),
+        )
+        .unwrap()
+        .task_id;
+    let first = claim(&mut store, "slave", "c1");
+    assert_eq!(first.binding.task_id, root);
+    assert_eq!(first.name.as_deref(), Some("Root task"));
+    assert_eq!(first.attempt_no, 1);
+    assert_eq!(first.attempt_limit, 3);
+
+    // Split with named subtasks
+    let split_json = br#"{"outcome":"SPLIT","tasks":[{"id":"part-a","name":"Analyze step A","depends_on":[],"payload":{"part":"a"}}]}"#;
+    let AgentResult::Worker(res) = AgentResult::parse(AgentRole::Worker, split_json).unwrap()
+    else {
+        panic!()
+    };
+    let delivered = store
+        .deliver_task(slave("slave", "d1"), &first.binding, &res.outcome)
+        .unwrap();
+    let child_id = delivered.replacements["part-a"].clone();
+    assert_eq!(
+        store
+            .get_task(admin("show"), &child_id)
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("Analyze step A")
+    );
+
+    // First attempt of child fails -> second attempt sees attempt_no == 2 and name
+    let child_a1 = claim(&mut store, "slave", "c2");
+    assert_eq!(child_a1.binding.task_id, child_id);
+    store
+        .deliver_task(
+            slave("slave", "d2"),
+            &child_a1.binding,
+            &Outcome::Failure {
+                reason: "retryable".into(),
+                help_request: None,
+            },
+        )
+        .unwrap();
+    let child_a2 = claim(&mut store, "slave", "c3");
+    assert_eq!(child_a2.attempt_no, 2);
+    assert_eq!(child_a2.attempt_limit, 3);
+    assert_eq!(child_a2.name.as_deref(), Some("Analyze step A"));
+    let req = AgentRequest::worker("survey", &child_a2, &LocalInputs::default()).unwrap();
+    let ctx: Value = serde_json::from_str(&req.context).unwrap();
+    assert_eq!(ctx["name"], "Analyze step A");
+    assert_eq!(ctx["attempt_no"], 2);
+    assert_eq!(ctx["attempt_limit"], 3);
+
+    // Maintainer ADD_NODE with name
+    let job = store.start_maintenance("survey").unwrap().unwrap();
+    let maint_json = br#"{"operations":[{"op":"ADD_NODE","node":{"id":"followup","name":"Verify output","depends_on":[],"payload":null}}]}"#;
+    let AgentResult::Maintainer(prop) =
+        AgentResult::parse(AgentRole::Maintainer, maint_json).unwrap()
+    else {
+        panic!()
+    };
+    let MaintenanceResult::Applied { mapping } =
+        store.finish_maintenance(&job, Some(&prop)).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        store
+            .get_task(admin("show2"), &mapping["followup"])
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("Verify output")
+    );
 }

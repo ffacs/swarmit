@@ -86,6 +86,7 @@ async fn task_history_maps_splits_and_blocked_successors() {
             let label = "Original\n\x1b[31mpart";
             let proposal = ProposedTask {
                 id: label.into(),
+                name: None,
                 task: NewTask {
                     payload: b"true".to_vec(),
                     depends_on: vec![],

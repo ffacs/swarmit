@@ -178,6 +178,10 @@ struct LocalArtifact<'a> {
 struct WorkerContext<'a> {
     project_id: &'a str,
     task_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    attempt_no: u32,
+    attempt_limit: u32,
     payload: Inline<'a>,
     inputs: BTreeMap<&'a str, Inline<'a>>,
     input_attachments: BTreeMap<&'a str, Vec<LocalAttachment<'a>>>,
@@ -253,6 +257,9 @@ impl AgentRequest {
             &WorkerContext {
                 project_id: project,
                 task_id: &task.binding.task_id,
+                name: task.name.as_deref(),
+                attempt_no: task.attempt_no,
+                attempt_limit: task.attempt_limit,
                 payload: Inline(&task.payload),
                 inputs,
                 input_attachments,

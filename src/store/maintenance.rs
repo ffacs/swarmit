@@ -316,6 +316,7 @@ fn stage(
         if let Operation::AddNode { node } = op {
             tasks::validate(db, project, &node.task)?;
             let (id, _) = tasks::insert_node(db, project, &node.task)?;
+            tasks::insert_name(db, project, &id, node.name.as_deref())?;
             mapping.insert(node.id.clone(), id);
         }
     }

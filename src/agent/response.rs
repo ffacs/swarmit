@@ -19,6 +19,7 @@ fn proposed(raw: &str) -> Result<ProposedTask> {
     let mut fields = Fields::read(raw)?;
     let node = ProposedTask {
         id: fields.require("id")?,
+        name: fields.optional("name")?,
         task: NewTask {
             payload: fields.take("payload")?.as_bytes().to_vec(),
             depends_on: fields.require("depends_on")?,

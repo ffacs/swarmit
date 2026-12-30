@@ -320,6 +320,9 @@ fn assignment<Data>(
         scope: task.scope.into_iter().map(Into::into).collect(),
         artifacts: task.artifacts.into_iter().map(Into::into).collect(),
         last_failure: task.last_failure.map(Into::into),
+        name: task.name,
+        attempt_no: task.attempt_no,
+        attempt_limit: task.attempt_limit,
         ..Default::default()
     };
     (meta, task.payload, task.inputs)

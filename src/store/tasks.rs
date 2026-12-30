@@ -43,6 +43,8 @@ pub struct NewTask {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProposedTask {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(flatten)]
     pub task: NewTask,
 }

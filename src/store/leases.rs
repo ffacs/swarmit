@@ -29,6 +29,9 @@ pub struct Binding {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Assignment<Data = Vec<u8>> {
     pub binding: Binding,
+    pub name: Option<String>,
+    pub attempt_no: u32,
+    pub attempt_limit: u32,
     pub expires_at: i64,
     pub snapshot_id: String,
     pub artifacts: Vec<PinnedArtifact>,
@@ -366,10 +369,20 @@ impl Store {
         let expires_at = live_expiry(db, call, &binding, now)?;
         // Check the instance on every live assignment, including a receipt
         // replay. Legacy attempts have no instance and only match a legacy call.
-        let (payload, scope): (Data, _) = db
+        let (payload, scope, name, attempt_no, attempt_limit): (
+            Data,
+            Vec<u8>,
+            Option<String>,
+            u32,
+            u32,
+        ) = db
             .query_row(
-                "SELECT CASE WHEN ?5 THEN length(payload) ELSE payload END,scope
-                 FROM tasks WHERE project_id=?1 AND task_id=?2
+                "SELECT CASE WHEN ?5 THEN length(t.payload) ELSE t.payload END,
+                        t.scope, n.name, a.attempt_no, a.attempt_limit
+                 FROM tasks t
+                 JOIN attempts a ON a.project_id=t.project_id AND a.task_id=t.task_id AND a.lease_id=?3
+                 LEFT JOIN task_names n ON n.project_id=t.project_id AND n.task_id=t.task_id
+                 WHERE t.project_id=?1 AND t.task_id=?2
                  AND (SELECT instance_id FROM attempt_details
                       WHERE project_id=?1 AND lease_id=?3) IS ?4",
                 params![
@@ -379,7 +392,7 @@ impl Store {
                     instance,
                     Data::LENGTH_ONLY
                 ],
-                |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?
             .ok_or(Rejection::InstanceConflict)?;
@@ -399,6 +412,9 @@ impl Store {
             inputs: delivery::current_inputs(db, call.project, &binding.task_id, budget)?,
             input_attachments,
             binding,
+            name,
+            attempt_no,
+            attempt_limit,
             expires_at,
             payload,
             scope: serde_json::from_slice(&scope)?,

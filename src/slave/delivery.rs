@@ -72,6 +72,7 @@ impl Remote {
                     .into_iter()
                     .map(|p| rpc::ProposedTask {
                         id: p.id,
+                        name: p.name,
                         depends_on: p.task.depends_on,
                         payload: Some(p.task.payload),
                         scope: p.task.scope.into_iter().map(Into::into).collect(),

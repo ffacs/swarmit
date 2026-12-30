@@ -211,6 +211,7 @@ async fn status_preserves_split_history_waiting_inputs_and_visible_blockers() {
         .call(|s| {
             let task = |id: &str| ProposedTask {
                 id: id.into(),
+                name: None,
                 task: NewTask {
                     payload: b"null".to_vec(),
                     depends_on: vec![],

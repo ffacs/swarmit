@@ -216,6 +216,7 @@ fn batch_and_split_entries_start_waiting_only_when_dispatchable() {
         .into_iter()
         .map(|n| ProposedTask {
             id: n.id,
+            name: n.name,
             task: n.task,
         })
         .collect();

@@ -170,6 +170,7 @@ fn invalid_selections_and_non_success_fields_preserve_staging_until_corrected() 
     let split = Outcome::Split {
         tasks: vec![ProposedTask {
             id: "child".into(),
+            name: None,
             task: NewTask {
                 depends_on: vec![],
                 scope: vec![],

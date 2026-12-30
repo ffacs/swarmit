@@ -149,6 +149,7 @@ fn outcome(body: &mut rpc::DeliverTaskRequest) -> Result<store::Outcome, Rejecti
                 .zip(scopes)
                 .map(|(child, scope)| store::ProposedTask {
                     id: child.id,
+                    name: child.name,
                     task: store::NewTask {
                         depends_on: child.depends_on,
                         payload: child.payload.expect("checked presence"),

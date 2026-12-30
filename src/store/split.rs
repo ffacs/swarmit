@@ -63,6 +63,7 @@ pub(super) fn replace(
             return Err(Rejection::InvalidScope.into());
         }
         let (id, creation_order) = tasks::insert_node(db, project, &child.task)?;
+        tasks::insert_name(db, project, &id, child.name.as_deref())?;
         nodes.push(Task {
             id: id.clone(),
             creation_order,

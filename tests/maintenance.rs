@@ -34,6 +34,7 @@ fn new_node(id: &str, deps: &[&str]) -> Operation {
     Operation::AddNode {
         node: ProposedTask {
             id: id.into(),
+            name: None,
             task: NewTask {
                 payload: b"null".to_vec(),
                 depends_on: deps.iter().map(|s| s.to_string()).collect(),

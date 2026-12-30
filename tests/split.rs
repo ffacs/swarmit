@@ -6,6 +6,7 @@ use swarmit::store::*;
 fn child(id: &str, deps: &[&str]) -> ProposedTask {
     ProposedTask {
         id: id.to_owned(),
+        name: None,
         task: NewTask {
             depends_on: deps.iter().map(|s| s.to_string()).collect(),
             payload: format!(" \"{id}\" ").into_bytes(),

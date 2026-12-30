@@ -21,6 +21,7 @@ fn done(bytes: &[u8]) -> Outcome {
 fn child(id: &str, data: &[u8], deps: &[&str]) -> ProposedTask {
     ProposedTask {
         id: id.into(),
+        name: None,
         task: NewTask {
             payload: data.to_vec(),
             scope: vec![],

@@ -74,6 +74,7 @@ fn task_details_follow_status_edges_after_split_and_deletion() {
     let split = Outcome::Split {
         tasks: vec![ProposedTask {
             id: "pick".into(),
+            name: None,
             task: NewTask {
                 payload: b"null".to_vec(),
                 depends_on: vec![],
@@ -153,6 +154,7 @@ fn status_preserves_split_history_and_separates_admin_questions() {
     let split = Outcome::Split {
         tasks: vec![ProposedTask {
             id: "entry".into(),
+            name: None,
             task: NewTask {
                 payload: b"1".to_vec(),
                 depends_on: vec![],
