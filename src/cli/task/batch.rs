@@ -1,5 +1,5 @@
 use crate::cli::connect::{Project, json, text};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Args;
 use std::{collections::BTreeMap, io::Write, path::PathBuf};
 use swarmit::{ConfigObject, JsonFields, rpc, store::Grant};
@@ -21,9 +21,12 @@ impl Batch {
         let tasks = document
             .objects("tasks")?
             .into_iter()
-            .map(|mut fields| {
-                let id = fields.require("id")?;
-                task(fields, id, false)
+            .enumerate()
+            .map(|(index, mut fields)| {
+                let id = fields
+                    .require("id")
+                    .with_context(|| format!("tasks[{index}]"))?;
+                task(fields, id, false).with_context(|| format!("tasks[{index}]"))
             })
             .collect::<Result<Vec<_>>>()?;
         let body = document.finish(rpc::AddTasksRequest {
@@ -69,10 +72,16 @@ impl Batch {
         );
         let mut node_versions = BTreeMap::new();
         let mut tasks = Vec::new();
-        for mut fields in document.objects("tasks")? {
-            let id: String = fields.require("task_id")?;
-            let status: Status = fields.require("status")?;
-            let version = fields.require("node_version")?;
+        for (index, mut fields) in document.objects("tasks")?.into_iter().enumerate() {
+            let id: String = fields
+                .require("task_id")
+                .with_context(|| format!("tasks[{index}]"))?;
+            let status: Status = fields
+                .require("status")
+                .with_context(|| format!("tasks[{index}]"))?;
+            let version = fields
+                .require("node_version")
+                .with_context(|| format!("tasks[{index}]"))?;
             let expected = if id == root_task_id {
                 Status::Failed
             } else {
@@ -82,9 +91,9 @@ impl Batch {
                 status == expected
                     && add.get(tasks.len()) == Some(&id)
                     && node_versions.insert(id.clone(), version).is_none(),
-                "inconsistent task in export"
+                "inconsistent task in export at tasks[{index}]"
             );
-            tasks.push(task(fields, id, true)?);
+            tasks.push(task(fields, id, true).with_context(|| format!("tasks[{index}]"))?);
         }
         ensure!(tasks.len() == add.len(), "incomplete export");
         let body = document.finish(rpc::RebuildTasksRequest {

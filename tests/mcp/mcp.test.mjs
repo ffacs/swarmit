@@ -21,6 +21,7 @@ import {
 import {
   TOOL_DEFINITIONS,
   buildCliInvocation,
+  formatCliError,
   listTools,
   resolveDownloadDir,
 } from "../../mcp/lib/tools.mjs";
@@ -494,8 +495,11 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
       arguments: { task_id: "REFUSE_DELETE" },
     });
     assert.equal(delRefused.result.isError, true);
-    assert.match(delRefused.result.content[0].text, /TASK_HAS_SUCCESSORS/);
-    assert.match(delRefused.result.content[0].text, /child-1/);
+    const delRefusedParsed = JSON.parse(delRefused.result.content[0].text);
+    assert.equal(delRefusedParsed.error.code, "TASK_HAS_SUCCESSORS");
+    assert.equal(delRefusedParsed.error.retryable, false);
+    assert.equal(delRefusedParsed.error.replay_same_request_id, false);
+    assert.deepEqual(delRefusedParsed.error.refusal.related_task_ids, ["child-1"]);
 
     // 10. task_download confined inside --download-root
     const dlOk = JSON.parse(
@@ -513,13 +517,40 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     });
     assert.equal(dlBlocked.error.code, JSON_RPC_ERRORS.INVALID_PARAMS);
 
-    // 11. CLI error surfaces as isError: true
+    // 11. CLI error surfaces as structured JSON with isError: true
     const cliErr = await client.request(18, "tools/call", {
       name: "swarmit_task_show",
       arguments: { task_id: "BOOM_TASK" },
     });
     assert.equal(cliErr.result.isError, true);
-    assert.match(cliErr.result.content[0].text, /TASK_NOT_FOUND/);
+    const cliErrParsed = JSON.parse(cliErr.result.content[0].text);
+    assert.equal(cliErrParsed.error.code, "TASK_NOT_FOUND");
+    assert.equal(cliErrParsed.error.retryable, false);
+
+    // Verify retryability classification for stale graph vs transport errors
+    const staleErr = JSON.parse(
+      formatCliError({
+        exitCode: 1,
+        stdout: "",
+        stderr: 'swarmit: request "req-42": STALE_GRAPH  graph version changed',
+      }),
+    );
+    assert.equal(staleErr.error.code, "STALE_GRAPH");
+    assert.equal(staleErr.error.request_id, "req-42");
+    assert.equal(staleErr.error.retryable, true);
+    assert.equal(staleErr.error.replay_same_request_id, false);
+
+    const netErr = JSON.parse(
+      formatCliError({
+        exitCode: 1,
+        stdout: "",
+        stderr: 'swarmit: request "req-99": Unavailable  transport error',
+      }),
+    );
+    assert.equal(netErr.error.code, "Unavailable");
+    assert.equal(netErr.error.request_id, "req-99");
+    assert.equal(netErr.error.retryable, true);
+    assert.equal(netErr.error.replay_same_request_id, true);
 
     // 12. Protocol error cases
     client.sendRaw("{not valid json");

@@ -11,6 +11,7 @@ use crate::{
     process::ProcessError,
     store::{Assignment, Delivered, Outcome},
 };
+use std::borrow::Cow;
 
 impl<A: Agent> Runner<A> {
     /// Keep renewing from checkout through delivery. An unconfirmed
@@ -67,12 +68,12 @@ impl<A: Agent> Runner<A> {
         let (reason, refusal) = match self.execute(task.clone(), cancel).await {
             Ok(submission) => match publish(submission, cancel, shutdown).await {
                 Err(Error::Rpc(status)) => match correctable(&status) {
-                    Some(code) => (rejected(&code), Some(status)),
+                    Some(code) => (rejected_with_detail(&code, status.message()), Some(status)),
                     None => return Err(status.into()),
                 },
                 other => return other,
             },
-            Err(e) => (local_failure(e)?.into(), None),
+            Err(e) => (local_failure(e)?.into_owned(), None),
         };
         let reported = self.report(&task, reason, cancel, shutdown).await;
         // The final lookup can recover a rejection *after* renewal has
@@ -111,25 +112,57 @@ impl<A: Agent> Runner<A> {
 }
 
 // Don't store process output, local paths or arbitrary remote messages.
-fn local_failure(error: Error) -> Result<&'static str> {
+// Preserve static contract locations (field names, JSON line/col, static reasons)
+// so a Worker can self-correct on retry without leaking private data.
+fn local_failure(error: Error) -> Result<Cow<'static, str>> {
     if error.lost_authority() || matches!(&error, Error::Rpc(s) if service::retryable(s)) {
         return Err(error);
     }
     Ok(match error {
-        Error::Agent(AgentError::Process(ProcessError::Timeout)) => "Worker timed out",
+        Error::Agent(AgentError::Process(ProcessError::Timeout)) => {
+            Cow::Borrowed("Worker timed out")
+        }
         Error::Agent(AgentError::Process(ProcessError::TooLarge)) => {
-            "Worker output exceeded the configured limit"
+            Cow::Borrowed("Worker output exceeded the configured limit")
         }
-        Error::Agent(AgentError::Process(_)) => "Worker process failed",
-        Error::Agent(_) => "Invalid Worker response",
-        Error::InvalidDelivery(_) => "Invalid or oversized Worker result",
-        Error::InvalidOutput => "Invalid Worker output path or file",
-        Error::WorkspaceChanged | Error::Io(_) => "Attempt workspace unavailable",
-        Error::CorruptInput => "Attachment verification failed",
-        Error::Artifact(_) | Error::MissingShared => {
-            "Shared artifact preparation or staging failed"
+        Error::Agent(AgentError::Process(_)) => Cow::Borrowed("Worker process failed"),
+        Error::Agent(AgentError::Json { part, line, column }) => Cow::Owned(format!(
+            "Invalid Worker JSON in {part} at line {line}, column {column}"
+        )),
+        Error::Agent(AgentError::Object) => {
+            Cow::Borrowed("Invalid Worker response: expected one JSON object")
         }
-        Error::Rpc(_) => "Attachment transfer failed",
+        Error::Agent(AgentError::Missing(field)) => Cow::Owned(format!(
+            "Invalid Worker response: missing required field '{field}'"
+        )),
+        Error::Agent(AgentError::Unexpected) => {
+            Cow::Borrowed("Invalid Worker response: unexpected or duplicate field")
+        }
+        Error::Agent(AgentError::Array) => {
+            Cow::Borrowed("Invalid Worker response: expected JSON array of objects")
+        }
+        Error::Agent(AgentError::Outcome) => {
+            Cow::Borrowed("Invalid Worker response: outcome must be SUCCESS, FAILURE, or SPLIT")
+        }
+        Error::Agent(AgentError::InvalidFailure) => Cow::Borrowed(
+            "Invalid Worker response: failure reason and any help_request must be nonblank",
+        ),
+        Error::Agent(AgentError::MissingInput) => {
+            Cow::Borrowed("Attempt input missing from local workspace")
+        }
+        Error::Agent(AgentError::Stopped) => {
+            Cow::Borrowed("Worker protocol task stopped unexpectedly")
+        }
+        Error::InvalidDelivery(detail) => Cow::Owned(format!("Invalid Worker result: {detail}")),
+        Error::InvalidOutput => Cow::Borrowed(
+            "Invalid Worker output path or file (must be an existing regular relative file inside workspace)",
+        ),
+        Error::WorkspaceChanged | Error::Io(_) => Cow::Borrowed("Attempt workspace unavailable"),
+        Error::CorruptInput => Cow::Borrowed("Attachment verification failed"),
+        Error::Artifact(_) | Error::MissingShared => Cow::Borrowed(
+            "Shared artifact preparation or staging failed (check artifact paths and write scope)",
+        ),
+        Error::Rpc(_) => Cow::Borrowed("Attachment transfer failed"),
         Error::InvalidReply(_)
         | Error::Stopped
         | Error::LeaseLost
@@ -143,6 +176,15 @@ fn local_failure(error: Error) -> Result<&'static str> {
 
 fn rejected(code: &str) -> String {
     format!("Master rejected Worker result ({code})")
+}
+
+fn rejected_with_detail(code: &str, message: &str) -> String {
+    let trimmed = message.trim();
+    if trimmed.is_empty() || trimmed == code {
+        rejected(code)
+    } else {
+        format!("Master rejected Worker result ({code}): {trimmed}")
+    }
 }
 
 pub(super) fn correctable(status: &tonic::Status) -> Option<String> {
@@ -316,5 +358,19 @@ mod tests {
         ] {
             assert!(local_failure(e).is_err());
         }
+        assert!(
+            local_failure(Error::Agent(AgentError::Missing("outputs")))
+                .unwrap()
+                .contains("'outputs'")
+        );
+        assert!(
+            local_failure(Error::InvalidDelivery("read-only artifact"))
+                .unwrap()
+                .contains("read-only artifact")
+        );
+        assert!(
+            rejected_with_detail("INVALID_SCOPE", "invalid artifact scope")
+                .contains("INVALID_SCOPE")
+        );
     }
 }

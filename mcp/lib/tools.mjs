@@ -953,6 +953,112 @@ export function runSwarmitCli({
   });
 }
 
+const TRANSPORT_RETRYABLE_CODES = new Set([
+  "Unavailable",
+  "DeadlineExceeded",
+  "Cancelled",
+  "Unknown",
+  "Aborted",
+  "Internal",
+  "TIMEOUT",
+]);
+
+const OPTIMISTIC_CONFLICT_CODES = new Set([
+  "STALE_GRAPH",
+  "STALE_NODE",
+  "STALE_FAILURE",
+  "STALE_ARTIFACT",
+]);
+
+const GRPC_STATUS_CODES = new Set([
+  "Cancelled",
+  "Unknown",
+  "InvalidArgument",
+  "DeadlineExceeded",
+  "NotFound",
+  "AlreadyExists",
+  "PermissionDenied",
+  "ResourceExhausted",
+  "FailedPrecondition",
+  "Aborted",
+  "OutOfRange",
+  "Unimplemented",
+  "Internal",
+  "Unavailable",
+  "DataLoss",
+  "Unauthenticated",
+]);
+
+export function formatCliError({ exitCode, signal, stdout, stderr, requestId }) {
+  const stdoutTrimmed = (stdout || "").trim();
+  const stderrTrimmed = (stderr || "").trim();
+
+  let parsedStdout = null;
+  if (stdoutTrimmed.startsWith("{")) {
+    try {
+      const obj = JSON.parse(stdoutTrimmed);
+      if (isPlainObject(obj)) parsedStdout = obj;
+    } catch {
+      // Keep raw stdout as message fallback.
+    }
+  }
+
+  let extractedRequestId = requestId;
+  const reqMatch = stderrTrimmed.match(/request "([^"]+)"/);
+  if (reqMatch) {
+    extractedRequestId = reqMatch[1];
+  }
+
+  let code = parsedStdout?.refusal?.code;
+  if (!code && stderrTrimmed.length > 0) {
+    const body = stderrTrimmed
+      .replace(/^swarmit:\s*/i, "")
+      .replace(/^request "[^"]+":\s*/i, "");
+    const upperMatch = body.match(/^([A-Z][A-Z0-9_]{2,})\b/);
+    if (upperMatch) {
+      code = upperMatch[1];
+    } else {
+      const grpcMatch = body.match(/^([A-Z][a-zA-Z]+)\b/);
+      if (grpcMatch && GRPC_STATUS_CODES.has(grpcMatch[1])) {
+        code = grpcMatch[1];
+      }
+    }
+  }
+  if (!code) {
+    code = signal ? `SIGNAL_${signal}` : `EXIT_${exitCode ?? "UNKNOWN"}`;
+  }
+
+  const transportRetryable = TRANSPORT_RETRYABLE_CODES.has(code);
+  const conflictRetryable = OPTIMISTIC_CONFLICT_CODES.has(code);
+  const retryable = transportRetryable || conflictRetryable;
+  const replaySameRequestId = transportRetryable;
+
+  const message =
+    stderrTrimmed ||
+    (parsedStdout ? undefined : stdoutTrimmed) ||
+    (signal ? `swarmit terminated by signal ${signal}` : `swarmit exited with exit code ${exitCode}`);
+
+  const errorObj = {
+    code,
+    retryable,
+    replay_same_request_id: replaySameRequestId,
+  };
+  if (extractedRequestId) {
+    errorObj.request_id = extractedRequestId;
+  }
+  if (message) {
+    errorObj.message = message;
+  }
+  if (parsedStdout?.task_id !== undefined) {
+    errorObj.task_id = parsedStdout.task_id;
+  }
+  if (parsedStdout?.refusal !== undefined) {
+    errorObj.refusal = parsedStdout.refusal;
+  }
+
+  return JSON.stringify({ error: errorObj });
+}
+
 export async function callTool(toolName, rawArgs, config, { signal, runner = runSwarmitCli } = {}) {
   const { argv, stdin, minTimeoutMs } = buildCliInvocation(toolName, rawArgs, config);
   const configuredTimeout = config.timeoutMs ?? 60_000;
@@ -960,17 +1066,46 @@ export async function callTool(toolName, rawArgs, config, { signal, runner = run
     minTimeoutMs !== undefined && configuredTimeout > 0
       ? Math.max(configuredTimeout, minTimeoutMs)
       : configuredTimeout;
-  const result = await runner({
-    bin: config.swarmitBin || "swarmit",
-    argv,
-    stdin,
-    timeoutMs: effectiveTimeout,
-    signal,
-    env: config.env ?? process.env,
-  });
+  const requestedId = isPlainObject(rawArgs) ? rawArgs.request_id : undefined;
+
+  let result;
+  try {
+    result = await runner({
+      bin: config.swarmitBin || "swarmit",
+      argv,
+      stdin,
+      timeoutMs: effectiveTimeout,
+      signal,
+      env: config.env ?? process.env,
+    });
+  } catch (error) {
+    if (signal?.aborted) {
+      throw error;
+    }
+    const isTimeout = /timed out/i.test(error?.message || "");
+    if (isTimeout) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              error: {
+                code: "TIMEOUT",
+                retryable: true,
+                replay_same_request_id: true,
+                ...(requestedId ? { request_id: requestedId } : {}),
+                message: error.message,
+              },
+            }),
+          },
+        ],
+      };
+    }
+    throw error;
+  }
 
   const stdoutTrimmed = result.stdout.trim();
-  const stderrTrimmed = result.stderr.trim();
 
   if (result.exitCode === 0) {
     return {
@@ -984,26 +1119,18 @@ export async function callTool(toolName, rawArgs, config, { signal, runner = run
     };
   }
 
-  // Some commands (e.g. `task delete --json` on refusal) emit structured JSON
-  // on stdout alongside a diagnostic on stderr before exiting non-zero.
-  const parts = [];
-  if (stdoutTrimmed.length > 0) {
-    parts.push(stdoutTrimmed);
-  }
-  if (stderrTrimmed.length > 0) {
-    parts.push(stderrTrimmed);
-  }
-  if (parts.length === 0) {
-    const statusLabel =
-      result.signal ? `signal ${result.signal}` : `exit code ${result.exitCode}`;
-    parts.push(`swarmit exited with ${statusLabel}`);
-  }
   return {
     isError: true,
     content: [
       {
         type: "text",
-        text: parts.join("\n"),
+        text: formatCliError({
+          exitCode: result.exitCode,
+          signal: result.signal,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          requestId: requestedId,
+        }),
       },
     ],
   };

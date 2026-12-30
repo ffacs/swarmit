@@ -67,8 +67,12 @@ fn refused(reason: Rejection) -> Status {
         AttachmentTooLarge | SplitTooLarge | BatchTooLarge => {
             (Code::ResourceExhausted, reason.to_string())
         }
+        InvalidScope => (
+            Code::InvalidArgument,
+            "invalid artifact scope (artifact must exist in project, paths must be valid relative prefixes and empty for file artifacts, and split child grants must stay within parent scope)".into(),
+        ),
         InvalidPayload | InvalidName | InvalidBatch | InvalidOutputs | InvalidFailure
-        | InvalidScope | InvalidArtifact | InvalidRevision | InvalidDelivery
+        | InvalidArtifact | InvalidRevision | InvalidDelivery
         | InvalidAttachment | EmptySplit | Cycle => (Code::InvalidArgument, reason.to_string()),
         DuplicatePrerequisite(_) => (Code::InvalidArgument, "duplicate prerequisite".into()),
         InvalidLocalId(_) => (
