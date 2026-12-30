@@ -22,6 +22,8 @@ pub struct Rebuild {
     pub graph_version: u64,
     pub node_versions: BTreeMap<String, u64>,
     pub tasks: Vec<BatchTask>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_subgraph: bool,
 }
 
 impl Store {
@@ -44,7 +46,7 @@ impl Store {
                     return Err(Rejection::InvalidLocalId(task.id.clone()).into());
                 }
             }
-            let (receipt, nodes) = stage(db, call.project, graph, tasks)?;
+            let (receipt, nodes) = stage(db, call.project, graph, None, tasks)?;
             check(&receipt)?;
             Ok((receipt, move |graph: &mut Schedule| publish(graph, nodes)))
         })
@@ -63,7 +65,27 @@ impl Store {
         self.write(call, Role::Admin, "RebuildTasks", plan, |db, graph, _| {
             let graph = graph.ok_or(Rejection::MissingTask)?;
             let retired = plan.retire(db, call.project, graph)?;
-            let (receipt, nodes) = stage(db, call.project, Some(graph), &plan.tasks)?;
+            let retired_set: std::collections::HashSet<&str> =
+                retired.iter().map(String::as_str).collect();
+            if plan.replace_subgraph {
+                let mut exists = db.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE project_id=?1 AND task_id=?2)",
+                )?;
+                for task in &plan.tasks {
+                    if !retired_set.contains(task.id.as_str())
+                        && exists.query_row([call.project, &task.id], |r| r.get::<_, bool>(0))?
+                    {
+                        return Err(Rejection::InvalidLocalId(task.id.clone()).into());
+                    }
+                }
+            }
+            let (receipt, nodes) = stage(
+                db,
+                call.project,
+                Some(graph),
+                Some(&retired_set),
+                &plan.tasks,
+            )?;
             check(&receipt)?;
             Ok((receipt, move |graph: &mut Schedule| {
                 graph.retire_blocked(&retired);
@@ -105,7 +127,7 @@ impl Rebuild {
         }
         let order = export::rebuild_order(graph, &self.root_task_id);
         if self.node_versions.len() != order.len()
-            || self.tasks.iter().map(|node| &node.id).ne(&order)
+            || (!self.replace_subgraph && self.tasks.iter().map(|node| &node.id).ne(&order))
         {
             return Err(Rejection::InvalidBatch.into());
         }
@@ -146,6 +168,7 @@ fn stage(
     db: &Connection,
     project: &str,
     graph: Option<&Schedule>,
+    retired: Option<&std::collections::HashSet<&str>>,
     tasks: &[BatchTask],
 ) -> Result<(BatchCreated, Vec<Pending>)> {
     if tasks.is_empty() {
@@ -180,7 +203,9 @@ fn stage(
             if let Some(&parent) = indices.get(dep.as_str()) {
                 incoming[index] += 1;
                 children[parent].push(index);
-            } else if graph.and_then(|s| s.node(dep)).is_none() {
+            } else if retired.is_some_and(|set| set.contains(dep.as_str()))
+                || graph.and_then(|s| s.node(dep)).is_none()
+            {
                 return Err(Rejection::MissingPrerequisite(dep.clone()).into());
             }
         }

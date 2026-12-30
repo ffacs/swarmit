@@ -227,7 +227,7 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
   const all = listTools({ readOnly: false });
   const ro = listTools({ readOnly: true });
   assert.equal(all.length, TOOL_DEFINITIONS.length);
-  assert.equal(all.length, 15);
+  assert.equal(all.length, 16);
   assert.equal(ro.length, 10);
   assert.deepEqual(
     ro.map((t) => t.name),
@@ -315,7 +315,7 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
 
     // 2. List tools
     const listed = await client.request(4, "tools/list");
-    assert.equal(listed.result.tools.length, 15);
+    assert.equal(listed.result.tools.length, 16);
 
     // 3. Status & metrics
     const statusRes = await client.request(5, "tools/call", {
@@ -478,6 +478,26 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     const rebuildOut = JSON.parse(rebuildRes.result.content[0].text);
     assert.deepEqual(rebuildOut.argv.slice(0, 4), ["task", "rebuild", "--file", "-"]);
     assert.equal(rebuildOut.stdin_raw, rebuildDoc);
+
+    const patchRes = await client.request("13b", "tools/call", {
+      name: "swarmit_task_patch_rebuild",
+      arguments: {
+        root_task_id: "r1",
+        expected_graph_version: 2,
+        updates: {
+          root: { payload_json: '{"big":9007199254740993}' },
+        },
+        remove: ["old-child"],
+        add: [{ id: "new-child", depends_on: ["r1"], payload: { ok: true } }],
+      },
+    });
+    const patchOut = JSON.parse(patchRes.result.content[0].text);
+    assert.deepEqual(patchOut.argv.slice(0, 4), ["task", "patch-rebuild", "--file", "-"]);
+    assert.deepEqual(patchOut.argv.slice(-2), ["--", "r1"]);
+    assert.equal(
+      patchOut.stdin_raw,
+      '{"expected_graph_version":2,"updates":{"root":{"payload":{"big":9007199254740993}}},"remove":["old-child"],"add":[{"id":"new-child","depends_on":["r1"],"payload":{"ok":true}}]}',
+    );
 
     // 9. task_delete normal + refusal preserving stdout JSON
     const delOk = JSON.parse(

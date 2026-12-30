@@ -87,6 +87,7 @@ impl Master {
                     graph_version: body.graph_version,
                     node_versions: body.node_versions,
                     tasks,
+                    replace_subgraph: body.replace_subgraph,
                 };
                 auth.execute(move |s, c| s.rebuild_tasks_checked(c, &plan, check))
                     .await?

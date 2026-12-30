@@ -340,9 +340,13 @@ message RebuildTasksRequest {
   string request_id = 2;
   string root_task_id = 3;
   uint64 graph_version = 4;
-  // The old IDs in ExportTask.add_order serve as local IDs.
+  // The old IDs in ExportTask.add_order serve as local IDs (or arbitrary new
+  // local IDs when replace_subgraph is true).
   repeated BatchTask tasks = 5;
   map<string,uint64> node_versions = 6;
+  // When true, allow adding, removing, or renaming nodes within the retired
+  // failed subtree while still verifying node_versions for every retired task.
+  bool replace_subgraph = 7;
 }
 
 message RebuildTasksResponse {

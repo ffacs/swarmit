@@ -22,6 +22,8 @@ pub enum Command {
     AddBatch(batch::Batch),
     /// Atomically replace a failed task and its downstream tasks from a reviewed export.
     Rebuild(batch::Batch),
+    /// Export a failed subgraph, apply targeted updates/removals/additions, and atomically rebuild it.
+    PatchRebuild(batch::PatchRebuild),
     /// Delete a pending or failed task with no remaining successors.
     Delete(edit::Delete),
     /// Inspect a task's payload, grants and direct prerequisites as a project administrator.
@@ -68,6 +70,7 @@ impl Command {
             Self::Add(args) => args.run().await,
             Self::AddBatch(args) => args.add().await,
             Self::Rebuild(args) => args.rebuild().await,
+            Self::PatchRebuild(args) => args.run().await,
             Self::Delete(args) => args.run().await,
             Self::Result(task) => task.run(None).await,
             Self::Download { task, output } => task.run(Some(output)).await,

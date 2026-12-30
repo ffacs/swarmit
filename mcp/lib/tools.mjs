@@ -111,34 +111,100 @@ function encodeTaskPayload(args, label) {
   return encoded;
 }
 
+function encodeTaskList(tasks, label = "tasks") {
+  const allowed = new Set(["id", "name", "depends_on", "payload", "payload_json", "scope"]);
+  return tasks.map((item, idx) => {
+    const entryLabel = `${label}[${idx}]`;
+    const obj = assertPlainObject(item, entryLabel);
+    for (const key of Object.keys(obj)) {
+      if (!allowed.has(key)) {
+        throw new ValidationError(`Unexpected field "${key}" in ${entryLabel}`);
+      }
+    }
+    const id = assertNonBlankString(obj.id, `${entryLabel}.id`);
+    const parts = [`"id":${JSON.stringify(id)}`];
+    if (obj.name !== undefined) {
+      parts.push(`"name":${JSON.stringify(assertNonBlankString(obj.name, `${entryLabel}.name`))}`);
+    }
+    if (obj.depends_on !== undefined) {
+      parts.push(`"depends_on":${JSON.stringify(optionalStringArray(obj.depends_on, `${entryLabel}.depends_on`))}`);
+    }
+    parts.push(`"payload":${encodeTaskPayload(obj, entryLabel)}`);
+    if (obj.scope !== undefined) {
+      parts.push(`"scope":${JSON.stringify(normalizeScope(obj.scope, `${entryLabel}.scope`))}`);
+    }
+    return `{${parts.join(",")}}`;
+  });
+}
+
 function encodeBatchDocument(tasks) {
   if (!Array.isArray(tasks) || tasks.length === 0) {
     throw new ValidationError("tasks must be a non-empty array");
   }
-  const allowed = new Set(["id", "name", "depends_on", "payload", "payload_json", "scope"]);
-  const encodedTasks = tasks.map((item, idx) => {
-    const label = `tasks[${idx}]`;
-    const obj = assertPlainObject(item, label);
-    for (const key of Object.keys(obj)) {
-      if (!allowed.has(key)) {
-        throw new ValidationError(`Unexpected field "${key}" in ${label}`);
+  return `{"tasks":[${encodeTaskList(tasks, "tasks").join(",")}]}`;
+}
+
+function encodePatchRebuildDocument(args) {
+  const parts = [];
+  if (args.expected_graph_version !== undefined) {
+    if (
+      typeof args.expected_graph_version !== "number" ||
+      !Number.isSafeInteger(args.expected_graph_version) ||
+      args.expected_graph_version < 0
+    ) {
+      throw new ValidationError("expected_graph_version must be a non-negative safe integer");
+    }
+    parts.push(`"expected_graph_version":${args.expected_graph_version}`);
+  }
+  if (args.updates !== undefined) {
+    const updatesObj = assertPlainObject(args.updates, "updates");
+    const allowedPatch = new Set(["name", "payload", "payload_json", "depends_on", "scope"]);
+    const encodedEntries = [];
+    for (const [taskKey, rawPatch] of Object.entries(updatesObj)) {
+      const label = `updates.${taskKey}`;
+      const patch = assertPlainObject(rawPatch, label);
+      for (const field of Object.keys(patch)) {
+        if (!allowedPatch.has(field)) {
+          throw new ValidationError(`Unexpected field "${field}" in ${label}`);
+        }
       }
+      const patchParts = [];
+      if (Object.prototype.hasOwnProperty.call(patch, "name") && patch.name !== undefined) {
+        if (patch.name === null) {
+          patchParts.push(`"name":null`);
+        } else {
+          patchParts.push(`"name":${JSON.stringify(assertNonBlankString(patch.name, `${label}.name`))}`);
+        }
+      }
+      const hasPayload = Object.prototype.hasOwnProperty.call(patch, "payload") && patch.payload !== undefined;
+      const hasPayloadJson =
+        Object.prototype.hasOwnProperty.call(patch, "payload_json") && patch.payload_json !== undefined;
+      if (hasPayload && hasPayloadJson) {
+        throw new ValidationError(`Provide at most one of ${label}.payload or ${label}.payload_json`);
+      }
+      if (hasPayload || hasPayloadJson) {
+        patchParts.push(`"payload":${encodeTaskPayload(patch, label)}`);
+      }
+      if (patch.depends_on !== undefined) {
+        patchParts.push(`"depends_on":${JSON.stringify(optionalStringArray(patch.depends_on, `${label}.depends_on`))}`);
+      }
+      if (patch.scope !== undefined) {
+        patchParts.push(`"scope":${JSON.stringify(normalizeScope(patch.scope, `${label}.scope`))}`);
+      }
+      encodedEntries.push(`${JSON.stringify(taskKey)}:{${patchParts.join(",")}}`);
     }
-    const id = assertNonBlankString(obj.id, `${label}.id`);
-    const parts = [`"id":${JSON.stringify(id)}`];
-    if (obj.name !== undefined) {
-      parts.push(`"name":${JSON.stringify(assertNonBlankString(obj.name, `${label}.name`))}`);
+    parts.push(`"updates":{${encodedEntries.join(",")}}`);
+  }
+  if (args.remove !== undefined) {
+    parts.push(`"remove":${JSON.stringify(optionalStringArray(args.remove, "remove"))}`);
+  }
+  if (args.add !== undefined) {
+    if (!Array.isArray(args.add)) {
+      throw new ValidationError("add must be an array of task objects");
     }
-    if (obj.depends_on !== undefined) {
-      parts.push(`"depends_on":${JSON.stringify(optionalStringArray(obj.depends_on, `${label}.depends_on`))}`);
-    }
-    parts.push(`"payload":${encodeTaskPayload(obj, label)}`);
-    if (obj.scope !== undefined) {
-      parts.push(`"scope":${JSON.stringify(normalizeScope(obj.scope, `${label}.scope`))}`);
-    }
-    return `{${parts.join(",")}}`;
-  });
-  return `{"tasks":[${encodedTasks.join(",")}]}`;
+    parts.push(`"add":[${encodeTaskList(args.add, "add").join(",")}]`);
+  }
+  return `{${parts.join(",")}}`;
 }
 
 function encodeRebuildDocument(args) {
@@ -561,7 +627,7 @@ export const TOOL_DEFINITIONS = [
     name: "swarmit_task_rebuild",
     readOnly: false,
     description:
-      "Atomically replace a failed task and all its downstream tasks from a reviewed export snapshot produced by swarmit_task_export (requires admin role).",
+      "Atomically replace a failed task and all its downstream tasks from a reviewed export snapshot produced by swarmit_task_export (requires admin role). Set replace_subgraph=true inside the document (with node_versions) to add, remove, or rename tasks in the replacement subgraph.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -574,11 +640,77 @@ export const TOOL_DEFINITIONS = [
       properties: {
         export_document: {
           type: "object",
-          description: "Edited export JSON object from swarmit_task_export. Keep project_id, root_task_id, graph_version, failure, add_order, delete_order, task_id, status, and node_version intact.",
+          description: "Edited export JSON object from swarmit_task_export. Keep project_id, root_task_id, graph_version, failure, add_order, delete_order, task_id, status, and node_version intact (or set replace_subgraph=true with node_versions to change the task set).",
         },
         export_json: {
           type: "string",
           description: "Exact JSON text of the edited export document (use to preserve integers > 2^53). Mutually exclusive with export_document.",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_patch_rebuild",
+    readOnly: false,
+    description:
+      "Preferred lightweight way to fix and atomically rebuild a failed task and its downstream subgraph (requires admin role): automatically exports the failed subgraph, applies only your targeted updates/removals/additions while preserving untouched tasks verbatim, and submits one atomic RebuildTasks transaction.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["root_task_id"],
+      properties: {
+        root_task_id: {
+          type: "string",
+          description: "Failed root task ID to patch and rebuild.",
+        },
+        expected_graph_version: {
+          type: "integer",
+          minimum: 0,
+          description: "Optional graph_version guard; fails with STALE_GRAPH if the project graph changed.",
+        },
+        updates: {
+          type: "object",
+          description: "Map of task ID (or \"root\" alias for root_task_id) to partial field overrides: { name?, payload? | payload_json?, depends_on?, scope? }. Unlisted tasks and fields are preserved verbatim.",
+          additionalProperties: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              name: { type: ["string", "null"] },
+              payload: {},
+              payload_json: { type: "string" },
+              depends_on: { type: "array", items: { type: "string" } },
+              scope: { type: "array", items: GRANT_SCHEMA },
+            },
+          },
+        },
+        remove: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional task IDs within the failed subgraph to drop from the replacement.",
+        },
+        add: {
+          type: "array",
+          description: "Optional new tasks to include in the replacement subgraph.",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["id"],
+            properties: {
+              id: { type: "string" },
+              name: { type: "string" },
+              depends_on: { type: "array", items: { type: "string" } },
+              payload: {},
+              payload_json: { type: "string" },
+              scope: { type: "array", items: GRANT_SCHEMA },
+            },
+          },
         },
         request_id: REQUEST_ID_PROP,
       },
@@ -820,6 +952,12 @@ export function buildCliInvocation(toolName, rawArgs, config) {
     case "swarmit_task_rebuild": {
       const stdin = encodeRebuildDocument(args);
       return { argv: ["task", "rebuild", "--file", "-", ...common], stdin };
+    }
+
+    case "swarmit_task_patch_rebuild": {
+      const rootId = assertNonBlankString(args.root_task_id, "root_task_id");
+      const stdin = encodePatchRebuildDocument(args);
+      return { argv: ["task", "patch-rebuild", "--file", "-", ...common, "--", rootId], stdin };
     }
 
     case "swarmit_task_delete": {

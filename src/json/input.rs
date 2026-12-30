@@ -88,6 +88,34 @@ impl<'a> Fields<'a> {
         array(self.take(name)?, Self::read)
     }
 
+    pub fn optional_objects(&mut self, name: &'static str) -> Result<Option<Vec<Self>>> {
+        self.0
+            .remove(name)
+            .map(|raw| array(raw, Self::read))
+            .transpose()
+    }
+
+    pub fn optional_object_map(
+        &mut self,
+        name: &'static str,
+    ) -> Result<Option<BTreeMap<String, Self>>> {
+        self.0
+            .remove(name)
+            .map(|raw| {
+                let outer = Self::read(raw)?;
+                outer
+                    .0
+                    .into_iter()
+                    .map(|(k, v)| Ok((k, Self::read(v)?)))
+                    .collect()
+            })
+            .transpose()
+    }
+
+    pub fn take_optional(&mut self, name: &'static str) -> Option<&'a str> {
+        self.0.remove(name)
+    }
+
     pub(crate) fn read(raw: &'a str) -> Result<Self> {
         let mut rest = raw
             .strip_prefix('{')

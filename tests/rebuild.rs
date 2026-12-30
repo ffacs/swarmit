@@ -64,6 +64,7 @@ fn review(export: TaskExport) -> Rebuild {
                 },
             })
             .collect(),
+        replace_subgraph: false,
     }
 }
 
@@ -322,6 +323,115 @@ async fn cli_round_trips_a_reviewed_export_and_checks_project_and_role() {
         json(owner().args(["task", "show", root])).await["status"],
         "DELETED"
     );
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn patch_rebuild_updates_root_removes_and_adds_nodes_atomically() {
+    use cli::*;
+    let (master, _, _, thread) = support::setup(|| {
+        let mut s = Store::open(":memory:")?;
+        failed_diamond(&mut s);
+        Ok(s)
+    })
+    .await;
+    let live = grpc::Running::start(master).await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = || client(dir.path(), &live.endpoint, "owner");
+
+    let list = json(owner().args(["task", "failures"])).await;
+    let root = list["tasks"][0]["task_id"].as_str().unwrap().to_owned();
+    let exported = json(owner().args(["task", "export", &root])).await;
+    let old_a = exported["tasks"][1]["task_id"].as_str().unwrap().to_owned();
+    let old_b = exported["tasks"][2]["task_id"].as_str().unwrap().to_owned();
+    let old_join = exported["tasks"][3]["task_id"].as_str().unwrap().to_owned();
+    let gv = exported["graph_version"].as_u64().unwrap();
+
+    // Stale expected_graph_version fails cleanly before retiring anything
+    let stale_patch = dir.path().join("stale.json");
+    fs::write(
+        &stale_patch,
+        serde_json::json!({
+            "expected_graph_version": gv + 99,
+            "updates": { "root": { "payload": {"fixed": true} } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    failure(
+        owner().args(["task", "patch-rebuild", &root, "--file", "stale.json"]),
+        "STALE_GRAPH",
+    )
+    .await;
+
+    // Drop old_b, add a new branch `extra`, update root with big int, and rewire old_join
+    let patch_file = dir.path().join("patch.json");
+    let raw_patch = format!(
+        r#"{{
+  "expected_graph_version": {gv},
+  "updates": {{
+    "root": {{ "payload": {{"answer": 9007199254740993}} }},
+    "{old_join}": {{ "depends_on": ["{old_a}", "extra"] }}
+  }},
+  "remove": ["{old_b}"],
+  "add": [
+    {{ "id": "extra", "name": "Extra check", "depends_on": ["{root}"], "payload": "verify" }}
+  ]
+}}"#
+    );
+    fs::write(&patch_file, raw_patch).unwrap();
+
+    let receipt = json(owner().args([
+        "task",
+        "patch-rebuild",
+        &root,
+        "--file",
+        "patch.json",
+        "--request-id",
+        "patch-1",
+    ]))
+    .await;
+    assert_eq!(receipt["graph_version"], gv + 1);
+    let mapping = receipt["mapping"].as_object().unwrap();
+    assert_eq!(mapping.len(), 4);
+    assert!(mapping.contains_key(&root));
+    assert!(mapping.contains_key(&old_a));
+    assert!(mapping.contains_key(&old_join));
+    assert!(mapping.contains_key("extra"));
+    assert!(!mapping.contains_key(&old_b));
+
+    // Old nodes are all DELETED
+    for old in [&root, &old_a, &old_b, &old_join] {
+        assert_eq!(
+            json(owner().args(["task", "show", old])).await["status"],
+            "DELETED"
+        );
+    }
+    // New root preserved name and exact big integer payload
+    let new_root = mapping[&root].as_str().unwrap();
+    let new_root_raw = success(owner().args(["task", "show", new_root, "--json"])).await;
+    assert!(new_root_raw.contains("9007199254740993"));
+    assert_eq!(
+        json(owner().args(["task", "show", new_root])).await["name"],
+        "Collect quotes"
+    );
+    // New join depends on new old_a and new extra
+    let new_join = mapping[&old_join].as_str().unwrap();
+    let join_deps = json(owner().args(["task", "show", new_join])).await["depends_on"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        join_deps,
+        std::collections::HashSet::from([
+            mapping[&old_a].as_str().unwrap().to_owned(),
+            mapping["extra"].as_str().unwrap().to_owned(),
+        ])
+    );
+
     live.close().await;
     thread.shutdown().await.unwrap();
 }
