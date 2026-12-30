@@ -18,7 +18,8 @@ const errors = {
 const message = error => errors[error.code] || "无法同步项目，请检查与 Master 的连接。";
 let api, view, selected, timer;
 let mode = "current";
-let historyPage, historyTimer, historyRequest;
+let historyPage, historyTimer, historyRequest, diagram;
+const taskRows = new Map();
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -40,7 +41,8 @@ function disconnect(error) {
   clearTimeout(historyTimer);
   historyPage = historyRequest = undefined;
   api?.close();
-  api = view = selected = undefined;
+  api = view = selected = diagram = undefined;
+  taskRows.clear();
   mode = "current";
   byId("workspace").replaceChildren();
   byId("login").hidden = false;
@@ -119,9 +121,8 @@ async function refresh() {
   if (next) {
     if (!view) openDashboard();
     // Keep keyboard focus, text selections and scroll position on idle polls.
-    const changed = !view || view.role !== next.role ||
-      view.detailError !== next.detailError || view.failures.size !== next.failures.size ||
-      next.changes?.length !== 0;
+    const previous = view;
+    const roleChanged = view?.role !== next.role;
     const reset = !view || next.changes === null || view.status.graph_version !== next.status.graph_version;
     const pageNumber = pageFor(queryText())?.page ?? 0;
     if (reset) historyPage = historyRequest = undefined;
@@ -130,8 +131,8 @@ async function refresh() {
     byId("updated").classList.remove("offline");
     byId("updated").textContent = "上次同步 " + new Date().toLocaleTimeString("zh-CN");
     renderSummary();
-    if (changed || reset) showTasks(mode, selected, pageNumber);
-    else if (byId("attempts")?.dataset.refresh === "true") {
+    if (reset || roleChanged || !patchTasks(previous)) showTasks(mode, selected, pageNumber);
+    if (byId("attempts")?.dataset.refresh === "true") {
       const task = view.byId.get(selected) ?? historyPage?.tasks.find(t => t.task_id === selected);
       if (task) loadAttempts(task, byId("attempts"));
     }
@@ -209,7 +210,39 @@ function search() {
   byId("locate").textContent = total > 1 && index >= 0 ? "下一项" : "定位";
 }
 
+function dependencyCount(task) {
+  const pending = task.unfinished.length;
+  return pending ? `等待 ${pending} 项` : `${task.depends_on.length} 项`;
+}
+
+// With unchanged topology, preserve the SVG, selected row and scroll offsets.
+// Only rebuild a filtered list if a task enters or leaves its visible group.
+function patchTasks(previous) {
+  if (mode === "history") return true;
+  if (mode === "graph") {
+    diagram?.update(view.changes);
+  } else {
+    const filter = byId("filter").value || "FAILED";
+    for (const task of view.changes) {
+      const old = previous.byId.get(task.task_id);
+      if (!old || (state(task) === filter) !== (state(old) === filter)) return false;
+      const row = taskRows.get(task.task_id);
+      if (!row) continue;
+      row.querySelector(".badge").replaceWith(badge(task));
+      row.lastElementChild.textContent = dependencyCount(task);
+    }
+  }
+  if (selected && (view.changes.some(t => t.task_id === selected) ||
+      view.failures.get(selected) !== previous.failures.get(selected) ||
+      view.detailError !== previous.detailError)) {
+    showDetail(view.byId.get(selected));
+  }
+  return true;
+}
+
 function showTasks(tab, target, pageNumber = 0) {
+  diagram = undefined;
+  taskRows.clear();
   mode = tab;
   const past = tab === "history", graph = tab === "graph";
   for (const name of ["current", "graph", "history"]) {
@@ -236,10 +269,10 @@ function showTasks(tab, target, pageNumber = 0) {
   }
   const tasks = past ? page.tasks : view.current;
   if (graph && tasks.length) {
-    const { canvas, buttons } = drawGraph(tasks, taskLabel, selectTask);
-    rows.replaceChildren(canvas);
+    diagram = drawGraph(tasks, taskLabel, selectTask);
+    rows.replaceChildren(diagram.canvas);
     const task = tasks.find(t => t.task_id === target) || tasks.find(t => t.status === "FAILED") || tasks[0];
-    selectTask(task, buttons.get(task.task_id));
+    selectTask(task, diagram.buttons.get(task.task_id));
     return;
   }
   let visible = tasks;
@@ -251,14 +284,14 @@ function showTasks(tab, target, pageNumber = 0) {
   const list = document.createDocumentFragment();
   for (const task of visible) {
     const row = element("button", "", "row");
-    const pending = task.unfinished.length;
-    const dependencies = pending ? `等待 ${pending} 项` : `${task.depends_on.length} 项`;
     const identity = element("span", "", "identity");
     if (task.name) identity.append(element("strong", task.name));
     identity.append(element("code", task.task_id));
-    row.append(identity, badge(task), element("span", dependencies));
+    row.append(identity, badge(task), element("span", dependencyCount(task)));
     row.setAttribute("aria-pressed", "false");
-    row.onclick = () => selectTask(task, row, true);
+    const id = task.task_id;
+    row.onclick = () => selectTask(past ? task : view.byId.get(id), row, true);
+    taskRows.set(id, row);
     list.append(row);
   }
   if (!visible.length) {
@@ -311,24 +344,28 @@ function blockedLinks(title, tasks) {
 function selectTask(task, row, clicked = false) {
   selected = task?.task_id;
   search();
-  const detail = byId("detail");
-  detail.replaceChildren();
-  if (!task) {
-    detail.append(element("p", "选择任务后可查看详情", "empty"));
-    return;
-  }
+  showDetail(task);
+  if (!task) return;
   byId("rows").querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
   row.setAttribute("aria-pressed", "true");
   if (mode === "graph") {
     const rows = byId("rows");
-    for (const edge of rows.querySelectorAll(".edge")) {
-      edge.classList.toggle("active", edge.dataset.from === selected || edge.dataset.to === selected);
-    }
+    diagram.highlight(selected);
     if (!clicked) {
       const box = rows.getBoundingClientRect(), node = row.getBoundingClientRect();
       rows.scrollLeft += node.left - box.left + (node.width - box.width) / 2;
       rows.scrollTop += node.top - box.top + (node.height - box.height) / 2;
     }
+  }
+  if (clicked && byId("back").offsetWidth) byId("info").focus();
+}
+
+function showDetail(task) {
+  const detail = byId("detail");
+  detail.replaceChildren();
+  if (!task) {
+    detail.append(element("p", "选择任务后可查看详情", "empty"));
+    return;
   }
   const meta = element("div", "", "meta");
   meta.append(badge(task), element("span", "版本 " + task.node_version));
@@ -355,7 +392,6 @@ function selectTask(task, row, clicked = false) {
     detail.append(attempts);
     loadAttempts(task, attempts);
   }
-  if (clicked && byId("back").offsetWidth) byId("info").focus();
 }
 
 const outcomes = {

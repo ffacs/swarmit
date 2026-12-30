@@ -89,36 +89,61 @@ export function drawGraph(tasks, label, select) {
     defs.append(marker);
   }
   canvas.append(defs);
+  const adjacent = new Map();
   for (const edge of graph.edges) {
-    canvas.append(svg("path", {
-      class: "edge", d: route(edge),
-      "data-from": edge.from.task.task_id, "data-to": edge.to.task.task_id,
-    }));
+    const from = edge.from.task.task_id, to = edge.to.task.task_id;
+    const path = svg("path", { class: "edge", d: route(edge), "data-from": from, "data-to": to });
+    for (const id of [from, to]) {
+      if (!adjacent.has(id)) adjacent.set(id, []);
+      adjacent.get(id).push(path);
+    }
+    canvas.append(path);
   }
+  let active = [];
+  function highlight(id) {
+    for (const path of active) path.classList.remove("active");
+    active = adjacent.get(id) ?? [];
+    for (const path of active) path.classList.add("active");
+  }
+
   const buttons = new Map();
-  for (const { task, x, y } of graph.nodes.values()) {
-    const id = task.task_id, status = label(task);
-    const title = [task.name, id, status].filter(Boolean).join(" · ");
+  function update(changes) {
+    for (const task of changes) {
+      const item = graph.nodes.get(task.task_id);
+      if (!item) continue;
+      item.task = task;
+      const status = label(task);
+      const title = [task.name, task.task_id, status].filter(Boolean).join(" · ");
+      const button = buttons.get(task.task_id);
+      button.setAttribute("class", "dag-node " + state(task).toLowerCase());
+      button.setAttribute("aria-label", title);
+      item.title.textContent = title;
+      item.status.textContent = status;
+      item.caption.textContent = nodeCaption(task);
+    }
+  }
+  for (const [id, item] of graph.nodes) {
     const node = svg("g", {
-      transform: `translate(${x} ${y})`, role: "button", tabindex: 0,
-      class: "dag-node " + state(task).toLowerCase(),
-      "aria-pressed": "false", "aria-label": title,
+      transform: `translate(${item.x} ${item.y})`, role: "button", tabindex: 0, "aria-pressed": "false",
     });
+    item.title = svg("title", {});
+    item.status = svg("text", { x: 28, y: 25, class: "dag-status" });
+    item.caption = svg("text", { x: 13, y: 49, class: "dag-id" });
     node.append(
-      svg("title", {}, title),
+      item.title,
       svg("rect", { width, height, rx: 9 }),
       svg("circle", { cx: 17, cy: 20, r: 4 }),
-      svg("text", { x: 28, y: 25, class: "dag-status" }, status),
-      svg("text", { x: 13, y: 49, class: "dag-id" }, nodeCaption(task)),
+      item.status, item.caption,
     );
-    node.onclick = () => select(task, node, true);
+    node.onclick = () => select(item.task, node, true);
     node.onkeydown = event => {
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
-      select(task, node, true);
+      select(item.task, node, true);
     };
     buttons.set(id, node);
     canvas.append(node);
   }
-  return { canvas, buttons };
+  update(tasks);
+  return { canvas, buttons, update, highlight };
 }

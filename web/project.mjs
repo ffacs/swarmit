@@ -24,7 +24,9 @@ function indexTasks(result, previous) {
     else byId.set(task.task_id, task);
   }
   if (result.delta) result.tasks = Array.from(byId.values());
-  const current = [], history = [], successors = new Map(), failed = new Map();
+  const current = [], history = [], failed = new Map();
+  const sameGraph = result.delta && result.graph_version === previous.status.graph_version;
+  const successors = sameGraph ? previous.successors : new Map();
   const counts = { DONE: 0, RUNNING: 0, READY: 0, WAITING: 0, FAILED: 0 };
   for (const task of result.tasks) {
     if (task.status === "REPLACED" || task.status === "DELETED") {
@@ -33,9 +35,11 @@ function indexTasks(result, previous) {
     }
     current.push(task);
     counts[state(task)]++;
-    for (const id of task.depends_on) {
-      if (!successors.has(id)) successors.set(id, []);
-      successors.get(id).push(task.task_id);
+    if (!sameGraph) {
+      for (const id of task.depends_on) {
+        if (!successors.has(id)) successors.set(id, []);
+        successors.get(id).push(task.task_id);
+      }
     }
     if (task.status === "FAILED") failed.set(task.task_id, task.node_version);
   }

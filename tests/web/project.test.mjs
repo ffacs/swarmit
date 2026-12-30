@@ -194,7 +194,7 @@ test("execution records belong to one selected task version and use the Master's
 test("cursor polls merge changed rows and preserve indices on idle ticks", async () => {
   const update = (cursor, delta, tasks) => Response.json({
     role: "member", caller_id: "owner",
-    result: { project_id: "survey", graph_version: "5", tasks, pending_decisions: [], cursor, delta },
+    result: { project_id: "survey", graph_version: cursor === "writer.3" ? "6" : "5", tasks, pending_decisions: [], cursor, delta },
   });
   const parent = { task_id: "pick", status: "RUNNING", depends_on: [] };
   const ready = { ...waiting, unfinished: [] };
@@ -212,6 +212,7 @@ test("cursor polls merge changed rows and preserve indices on idle ticks", async
   assert.equal(idle.successors, first.successors);
   assert.equal(JSON.parse(requests[1]).operation.since, "writer.0");
   const finished = await readProject(api, idle);
+  assert.equal(finished.successors, idle.successors);
   assert.equal(finished.counts.DONE, 1);
   assert.equal(finished.counts.READY, 1);
   assert.equal(idle.counts.WAITING, 1);
@@ -228,7 +229,7 @@ test("cursor polls merge changed rows and preserve indices on idle ticks", async
 test("retired tasks leave the current index and search wraps across history pages", async () => {
   const update = (cursor, delta, tasks) => Response.json({
     role: "member", caller_id: "owner",
-    result: { project_id: "survey", graph_version: "7", current_only: true,
+    result: { project_id: "survey", graph_version: delta ? "7" : "6", current_only: true,
       tasks, pending_decisions: [], cursor, delta },
   });
   const history = (page, ids) => Response.json({
