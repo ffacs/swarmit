@@ -69,9 +69,10 @@ sh examples/setup.sh
 **2. Start a Slave** in a second terminal:
 
 ```sh
-./target/debug/swarmit slave --config examples/slave.json --project survey \
-  --token-file .swarmit/survey/slave.swarmit-token
+./target/debug/swarmit slave --config examples/slave.json
 ```
+
+Each Slave reads its own `project`, `token_file` and `worker` from [slave.json](examples/slave.json), independently of the CLI login. Relative paths resolve from the configuration file's directory. For a remote Master, set `master` to its HTTPS URL and `ca_cert` to the PEM file if you use a private CA. See [deployment and access](DESIGN.md#17-deployment-and-access) for connection defaults.
 
 **3. Log in, submit tasks and download results** in a third terminal. A successful login replaces your saved CLI connection.
 

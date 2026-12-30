@@ -152,16 +152,12 @@ async fn tls_master_serves_cli_and_slave_without_plaintext_fallback() {
     )
     .await;
     let worker = daemon::process(r#"cat >/dev/null; echo '{"outcome":"SUCCESS","outputs":null}'"#);
-    fs::write(
-        home.root().join("worker.json"),
-        json!({"worker":worker}).to_string(),
-    )
-    .unwrap();
-    let done = cli::run_slave(
-        cli::slave_command(home.root(), &live.endpoint, "worker")
-            .args(["--config", "worker.json"])
-            .args(ca),
-    )
+    let done = cli::run_slave(&mut cli::slave_command(
+        home.root(),
+        &live.endpoint,
+        "worker",
+        json!({"worker":worker, "ca_cert":"../conf/cert.pem"}),
+    ))
     .await;
     assert!(
         done.status.success(),

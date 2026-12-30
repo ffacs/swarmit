@@ -7,33 +7,40 @@ use swarmit::{
     ConfigObject,
     artifact::Shared,
     process::Process,
+    service::DEFAULT_RESPONSE_BYTES,
     slave::{self, Remote, Runner, Workspace},
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    connect::{Connection, diagnostic, text},
+    connect::{Server, diagnostic, text},
     daemon,
+    token::TokenFile,
 };
 
 #[derive(Args)]
 pub struct Slave {
-    /// Project for this enrollment.
-    #[arg(long)]
-    project: String,
-    /// JSON with worker process and optional scratch and shared directories.
+    /// JSON with the Master connection, project, worker and workspace settings.
     #[arg(long, value_name = "PATH")]
     config: PathBuf,
-    #[command(flatten)]
-    connection: Connection,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    project: String,
+    token_file: PathBuf,
+    master: Option<String>,
+    ca_cert: Option<PathBuf>,
+    #[serde(default = "default_response")]
+    response_bytes: u32,
     worker: ConfigObject<Process>,
     scratch: Option<PathBuf>,
     shared: Option<PathBuf>,
+}
+
+fn default_response() -> u32 {
+    DEFAULT_RESPONSE_BYTES.get()
 }
 
 impl Slave {
@@ -60,7 +67,20 @@ impl Slave {
             .map(Shared::open)
             .transpose()
             .context("invalid shared storage directory")?;
-        let remote = Remote::new(&self.project, self.connection.client()?)?;
+        let token = TokenFile {
+            token_file: daemon::resolve(&base, &config.token_file).context("invalid token_file")?,
+        };
+        let server = Server {
+            master: config.master,
+            ca_cert: config
+                .ca_cert
+                .map(|path| daemon::resolve(&base, &path))
+                .transpose()
+                .context("invalid ca_cert")?,
+            response_bytes: config.response_bytes,
+        };
+        let client = server.client(&token.read()?)?;
+        let remote = Remote::new(&config.project, client)?;
         let signal = daemon::stop_signal().context("cannot register shutdown signals")?;
         let stop = CancellationToken::new();
         let runner = Runner::new(remote, process, scratch, shared);
@@ -75,7 +95,7 @@ impl Slave {
         };
         match result {
             Err(slave::Error::Cancelled) if stop.is_cancelled() => {
-                tracing::info!(project_id = self.project, "Slave stopped");
+                tracing::info!(project_id = config.project, "Slave stopped");
                 Ok(())
             }
             result => result.map_err(diagnostic_error),

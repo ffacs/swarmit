@@ -18,21 +18,7 @@ use tonic::{
     transport::{Certificate, ClientTlsConfig, Endpoint, Uri},
 };
 
-use super::{login, token::TokenFile};
-
-#[derive(Args)]
-pub struct Connection {
-    #[command(flatten)]
-    server: Server,
-    #[command(flatten)]
-    token: TokenFile,
-}
-
-impl Connection {
-    pub fn client(self) -> Result<Client> {
-        self.server.client(&self.token.read()?)
-    }
-}
+use super::login;
 
 #[derive(Args)]
 pub(super) struct Server {
@@ -42,13 +28,13 @@ pub(super) struct Server {
     /// PEM trust anchor for a private HTTPS Master, in place of public roots.
     #[arg(long)]
     pub ca_cert: Option<PathBuf>,
-    /// Maximum response bytes. A Slave must match or exceed the Master.
+    /// Maximum response bytes.
     #[arg(
         long,
         default_value_t = DEFAULT_RESPONSE_BYTES.get(),
         value_parser = clap::value_parser!(u32).range(1024..)
     )]
-    response_bytes: u32,
+    pub response_bytes: u32,
 }
 
 impl Server {
@@ -76,9 +62,13 @@ impl Server {
                 .tls_config(tls)
                 .context("invalid TLS configuration")?;
         } else {
-            ensure!(self.ca_cert.is_none(), "--ca-cert requires an HTTPS Master");
+            ensure!(
+                self.ca_cert.is_none(),
+                "a CA certificate requires an HTTPS Master"
+            );
         }
-        let limit = ResponseLimit::new(self.response_bytes).context("invalid response limit")?;
+        let limit = ResponseLimit::new(self.response_bytes)
+            .context("response_bytes must be at least 1024")?;
         Client::new(endpoint.connect_lazy(), limit, token)
             .map_err(|_| anyhow!("expected one valid bearer token in the file"))
     }
@@ -94,7 +84,7 @@ pub(super) fn address(value: &str) -> Result<Uri> {
             && uri.path() == "/"
             && uri.query().is_none()
             && !value.contains('#'),
-        "expected only scheme, host and optional port in --master"
+        "expected only scheme, host and optional port in the Master URL"
     );
     let suffix = authority
         .as_str()

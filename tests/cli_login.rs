@@ -164,9 +164,14 @@ async fn cli_ignores_connection_environment_even_without_a_saved_login() {
     };
     failure(legacy().arg("status"), "swarmit login").await;
     failure(legacy().args(["token", "digest"]), "--token-file").await;
+    fs::write(
+        home.join("slave.json"),
+        json!({"worker":{"program":"unused"},"token_file":"owner"}).to_string(),
+    )
+    .unwrap();
     failure(
         legacy().args(["slave", "--config", "slave.json"]),
-        "--project",
+        "missing field `project`",
     )
     .await;
     failure(
@@ -202,6 +207,16 @@ async fn cli_ignores_connection_environment_even_without_a_saved_login() {
     ]))
     .await;
     assert_eq!(json(cmd().arg("status")).await["project_id"], "survey");
+    fs::write(
+        home.join("slave.json"),
+        json!({"worker":{"program":"unused"},"project":"survey"}).to_string(),
+    )
+    .unwrap();
+    failure(
+        legacy().args(["slave", "--config", "slave.json"]),
+        "missing field `token_file`",
+    )
+    .await;
     live.close().await;
     thread.shutdown().await.unwrap();
 }

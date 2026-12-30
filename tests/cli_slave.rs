@@ -13,12 +13,25 @@ use swarmit::store::Store;
 use tokio::process::Command;
 
 fn slave(root: &Path, live: &grpc::Running, who: &str, config: Value) -> Command {
-    let file = root.join("config/slave.json");
-    fs::create_dir_all(file.parent().unwrap()).unwrap();
-    fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
-    let mut cmd = slave_command(root, &live.endpoint, who);
-    cmd.args(["--config", "config/slave.json"]);
-    cmd
+    slave_command(root, &live.endpoint, who, config)
+}
+
+#[tokio::test]
+async fn slave_only_accepts_connection_settings_in_the_config_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for option in [
+        "--master",
+        "--project",
+        "--token-file",
+        "--ca-cert",
+        "--response-bytes",
+    ] {
+        failure(
+            app(dir.path()).args(["slave", "--config", "slave.json", option, "ignored"]),
+            &format!("unexpected argument '{option}'"),
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -38,6 +51,30 @@ async fn bad_local_configuration_and_wrong_role_never_consume_an_attempt() {
             "invalid configuration",
         ),
         (json!({"worker":{"program":program},"scrtch":"."}), "scrtch"),
+        (
+            json!({"worker":{"program":program},"project":"  "}),
+            "a project ID is required",
+        ),
+        (
+            json!({"worker":{"program":program},"token_file":""}),
+            "invalid token_file",
+        ),
+        (
+            json!({"worker":{"program":program},"ca_cert":""}),
+            "invalid ca_cert",
+        ),
+        (
+            json!({"worker":{"program":program},"master":"http://example.com:7331"}),
+            "use HTTPS for a remote Master",
+        ),
+        (
+            json!({"worker":{"program":program},"response_bytes":1023}),
+            "response_bytes must be at least 1024",
+        ),
+        (
+            json!({"worker":{"program":program},"response_bytes":1024}),
+            "ResourceExhausted",
+        ),
         (json!({"worker":{"program":program,"timeot":2}}), "timeot"),
         (
             json!({"worker":{"program":program,"timeout_ms":0}}),

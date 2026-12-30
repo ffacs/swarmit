@@ -64,9 +64,12 @@ Terminal 1 (Master with `noop` Maintainer by default):
 Terminal 2 (Codex Worker Slave):
 
 ```sh
-./target/debug/swarmit slave --config adapters/examples/slave.json \
-  --project demo --token-file .swarmit/codex/slave.swarmit-token
+./target/debug/swarmit slave --config adapters/examples/slave.json
 ```
+
+The [Slave configuration](examples/slave.json) points to the local Master and the
+`demo` project's Slave token created in step 1. Token and CA certificate paths
+resolve relative to this JSON file.
 
 To enable an AI-driven Maintainer as well, change `maintainer` in
 `adapters/examples/master.json` to `"args": ["--backend", "codex"]` and pass the

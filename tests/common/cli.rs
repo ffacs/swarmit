@@ -26,19 +26,24 @@ pub fn client(dir: &Path, endpoint: &str, caller: &str) -> Command {
     cmd
 }
 
-pub fn slave_command(dir: &Path, endpoint: &str, caller: &str) -> Command {
-    let token = dir.join(format!("{caller}.swarmit-token"));
-    fs::write(&token, format!("test-{caller}\n")).unwrap();
+pub fn slave_command(
+    dir: &Path,
+    endpoint: &str,
+    caller: &str,
+    mut config: serde_json::Value,
+) -> Command {
+    let base = dir.join("config");
+    fs::create_dir_all(&base).unwrap();
+    let token = format!("{caller}.swarmit-token");
+    fs::write(base.join(&token), format!("test-{caller}\n")).unwrap();
+    if let Some(fields) = config.as_object_mut() {
+        fields.entry("master").or_insert_with(|| endpoint.into());
+        fields.entry("project").or_insert_with(|| "survey".into());
+        fields.entry("token_file").or_insert_with(|| token.into());
+    }
+    fs::write(base.join("slave.json"), config.to_string()).unwrap();
     let mut cmd = app(dir);
-    cmd.args([
-        "slave",
-        "--master",
-        endpoint,
-        "--project",
-        "survey",
-        "--token-file",
-    ])
-    .arg(token);
+    cmd.args(["slave", "--config", "config/slave.json"]);
     cmd
 }
 

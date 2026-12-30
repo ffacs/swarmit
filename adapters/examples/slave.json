@@ -1,4 +1,7 @@
 {
+  "master": "http://127.0.0.1:7331",
+  "project": "demo",
+  "token_file": "../../.swarmit/codex/slave.swarmit-token",
   "worker": {
     "program": "../swarmit-agent.mjs",
     "args": ["--backend", "codex"],

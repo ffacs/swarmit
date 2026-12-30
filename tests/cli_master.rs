@@ -81,14 +81,12 @@ else
     echo '{"outcome":"SUCCESS","outputs":{"read":true}}'
 fi"#,
     );
-    fs::write(
-        home.root().join("worker.json"),
-        json!({"worker":worker}).to_string(),
-    )
-    .unwrap();
-    let child = run_slave(
-        cli::slave_command(home.root(), &live.endpoint, "worker").args(["--config", "worker.json"]),
-    )
+    let child = run_slave(&mut cli::slave_command(
+        home.root(),
+        &live.endpoint,
+        "worker",
+        json!({"worker":worker}),
+    ))
     .await;
     assert!(
         child.status.success(),

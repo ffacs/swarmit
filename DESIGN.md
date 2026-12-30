@@ -154,11 +154,21 @@ The [local survey](README.md#run-a-local-survey) supplies working [Master](examp
 | `admin` | All member views, execution and failure details, task contents and exports, published results and files, task creation and deletion |
 | `slave` | Wait for work, claim, renew, transfer assigned inputs and outputs, and deliver work under its enrollment |
 
-Use separate enrollments for parallel Slaves. Each Slave takes explicit `--token-file` and `--project` arguments. On Unix, replace the access file atomically and send `SIGHUP` to the Master to reload it. A rejected file leaves the previous list active. Check the Master log for the reload outcome. Restart the Master for other configuration changes.
+Use separate enrollments for parallel Slaves. On Unix, replace the access file atomically and send `SIGHUP` to the Master to reload it. A rejected file leaves the previous list active. Check the Master log for the reload outcome. Restart the Master for other configuration changes.
 
-**CLI login.** `swarmit login --project <id> --token-file <path>` verifies member or administrator access with `GetProjectActivity` before replacing the saved connection. The CLI keeps one configuration in `~/.swarmit/config.json`, a separate credential copy in `~/.swarmit/credentials/` and an absolute path to any private CA certificate. Run `swarmit login --project <id>` to verify and persist a project change. A different Master requires an explicit token file. Project commands accept a temporary `--project` override or a complete explicit connection independent of the saved login. Slaves and local operator commands use explicit arguments.
+**CLI login.** `swarmit login --project <id> --token-file <path>` verifies member or administrator access with `GetProjectActivity` before replacing the saved connection. The CLI keeps one configuration in `~/.swarmit/config.json`, a separate credential copy in `~/.swarmit/credentials/` and an absolute path to any private CA certificate. Run `swarmit login --project <id>` to verify and persist a project change. A different Master requires an explicit token file. Project commands accept a temporary `--project` override or a complete explicit connection independent of the saved login. Local operator commands use explicit arguments.
 
-**Network.** Defaults are loopback gRPC on port 7331 and loopback HTTP on 7330 for the dashboard. Set `web` to `null` to disable HTTP. The HTTP listener accepts only loopback addresses. To use a remote Slave, configure a non-loopback `grpc` address and `tls` with PEM `cert_file` and `key_file` paths. Set the client's `--master` to the matching HTTPS origin. For a private CA, supply `--ca-cert`. The Slave's `--response-bytes` must cover the Master's `response_bytes` limit, which defaults to 256 MiB.
+**Slave connection.** Start each Slave with `swarmit slave --config slave.json`. The Slave reads its enrollment from the top level of the [configuration file](examples/slave.json) independently of `swarmit login`. Move any former connection flags into this file. Keep the token itself in a separate file.
+
+| Field | Meaning |
+| --- | --- |
+| `project` | Required project ID for this enrollment |
+| `token_file` | Required path to the bearer token with the project's `slave` role |
+| `master` | Master gRPC URL, default `http://127.0.0.1:7331` |
+| `ca_cert` | Optional PEM trust anchor for a private HTTPS Master |
+| `response_bytes` | Maximum gRPC response size in bytes, default 256 MiB. Must be at least 1024 and cover the Master's limit |
+
+**Network.** Defaults are loopback gRPC on port 7331 and loopback HTTP on 7330 for the dashboard. Set `web` to `null` to disable HTTP. The HTTP listener accepts only loopback addresses. To use a remote Slave, configure a non-loopback `grpc` address and `tls` with PEM `cert_file` and `key_file` paths on the Master. Set `master` in the Slave configuration to the matching HTTPS origin.
 
 **Processes.** Replace the example project's `maintainer` and the Slave's `worker` with your own executables. A bare `program` is looked up on `PATH` and paths with directory components resolve relative to the configuration file. Arguments in `args` are literal. Each invocation receives one JSON object on stdin and must write one [agent response](#13-stateless-agent-calls) to stdout. Only `PATH` and variables selected by `env` pass through. Workers have no default timeout. Maintainers default to 30 minutes. Set a positive `timeout_ms` in the process object for a specific limit. A Slave may set `scratch` to an existing writable directory and `shared` to the mount holding the project's shared resources.
 
