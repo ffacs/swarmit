@@ -303,3 +303,51 @@ async fn access_policy_supports_per_project_roles_with_public_key_or_fingerprint
     fs::write(&policy_path, invalid.to_string()).unwrap();
     failure(&mut home.command("check", &cfg), "invalid access_policy").await;
 }
+
+#[tokio::test]
+async fn init_bootstraps_valid_master_rbac_and_slave_configs() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("workspace");
+    let created = json(app(dir.path()).args([
+        "init",
+        "--dir",
+        target.to_str().unwrap(),
+        "--project",
+        "alpha",
+        "--backend",
+        "codex",
+        "--concurrency",
+        "3",
+    ]))
+    .await;
+    assert_eq!(created["project"], "alpha");
+    assert_eq!(created["backend"], "codex");
+    assert!(created["host_key"].as_str().unwrap().starts_with("SHA256:"));
+
+    // The generated master.json + access.json must pass `swarmit check --json` immediately.
+    let master_cfg = created["master_config"].as_str().unwrap();
+    let checked = json(app(dir.path()).args(["check", "--config", master_cfg])).await;
+    assert_eq!(checked["valid"], true);
+    assert_eq!(checked["project_ids"], json!(["alpha"]));
+
+    // Re-running init without --force refuses to clobber existing configs.
+    failure(
+        app(dir.path()).args(["init", "--dir", target.to_str().unwrap()]),
+        "already exists",
+    )
+    .await;
+
+    // Generated slave.json has git_metadata, concurrency, stage_ignore, and env passthrough wired.
+    let slave_cfg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(created["slave_config"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(slave_cfg["project"], "alpha");
+    assert_eq!(slave_cfg["concurrency"], 3);
+    assert_eq!(slave_cfg["git_metadata"], true);
+    assert_eq!(slave_cfg["worker"]["inherit_common_env"], true);
+    assert_eq!(
+        slave_cfg["worker"]["env_prefixes"],
+        json!(["OPENAI_", "CODEX_"])
+    );
+}

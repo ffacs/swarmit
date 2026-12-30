@@ -219,10 +219,14 @@ async fn process_implements_the_same_typed_protocol() {
     let task = claim(&mut store, "worker", "claim");
     let request = AgentRequest::worker("survey", &task, &LocalInputs::default()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let agent=Process{
-        program:"/bin/sh".into(),
-        args:vec!["-c".into(),r#"cat >request.json; printf '%s' '{"outcome":"SUCCESS","outputs":null,"files":["a.txt"],"artifacts":["report"]}'"#.into()],
-        env:vec![],timeout_ms:Some(5000),max_output_bytes:2048,
+    let agent = Process {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), r#"cat >request.json; printf '%s' '{"outcome":"SUCCESS","outputs":null,"files":["a.txt"],"artifacts":["report"]}'"#.into()],
+        env: vec![],
+        env_prefixes: vec![],
+        inherit_common_env: false,
+        timeout_ms: Some(5000),
+        max_output_bytes: 2048,
     };
     let AgentResult::Worker(result) = agent
         .invoke(request, dir.path(), &CancellationToken::new())
@@ -263,6 +267,8 @@ fn encoding_waits_only_until_cancellation_or_the_invocation_deadline() {
             program: "never-start".into(),
             args: vec![],
             env: vec![],
+            env_prefixes: vec![],
+            inherit_common_env: false,
             timeout_ms: Some(20),
             max_output_bytes: 1024,
         };

@@ -1,6 +1,7 @@
 mod artifact;
 mod connect;
 mod daemon;
+mod init;
 mod keys;
 mod logging;
 mod login;
@@ -30,6 +31,8 @@ enum Command {
     Artifact(artifact::Command),
     /// Validate a Master configuration, SSH keys and initial artifacts offline.
     Check(master::Check),
+    /// Initialize a local Master, RBAC access policy, Slave config, and SSH keys in one command.
+    Init(init::Init),
     /// Verify and save a connection, or switch the saved project.
     Login(login::Login),
     /// Recover local project state and serve the Master.
@@ -54,6 +57,7 @@ impl Command {
     fn wants_json(&self) -> bool {
         match self {
             Self::Check(c) => c.json,
+            Self::Init(i) => i.json,
             Self::Login(login) => login.json,
             Self::Status(s) => s.wants_json(),
             Self::Task(t) => t.wants_json(),
@@ -72,6 +76,7 @@ pub fn run() -> Result<std::process::ExitCode> {
             .file
             .check(command.json)
             .map(|()| std::process::ExitCode::SUCCESS),
+        Command::Init(command) => command.run().map(|()| std::process::ExitCode::SUCCESS),
         Command::Login(command) => tokio::runtime::Runtime::new()?
             .block_on(command.run())
             .map(|()| std::process::ExitCode::SUCCESS),

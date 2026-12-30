@@ -23,6 +23,40 @@ const STDERR_TAIL_BYTES: usize = 16 * 1024;
 #[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_millis(1_500);
 
+const COMMON_ENV_VARS: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+];
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Process {
@@ -32,6 +66,14 @@ pub struct Process {
     /// Variable names to pass through from the launcher. PATH is included.
     #[serde(default)]
     pub env: Vec<String>,
+    /// Optional prefixes of launcher environment variable names to pass through
+    /// (for example `["OPENAI_", "ANTHROPIC_", "GEMINI_"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_prefixes: Vec<String>,
+    /// When true, also pass through standard runtime/locale/TLS/proxy variables
+    /// (`HOME`, `TMPDIR`, `HTTP_PROXY`, `SSL_CERT_FILE`, etc.) when present.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inherit_common_env: bool,
     /// An omitted timeout uses the invoking role's policy.
     #[serde(
         default,
@@ -90,6 +132,7 @@ impl Process {
             || self
                 .env
                 .iter()
+                .chain(&self.env_prefixes)
                 .any(|s| s.is_empty() || s.contains(['\0', '=']))
             || self.timeout_ms.is_some_and(|ms| {
                 ms == 0
@@ -182,6 +225,25 @@ impl Process {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if self.inherit_common_env {
+            for &name in COMMON_ENV_VARS {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+        }
+        if !self.env_prefixes.is_empty() {
+            for (name, value) in std::env::vars_os() {
+                if let Some(key) = name.to_str()
+                    && self
+                        .env_prefixes
+                        .iter()
+                        .any(|prefix| key.starts_with(prefix.as_str()))
+                {
+                    command.env(&name, value);
+                }
+            }
+        }
         for name in std::iter::once("PATH").chain(self.env.iter().map(String::as_str)) {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);

@@ -242,6 +242,8 @@ fn script(text: &str) -> swarmit::process::Process {
         program: "/bin/sh".into(),
         args: vec!["-c".into(), text.into(), "worker".into()],
         env: vec![],
+        env_prefixes: vec![],
+        inherit_common_env: false,
         timeout_ms: Some(6000),
         max_output_bytes: 1024 * 1024,
     }

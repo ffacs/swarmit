@@ -10,6 +10,8 @@ fn sh(script: &str) -> Process {
         program: "/bin/sh".into(),
         args: vec!["-c".into(), script.into(), "agent".into()],
         env: vec![],
+        env_prefixes: vec![],
+        inherit_common_env: false,
         timeout_ms: Some(5_000),
         max_output_bytes: 1024 * 1024,
     }
@@ -28,6 +30,32 @@ fn an_omitted_timeout_stays_distinct_from_an_explicit_limit() {
     let configured: Process =
         serde_json::from_str(r#"{"program":"worker","timeout_ms":1800000}"#).unwrap();
     assert_eq!(configured.timeout_ms, Some(1_800_000));
+}
+
+#[tokio::test]
+async fn env_prefixes_and_inherit_common_env_forward_only_matching_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut proc = sh(r#"printf '%s|%s' "${HOME:-}" "${SWARMIT_TEST_PREFIX_VAL:-}""#);
+    // By default HOME is stripped by env_clear().
+    let isolated = proc
+        .run(vec![], dir.path(), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(isolated, b"|");
+
+    // With inherit_common_env=true, HOME is forwarded when present in the launcher env.
+    proc.inherit_common_env = true;
+    proc.env_prefixes = vec!["SWARMIT_TEST_PREFIX_".into()];
+    let out = proc
+        .run(vec![], dir.path(), &CancellationToken::new())
+        .await
+        .unwrap();
+    let expected_home = std::env::var("HOME").unwrap_or_default();
+    assert_eq!(String::from_utf8(out).unwrap(), format!("{expected_home}|"));
+
+    // Invalid empty or '=' prefix fails validation.
+    proc.env_prefixes = vec!["BAD=PREFIX".into()];
+    assert!(matches!(proc.validate(), Err(ProcessError::Configuration)));
     assert!(serde_json::from_str::<Process>(r#"{"program":"worker","timeout_ms":null}"#).is_err());
 }
 
