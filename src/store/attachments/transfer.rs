@@ -120,7 +120,48 @@ pub struct Download {
     descriptor: Attachment,
 }
 
+pub(crate) struct DownloadReader {
+    download: Download,
+    offset: u64,
+    chunk_size: u64,
+    hash: sha2::Sha256,
+}
+
+impl DownloadReader {
+    pub(crate) fn next(mut self) -> Result<(Vec<u8>, Option<Self>)> {
+        use sha2::Digest;
+        let expected = self.download.descriptor();
+        let bytes = self.chunk_size.min(expected.size_bytes - self.offset);
+        let mut data = vec![0; bytes as usize];
+        // Also open and validate a declared zero-length object.
+        self.download.read_at(self.offset, &mut data)?;
+        self.offset += bytes;
+        self.hash.update(&data);
+        let next = if self.offset == expected.size_bytes {
+            if !expected.matches_sha256(&self.hash.finalize()) {
+                return Err(Error::InconsistentStorage);
+            }
+            None
+        } else {
+            Some(self)
+        };
+        Ok((data, next))
+    }
+}
+
 impl Download {
+    // The gRPC envelope reserves one tag byte and up to three length
+    // bytes at this maximum chunk size. Both transports verify the digest
+    // before releasing the last chunk.
+    pub(crate) fn reader(self, available: usize) -> DownloadReader {
+        DownloadReader {
+            download: self,
+            offset: 0,
+            chunk_size: available.min(256 * 1024) as u64,
+            hash: Default::default(),
+        }
+    }
+
     pub fn descriptor(&self) -> &Attachment {
         &self.descriptor
     }

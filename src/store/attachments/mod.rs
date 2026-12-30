@@ -10,6 +10,7 @@ use super::*;
 mod transfer;
 mod upload;
 pub use transfer::Download;
+pub(crate) use transfer::DownloadReader;
 pub(super) use transfer::{bind, check_selection, inputs, published};
 pub use upload::{PreparedUpload, Upload, UploadHeader};
 

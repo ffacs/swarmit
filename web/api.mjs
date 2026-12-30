@@ -46,6 +46,15 @@ function validResult(method, result) {
           isRecord(a) && id(a.holder) && Number.isInteger(a.attempt_no) &&
           Number.isInteger(a.attempt_limit) && id(a.expires_at) &&
           (a.started_at === null || id(a.started_at)) && (a.ended_at === null || id(a.ended_at)));
+    case "GetTaskResult":
+      return id(result.task_id) && id(result.delivery_id) && id(result.outputs_json) &&
+        Array.isArray(result.artifacts) && result.artifacts.every(a =>
+          id(a?.id) && id(a.result_revision) && Array.isArray(a.paths));
+    case "ListTaskAttachments":
+      return id(result.task_id) && typeof result.has_more === "boolean" &&
+        Array.isArray(result.attachments) && (!result.has_more || result.attachments.length > 0) &&
+        result.attachments.every(a => id(a?.attachment_id) && id(a.name) &&
+          /^\d+$/.test(a.size_bytes) && /^[a-f0-9]{64}$/.test(a.sha256));
     case "ListFailedTasks":
       return Array.isArray(result.tasks);
     case "AddTask":
@@ -146,6 +155,17 @@ export class ProjectApi {
         if (response.status === 401 || statusRead) this.close();
         else request.abort();
         throw failure(response.status);
+      }
+      if (method === "DownloadTaskAttachment" && response.ok) {
+        if (response.headers.get("Content-Type") !== "application/octet-stream") {
+          throw new ApiError("INVALID_RESPONSE");
+        }
+        // The normal JSON deadline applies to acquiring the stream. Large
+        // downloads remain cancellable by closing the session.
+        clearTimeout(timer);
+        const blob = await response.blob();
+        if (this.closed) throw new ApiError("SESSION_CLOSED");
+        return blob;
       }
       const data = await response.json().catch(() => null);
       if (this.closed) throw new ApiError("SESSION_CLOSED");

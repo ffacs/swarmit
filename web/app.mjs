@@ -1,6 +1,6 @@
 import { ProjectApi } from "./api.mjs";
 import { drawGraph, neighborhood } from "./graph.mjs";
-import { blockedTasks, elapsed, issueText, readAttempts, readDashboard, readHistoryPage, searchPosition, state } from "./project.mjs";
+import { blockedTasks, downloadFile, elapsed, issueText, readAttempts, readDashboard, readHistoryPage, readResult, searchPosition, state } from "./project.mjs";
 
 const byId = id => document.getElementById(id);
 const labels = {
@@ -182,11 +182,7 @@ async function loadPage(page, target) {
     if (page > 0 && !data.tasks.length) return loadPage(0, target);
     historyPage = data;
     if (data.role !== "admin" && view.role === "admin") {
-      view.role = "member";
-      view.failures.clear();
-      delete view.pendingList;
-      renderSummary();
-      showTasks(mode, selected);
+      demote();
     } else if (mode === "history") {
       showTasks(mode, target);
       byId("rows").scrollTop = 0;
@@ -417,12 +413,113 @@ function showDetail(task) {
     detail.append(links("直接后续任务", view.successors.get(task.task_id) || []));
   }
   if (view.role === "admin") {
+    if (task.status === "DONE") detail.append(resultPanel(task));
     const attempts = element("section", "", "links");
     attempts.id = "attempts";
     attempts.append(element("h3", "执行记录"), element("p", "正在读取…", "note"));
     detail.append(attempts);
     loadAttempts(task, attempts);
   }
+}
+
+function demote() {
+  view.role = "member";
+  view.failures.clear();
+  delete view.pendingList;
+  renderSummary();
+  showTasks(mode, selected);
+}
+
+function adminError(client, error) {
+  if (client !== api) return true;
+  if (client.closed) disconnect(error);
+  else if (error.denied) demote();
+  else return false;
+  return true;
+}
+
+function resultPanel(task) {
+  const section = element("section", "", "links result");
+  const open = element("button", "查看结果与附件", "link");
+  section.append(open);
+  open.onclick = () => {
+    const output = element("div", "正在读取结果…", "publication");
+    const files = element("div", "", "files");
+    const more = element("button", "读取附件", "link");
+    section.replaceChildren(element("h3", "已发布结果"), output, element("h3", "附件"), files, more);
+    loadPublication(task, output);
+    let offset = 0;
+    more.onclick = async () => {
+      const client = api;
+      more.disabled = true;
+      more.textContent = "正在读取附件…";
+      try {
+        const page = await readResult(client, task, offset);
+        if (!section.isConnected || api !== client || view.role !== "admin") return;
+        for (const file of page.attachments) files.append(fileRow(task, file));
+        offset += page.attachments.length;
+        if (!offset) files.append(element("p", "暂无附件", "note"));
+        more.hidden = !page.has_more;
+        more.textContent = "加载更多附件";
+      } catch (error) {
+        if (!adminError(client, error)) more.textContent = "读取附件失败，点击重试";
+      } finally {
+        more.disabled = false;
+      }
+    };
+    more.click();
+  };
+  return section;
+}
+
+async function loadPublication(task, output) {
+  const client = api;
+  try {
+    const result = await readResult(client, task);
+    if (!output.isConnected || api !== client || view.role !== "admin") return;
+    output.replaceChildren(element("pre", result.outputs_json));
+    output.append(element("p", "交付 ID " + result.delivery_id, "note"));
+    if (result.integrated_revision) {
+      output.append(element("p", "集成快照 " + result.integrated_revision, "note"));
+    }
+    for (const artifact of result.artifacts) {
+      const base = artifact.base_revision ? artifact.base_revision + " → " : "";
+      output.append(element("strong", artifact.id), element("code", base + artifact.result_revision));
+      if (artifact.paths.length) output.append(element("p", artifact.paths.join("、"), "note"));
+    }
+  } catch (error) {
+    if (adminError(client, error)) return;
+    const retry = element("button", "重新读取结果", "link");
+    retry.onclick = () => loadPublication(task, output);
+    output.replaceChildren(element("p", message(error), "note"), retry);
+  }
+}
+
+function fileRow(task, file) {
+  const row = element("div", "", "file");
+  const button = element("button", "下载 " + file.name, "link");
+  const note = element("p", "", "note");
+  row.append(button, element("p", file.size_bytes + " 字节 · SHA-256 " + file.sha256, "note"), note);
+  button.onclick = async () => {
+    const client = api;
+    button.disabled = true;
+    note.textContent = "正在下载…";
+    try {
+      const blob = await downloadFile(client, task, file);
+      if (!row.isConnected || api !== client || view.role !== "admin") return;
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = file.name;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      note.textContent = "";
+    } catch (error) {
+      if (!adminError(client, error)) note.textContent = "附件下载失败，请重试。";
+    } finally {
+      button.disabled = false;
+    }
+  };
+  return row;
 }
 
 const outcomes = {
@@ -438,16 +535,7 @@ async function loadAttempts(task, panel) {
   try {
     history = await readAttempts(client, task);
   } catch (error) {
-    if (api !== client) return;
-    if (client.closed) return disconnect(error);
-    if (error.denied) {
-      view.role = "member";
-      view.failures.clear();
-      delete view.pendingList;
-      renderSummary();
-      showTasks(mode, selected);
-      return;
-    }
+    if (adminError(client, error)) return;
   }
   // Switching tasks, signing out and role changes all detach the old panel.
   if (api !== client || !panel.isConnected || view.role !== "admin") return;

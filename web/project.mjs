@@ -127,6 +127,22 @@ export async function readAttempts(api, task) {
   return result;
 }
 
+export async function readResult(api, task, offset) {
+  const method = offset === undefined ? "GetTaskResult" : "ListTaskAttachments";
+  const { role, result } = await api.prepare({ method, task_id: task.task_id, offset }).send();
+  if (role !== "admin") throw new ApiError("PERMISSION_DENIED", 403);
+  if (result.task_id !== task.task_id) throw new ApiError("INVALID_RESPONSE");
+  return result;
+}
+
+export async function downloadFile(api, task, file) {
+  const blob = await api.prepare({
+    method: "DownloadTaskAttachment", task_id: task.task_id, attachment_id: file.attachment_id,
+  }).send();
+  if (String(blob.size) !== file.size_bytes) throw new ApiError("INVALID_RESPONSE");
+  return blob;
+}
+
 export function elapsed(attempt, observed) {
   if (attempt.started_at === null) return "用时未记录";
   const ms = Number(attempt.ended_at ?? observed) - Number(attempt.started_at);

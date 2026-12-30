@@ -19,6 +19,18 @@ pub(super) enum Operation {
         query: String,
     },
     GetProjectActivity {},
+    GetTaskResult {
+        task_id: String,
+    },
+    ListTaskAttachments {
+        task_id: String,
+        #[serde(default)]
+        offset: u32,
+    },
+    DownloadTaskAttachment {
+        task_id: String,
+        attachment_id: String,
+    },
     GetTaskHistory {
         task_id: String,
     },
@@ -50,7 +62,10 @@ impl Operation {
             Self::GetProjectStatus { .. }
             | Self::GetProjectHistory { .. }
             | Self::GetProjectActivity {} => Role::Member,
-            Self::GetTaskHistory { .. }
+            Self::GetTaskResult { .. }
+            | Self::ListTaskAttachments { .. }
+            | Self::DownloadTaskAttachment { .. }
+            | Self::GetTaskHistory { .. }
             | Self::AddTask { .. }
             | Self::ListFailedTasks {}
             | Self::DeleteTask { .. } => Role::Admin,
@@ -80,6 +95,12 @@ impl Operation {
                     .await
             }
             Self::GetProjectActivity {} => session.execute(|s, c| s.project_activity(c)).await,
+            Self::GetTaskResult { task_id } => session.result(task_id).await,
+            Self::ListTaskAttachments { task_id, offset } => session.files(task_id, offset).await,
+            Self::DownloadTaskAttachment {
+                task_id,
+                attachment_id,
+            } => session.download(task_id, attachment_id).await,
             Self::GetTaskHistory { task_id } => {
                 session
                     .execute(move |s, c| s.task_history(c, &task_id))

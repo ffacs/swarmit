@@ -316,6 +316,20 @@ select { margin-left: auto; font-size: 13px; }
 .link { display: block; text-align: left; padding: 4px 0; color: var(--teal); max-width: 100%; }
 .link span { display: block; color: var(--muted); }
 .link:hover { text-decoration: underline; }
+.result pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 260px;
+  overflow: auto;
+  padding: 12px;
+  border-radius: 6px;
+  background: #f4f7f8;
+  font: 13px/1.6 ui-monospace, monospace;
+}
+.publication { margin-bottom: 16px; }
+.publication strong, .publication code { display: block; }
+.publication strong, .file + .file { margin-top: 10px; }
+.result .link[hidden] { display: none; }
 
 @media (max-width: 980px) {
   .columns { grid-template-columns: 1fr; }

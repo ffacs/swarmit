@@ -194,7 +194,9 @@ The Master [keeps each task's inputs](DESIGN.md#input-lifetime) through executio
 
 ### Retrieve the finished work
 
-Use the administrator's token and the completed task ID to inspect the result and save every published attachment.
+In the dashboard, administrators can select a completed task and choose **查看结果与附件**. The page shows the original JSON text and the published artifact revisions. Download individual attachments by name. The file list loads independently, even when the JSON output exceeds the response limit.
+
+Use the administrator's token and the completed task ID to inspect the result and save every published attachment from the CLI.
 
 ```sh
 swarmit task result "$count_id" --project survey --json

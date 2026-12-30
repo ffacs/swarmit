@@ -183,44 +183,11 @@ impl Master {
     }
 }
 
-/// One byte of tag and at most three length bytes for this chunk size.
-/// The minimum advertised receive limit bounds authorization overhead.
-const DOWNLOAD_CHUNK: u64 = 256 * 1024;
-
-struct Reader {
-    download: store::Download,
-    offset: u64,
-    chunk_size: u64,
-    hash: sha2::Sha256,
-}
-
-impl Reader {
-    fn next(mut self) -> store::Result<(rpc::AttachmentChunk, Option<Self>)> {
-        use sha2::Digest;
-        let expected = self.download.descriptor();
-        let bytes = self.chunk_size.min(expected.size_bytes - self.offset);
-        let mut data = vec![0; bytes as usize];
-        // Also open and validate a declared zero-length object.
-        self.download.read_at(self.offset, &mut data)?;
-        self.offset += bytes;
-        self.hash.update(&data);
-        let next = if self.offset == expected.size_bytes {
-            if !expected.matches_sha256(&self.hash.finalize()) {
-                return Err(store::Error::InconsistentStorage);
-            }
-            None
-        } else {
-            Some(self)
-        };
-        Ok((rpc::AttachmentChunk { data }, next))
-    }
-}
-
 struct Outgoing {
     auth: Authorized,
     binding: Option<store::Binding>,
     reads: Arc<Semaphore>,
-    reader: Option<Reader>,
+    reader: Option<store::DownloadReader>,
 }
 
 impl Outgoing {
@@ -246,9 +213,9 @@ impl Outgoing {
         } else {
             self.auth.check()?;
         }
-        let ((chunk, next), _slot) = result?;
+        let ((data, next), _slot) = result?;
         self.reader = next;
-        Ok((!chunk.data.is_empty()).then_some((chunk, self)))
+        Ok((!data.is_empty()).then_some((rpc::AttachmentChunk { data }, self)))
     }
 }
 
@@ -297,12 +264,7 @@ impl Master {
             auth,
             binding,
             reads: self.reads.clone(),
-            reader: Some(Reader {
-                download,
-                offset: 0,
-                chunk_size: DOWNLOAD_CHUNK.min(available as u64),
-                hash: Default::default(),
-            }),
+            reader: Some(download.reader(available)),
         };
         Response::new(Box::pin(futures_util::stream::try_unfold(
             stream,

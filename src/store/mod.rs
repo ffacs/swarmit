@@ -32,8 +32,8 @@ mod split;
 mod status;
 mod tasks;
 pub use artifacts::{Artifact, ArtifactKind, PinnedArtifact};
-pub(crate) use attachments::valid_name as valid_attachment_name;
 pub use attachments::{Attachment, Download, PreparedUpload, Upload, UploadHeader};
+pub(crate) use attachments::{DownloadReader, valid_name as valid_attachment_name};
 pub use batch::{BatchCreated, BatchTask, Rebuild};
 pub use delivery::{
     CheckedDelivery, Delivered, DeliveryExtras, DeliveryPreflight, Outcome, RevisionCheck,

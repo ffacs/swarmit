@@ -26,6 +26,7 @@ use crate::{
 };
 
 mod operation;
+mod results;
 mod wire;
 use operation::Operation;
 use wire::Error;

@@ -64,6 +64,17 @@ impl Store {
     }
 
     pub fn get_task_result(&self, call: Call<'_>, task: &str) -> Result<TaskResult> {
+        let mut result = self.task_publication(call, task)?;
+        attachments::published(&self.db, call.project, &result.delivery_id, 0, |file| {
+            result.attachments.push(file);
+            true
+        })?;
+        Ok(result)
+    }
+
+    // Web clients page attachments separately so a large manifest never
+    // blocks inspection of outputs or artifact revisions.
+    pub(crate) fn task_publication(&self, call: Call<'_>, task: &str) -> Result<TaskResult> {
         self.require_done(call, task)?;
         // DONE tasks have exactly one immutable success. Later publications
         // for the same artifact must not affect the version reported here.
@@ -74,11 +85,6 @@ impl Store {
             [call.project, task],
             |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let mut attachments = Vec::new();
-        attachments::published(&self.db, call.project, &delivery_id, 0, |file| {
-            attachments.push(file);
-            true
-        })?;
         let mut statement = self.db.prepare(
             "SELECT artifact_id,base_revision,result_revision,paths FROM artifact_publications
              WHERE project_id=?1 AND delivery_id=?2 ORDER BY artifact_id",
@@ -97,7 +103,7 @@ impl Store {
             task_id: task.into(),
             delivery_id,
             outputs,
-            attachments,
+            attachments: Vec::new(),
             integrated_revision,
             artifacts,
         })

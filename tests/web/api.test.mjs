@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ApiError, ProjectApi } from "../../web/api.mjs";
+import { downloadFile, readResult } from "../../web/project.mjs";
 
 const status = { method: "GetProjectStatus" };
 const deletion = {
@@ -174,4 +175,49 @@ test("signing out aborts pending fetches and drops a late reply even if transpor
   }
   await assert.rejects(a, { code: "SESSION_CLOSED" });
   await assert.rejects(b, { code: "SESSION_CLOSED" });
+});
+
+test("administrator results preserve exact JSON and validate the task, role and attachment pages", async () => {
+  const task = { task_id: "count" };
+  const output = ' { "value": 9007199254740993123456789 } ';
+  const item = { ...task, delivery_id: "d", outputs_json: output, artifacts: [] };
+  const responses = [
+    Response.json({ role: "admin", result: item }),
+    Response.json({ role: "member", result: item }),
+    Response.json({ role: "admin", result: { ...item, task_id: "other" } }),
+    Response.json({ role: "admin", result: { ...task, attachments: [], has_more: true } }),
+    Response.json({ role: "admin", result: { ...task, attachments: [], has_more: false } }),
+  ];
+  const ops = [];
+  const api = await open((_, init) => {
+    ops.push(JSON.parse(init.body).operation);
+    return responses.shift();
+  });
+  assert.equal((await readResult(api, task)).outputs_json, output);
+  await assert.rejects(readResult(api, task), { denied: true });
+  await assert.rejects(readResult(api, task), { code: "INVALID_RESPONSE" });
+  await assert.rejects(readResult(api, task, 0), { code: "INVALID_RESPONSE" });
+  assert.equal((await readResult(api, task, 10)).has_more, false);
+  assert.deepEqual(ops[0], { method: "GetTaskResult", ...task });
+  assert.deepEqual(ops.at(-1), { method: "ListTaskAttachments", ...task, offset: 10 });
+});
+
+test("downloads use the authenticated POST and reject truncated files and nonbinary responses", async () => {
+  const file = { attachment_id: "f", size_bytes: "3" };
+  const task = { task_id: "a" };
+  const binary = bytes => new Response(new Uint8Array(bytes), { headers: { "Content-Type": "application/octet-stream" } });
+  const responses = [binary([1, 2, 3]), binary([1]), Response.json({ ok: true }), new Response(null, { status: 403 })];
+  const api = await open((url, init) => {
+    assert.equal(url, "/api");
+    assert.equal(init.headers.Authorization, "Bearer test-token");
+    assert.deepEqual(JSON.parse(init.body).operation, {
+      method: "DownloadTaskAttachment", task_id: "a", attachment_id: "f",
+    });
+    return responses.shift();
+  });
+  const data = await downloadFile(api, task, file);
+  assert.deepEqual(new Uint8Array(await data.arrayBuffer()), new Uint8Array([1, 2, 3]));
+  await assert.rejects(downloadFile(api, task, file), { code: "INVALID_RESPONSE" });
+  await assert.rejects(downloadFile(api, task, file), { code: "INVALID_RESPONSE" });
+  await assert.rejects(downloadFile(api, task, file), { denied: true });
 });
