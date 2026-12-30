@@ -350,6 +350,77 @@ impl Schedule {
         }
     }
 
+    /// Re-open a FAILED task in place without disturbing downstream dependents.
+    pub(crate) fn apply_retry(&mut self, id: String) {
+        let node = self.nodes.get_mut(&id).expect("retried task exists");
+        debug_assert_eq!(node.status, Status::Failed);
+        node.status = Status::Pending;
+        if node.is_ready() {
+            self.ready.push(Reverse((node.creation_order, id)));
+        }
+    }
+
+    /// Check whether making `target` depend on any node in `new_deps` would
+    /// introduce a cycle (either self-loop or depending on a descendant).
+    pub(crate) fn creates_cycle(&self, target: &str, new_deps: &[String]) -> bool {
+        if new_deps.is_empty() {
+            return false;
+        }
+        let wanted: std::collections::HashSet<&str> = new_deps.iter().map(String::as_str).collect();
+        if wanted.contains(target) {
+            return true;
+        }
+        let mut stack = vec![target];
+        let mut visited = std::collections::HashSet::from([target]);
+        while let Some(cur) = stack.pop() {
+            for child in self.dependents(cur) {
+                if wanted.contains(child) {
+                    return true;
+                }
+                if visited.insert(child) {
+                    stack.push(child);
+                }
+            }
+        }
+        false
+    }
+
+    /// Replace a PENDING node's direct prerequisites in place and reconcile
+    /// its readiness in the queue.
+    pub(crate) fn apply_update_deps(&mut self, id: &str, new_deps: &[String]) {
+        let was_ready = self.nodes[id].is_ready();
+        let old_deps =
+            std::mem::take(&mut self.nodes.get_mut(id).expect("task exists").dependencies);
+        for old in old_deps {
+            if let Some(children) = self.dependents.get_mut(&old) {
+                children.retain(|child| child != id);
+                if children.is_empty() {
+                    self.dependents.remove(&old);
+                }
+            }
+        }
+        let remaining = new_deps
+            .iter()
+            .filter(|dep| self.nodes[*dep].status != Status::Done)
+            .count();
+        for dep in new_deps {
+            self.dependents
+                .entry(dep.clone())
+                .or_default()
+                .push(id.to_owned());
+        }
+        let node = self.nodes.get_mut(id).expect("task exists");
+        node.dependencies = new_deps.iter().cloned().collect();
+        node.remaining = remaining;
+        let now_ready = node.is_ready();
+        let order = node.creation_order;
+        if was_ready && !now_ready {
+            self.ready.retain(|Reverse((_, queued))| queued != id);
+        } else if !was_ready && now_ready {
+            self.ready.push(Reverse((order, id.to_owned())));
+        }
+    }
+
     /// Publish a committed success once, updating only direct successors.
     pub fn apply_success(&mut self, id: &str) -> Result<(), ScheduleError> {
         let node = self

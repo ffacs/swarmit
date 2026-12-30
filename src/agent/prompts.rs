@@ -6,7 +6,7 @@ Each new task has {"id":"local-id","name":"optional short public label","depends
 pub(super) fn system(role: AgentRole) -> String {
     let prompt = match role {
         AgentRole::Worker => {
-            r#"Carry out the payload using direct inputs, read-only input attachments, and the local artifact copies within scope. Check attempt_no/attempt_limit and last_failure when present to avoid repeating prior mistakes. Choose one outcome.
+            r#"Carry out the payload using direct inputs, read-only input attachments, and the local artifact copies within scope. Check attempt_no/attempt_limit, last_failure, and retry_hint (administrator guidance or answer to a prior help_request) when present to avoid repeating prior mistakes. Choose one outcome.
 Use each artifact's supplied relative path. Unpublished and write-only files start absent. Create them there when authorized. Git directories contain only readable paths, without Git metadata.
 {"outcome":"SUCCESS","outputs":null,"files":[],"artifacts":[]} requires outputs, any JSON value. Optionally list relative file paths to attach, then IDs of changed artifacts to publish from the supplied paths.
 {"outcome":"FAILURE","reason":"..."} requires a specific reason. If human intervention is necessary, include a nonblank help_request describing what is needed. This stops automatic retries.

@@ -49,6 +49,8 @@ outputs and attachments from a Swarmit Master.
 | `swarmit_task_patch_rebuild` | `swarmit task patch-rebuild <id> --file - --json` |
 | `swarmit_task_rebuild` | `swarmit task rebuild --file - --json` |
 | `swarmit_task_cancel` | `swarmit task cancel <id> [--reason <text>] --json` |
+| `swarmit_task_retry` | `swarmit task retry <id> --expected-node-version <n> [--extra-attempts <n>] [--hint <text>] --json` |
+| `swarmit_task_update` | `swarmit task update <id> --expected-node-version <n> [...] --json` |
 | `swarmit_task_delete` | `swarmit task delete <id> --json` |
 | `swarmit_task_download` | `swarmit task download <id> --output <dir> --json` |
 

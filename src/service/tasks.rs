@@ -136,6 +136,94 @@ impl Master {
         }))
     }
 
+    pub async fn retry_task(
+        &self,
+        request: Request<rpc::RetryTaskRequest>,
+    ) -> Result<Response<rpc::RetryTaskResponse>, Status> {
+        let (auth, body) =
+            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        let retried = auth
+            .execute(move |s, c| {
+                s.retry_task(
+                    c,
+                    &body.task_id,
+                    body.expected_node_version,
+                    body.extra_attempts,
+                    body.hint.as_deref(),
+                )
+            })
+            .await?;
+        auth.check()?;
+        Ok(Response::new(rpc::RetryTaskResponse {
+            task_id: retried.task_id,
+            status: rpc::TaskState::from(retried.status).into(),
+            node_version: retried.node_version,
+        }))
+    }
+
+    pub async fn update_task(
+        &self,
+        request: Request<rpc::UpdateTaskRequest>,
+    ) -> Result<Response<rpc::UpdateTaskResponse>, Status> {
+        let (auth, body) =
+            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        let parsed_scope = if body.replace_scope {
+            scope(&body.scope).map(Some)
+        } else if !body.scope.is_empty() {
+            Err(store::Rejection::InvalidScope)
+        } else {
+            Ok(None)
+        };
+        let updated = match parsed_scope {
+            Ok(scope) => {
+                let depends_on = if body.replace_depends_on {
+                    Some(body.depends_on)
+                } else if !body.depends_on.is_empty() {
+                    let digest = rejected_digest(rpc::UpdateTaskRequest {
+                        project_id: body.project_id,
+                        request_id: body.request_id,
+                        task_id: body.task_id,
+                        expected_node_version: body.expected_node_version,
+                        name: body.name,
+                        clear_name: body.clear_name,
+                        payload: body.payload,
+                        replace_scope: body.replace_scope,
+                        scope: body.scope,
+                        replace_depends_on: body.replace_depends_on,
+                        depends_on: body.depends_on,
+                    })
+                    .await?;
+                    return Ok(Response::new(
+                        auth.execute(move |s, c| {
+                            s.reject_update_task(c, digest, store::Rejection::InvalidPayload)
+                        })
+                        .await?
+                        .into(),
+                    ));
+                } else {
+                    None
+                };
+                let update = store::TaskUpdate {
+                    expected_node_version: body.expected_node_version,
+                    name: body.name,
+                    clear_name: body.clear_name,
+                    payload: body.payload,
+                    scope,
+                    depends_on,
+                };
+                auth.execute(move |s, c| s.update_task(c, &body.task_id, &update))
+                    .await?
+            }
+            Err(reason) => {
+                let digest = rejected_digest(body).await?;
+                auth.execute(move |s, c| s.reject_update_task(c, digest, reason))
+                    .await?
+            }
+        };
+        auth.check()?;
+        Ok(Response::new(updated.into()))
+    }
+
     pub async fn list_failed_tasks(
         &self,
         request: Request<rpc::ListFailedTasksRequest>,
@@ -145,6 +233,17 @@ impl Master {
         let tasks = failed.into_iter().map(Into::into).collect();
         auth.check()?;
         Ok(Response::new(rpc::ListFailedTasksResponse { tasks }))
+    }
+}
+
+impl From<store::TaskUpdated> for rpc::UpdateTaskResponse {
+    fn from(updated: store::TaskUpdated) -> Self {
+        Self {
+            task_id: updated.task_id,
+            status: rpc::TaskState::from(updated.status).into(),
+            node_version: updated.node_version,
+            graph_version: updated.graph_version,
+        }
     }
 }
 

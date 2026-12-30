@@ -844,6 +844,88 @@ export const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "swarmit_task_retry",
+    readOnly: false,
+    description:
+      "Retry a FAILED task in-place without rebuilding downstream tasks or changing task IDs (requires admin role). Optionally provide extra_attempts and a hint/answer to a Worker help_request.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_id", "expected_node_version"],
+      properties: {
+        task_id: { type: "string", description: "Failed task ID to retry in-place." },
+        expected_node_version: {
+          type: "integer",
+          minimum: 1,
+          description: "Reviewed node_version of the failed task.",
+        },
+        extra_attempts: {
+          type: "integer",
+          minimum: 1,
+          description: "Attempts allowed in the reopened retry cycle (defaults to 1).",
+        },
+        hint: {
+          type: "string",
+          description: "Optional non-blank human guidance or answer to a Worker help_request.",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_update",
+    readOnly: false,
+    description:
+      "Edit a PENDING task in-place (name, payload/payload_json, scope, or depends_on) without deleting or rebuilding downstream tasks (requires admin role).",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_id", "expected_node_version"],
+      properties: {
+        task_id: { type: "string", description: "Pending task ID to update." },
+        expected_node_version: {
+          type: "integer",
+          minimum: 1,
+          description: "Reviewed node_version of the pending task.",
+        },
+        name: {
+          type: ["string", "null"],
+          description: "New short public name, or null to clear the name.",
+        },
+        payload: {
+          description: "New JSON payload value. Mutually exclusive with payload_json.",
+        },
+        payload_json: {
+          type: "string",
+          description: "New exact UTF-8 JSON payload string. Mutually exclusive with payload.",
+        },
+        depends_on: {
+          type: "array",
+          items: { type: "string" },
+          description: "Replacement list of direct prerequisite task IDs (pass [] to clear all prerequisites).",
+        },
+        scope: {
+          type: "array",
+          items: GRANT_SCHEMA,
+          description: "Replacement list of shared artifact grants (pass [] to clear all grants).",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
     name: "swarmit_task_download",
     readOnly: false,
     description:
@@ -1186,6 +1268,104 @@ export function buildCliInvocation(toolName, rawArgs, config) {
       }
       argv.push(...common, "--", taskId);
       return { argv, stdin: undefined };
+    }
+
+    case "swarmit_task_retry": {
+      const taskId = assertNonBlankString(args.task_id, "task_id");
+      if (
+        typeof args.expected_node_version !== "number" ||
+        !Number.isSafeInteger(args.expected_node_version) ||
+        args.expected_node_version < 1
+      ) {
+        throw new ValidationError("expected_node_version must be a positive safe integer");
+      }
+      const argv = [
+        "task",
+        "retry",
+        "--expected-node-version",
+        String(args.expected_node_version),
+      ];
+      if (args.extra_attempts !== undefined) {
+        if (
+          typeof args.extra_attempts !== "number" ||
+          !Number.isSafeInteger(args.extra_attempts) ||
+          args.extra_attempts < 1
+        ) {
+          throw new ValidationError("extra_attempts must be a positive safe integer");
+        }
+        argv.push("--extra-attempts", String(args.extra_attempts));
+      }
+      const hint = optionalNonBlankString(args.hint, "hint");
+      if (hint !== undefined) {
+        argv.push("--hint", hint);
+      }
+      argv.push(...common, "--", taskId);
+      return { argv, stdin: undefined };
+    }
+
+    case "swarmit_task_update": {
+      const taskId = assertNonBlankString(args.task_id, "task_id");
+      if (
+        typeof args.expected_node_version !== "number" ||
+        !Number.isSafeInteger(args.expected_node_version) ||
+        args.expected_node_version < 1
+      ) {
+        throw new ValidationError("expected_node_version must be a positive safe integer");
+      }
+      const hasName = Object.prototype.hasOwnProperty.call(args, "name") && args.name !== undefined;
+      const hasPayload = Object.prototype.hasOwnProperty.call(args, "payload") && args.payload !== undefined;
+      const hasPayloadJson =
+        Object.prototype.hasOwnProperty.call(args, "payload_json") && args.payload_json !== undefined;
+      const hasDependsOn = args.depends_on !== undefined;
+      const hasScope = args.scope !== undefined;
+      if (hasPayload && hasPayloadJson) {
+        throw new ValidationError("Provide at most one of payload or payload_json");
+      }
+      if (!hasName && !hasPayload && !hasPayloadJson && !hasDependsOn && !hasScope) {
+        throw new ValidationError(
+          "Provide at least one field to update (name, payload/payload_json, depends_on, or scope)",
+        );
+      }
+      const argv = [
+        "task",
+        "update",
+        "--expected-node-version",
+        String(args.expected_node_version),
+      ];
+      if (hasName) {
+        if (args.name === null) {
+          argv.push("--clear-name");
+        } else {
+          argv.push("--name", assertNonBlankString(args.name, "name"));
+        }
+      }
+      let stdin;
+      if (hasPayload || hasPayloadJson) {
+        stdin = encodeTaskPayload(args, "arguments");
+        argv.push("--payload-file", "-");
+      }
+      if (hasDependsOn) {
+        const deps = optionalStringArray(args.depends_on, "depends_on");
+        if (deps.length === 0) {
+          argv.push("--clear-depends-on");
+        } else {
+          for (const dep of deps) {
+            argv.push("--depends-on", dep);
+          }
+        }
+      }
+      if (hasScope) {
+        const grants = normalizeScope(args.scope, "scope");
+        if (grants.length === 0) {
+          argv.push("--clear-scope");
+        } else {
+          for (const grant of grants) {
+            argv.push("--grant", JSON.stringify(grant));
+          }
+        }
+      }
+      argv.push(...common, "--", taskId);
+      return { argv, stdin };
     }
 
     case "swarmit_task_download": {

@@ -53,6 +53,17 @@ CREATE TABLE IF NOT EXISTS task_names (
     FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, task_id)
 ) STRICT;
 
+-- Administrator retry overrides for reopened FAILED tasks.
+CREATE TABLE IF NOT EXISTS task_retry_overrides (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    retry_node_version INTEGER NOT NULL,
+    attempt_limit INTEGER NOT NULL CHECK (attempt_limit > 0),
+    hint TEXT,
+    PRIMARY KEY (project_id, task_id),
+    FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, task_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS dependencies (
     project_id TEXT NOT NULL,
     task_id TEXT NOT NULL,

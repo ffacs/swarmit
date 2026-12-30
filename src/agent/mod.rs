@@ -188,6 +188,8 @@ struct WorkerContext<'a> {
     scope: &'a [Grant],
     artifacts: Vec<LocalArtifact<'a>>,
     last_failure: Option<&'a Failure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_hint: Option<&'a str>,
 }
 
 impl AgentRequest {
@@ -266,6 +268,7 @@ impl AgentRequest {
                 scope: &task.scope,
                 artifacts,
                 last_failure: task.last_failure.as_ref(),
+                retry_hint: task.retry_hint.as_deref(),
             },
         )
     }

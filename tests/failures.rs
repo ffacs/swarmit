@@ -347,3 +347,193 @@ fn administrator_sees_expired_final_attempt_without_another_slave() {
     assert_eq!(store.list_failed_tasks(admin("again")).unwrap(), failures);
     assert!(store.list_failed_tasks(before).unwrap().is_empty());
 }
+
+#[test]
+fn retry_task_reopens_failed_task_in_place_with_hint_and_preserves_dependents() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let clock = Clock::default();
+    let mut store = clock.open(&file);
+    let root = add(&mut store, "root", b"{\"step\":1}", &[]);
+    let child = add(&mut store, "child", b"{\"step\":2}", &[&root]);
+
+    let first = claim(&mut store, "s", "c1");
+    assert_eq!(first.binding.task_id, root);
+    assert_eq!(first.retry_hint, None);
+    report(&mut store, &first, "help", Some("Which region?"));
+
+    let failed = store.list_failed_tasks(admin("list")).unwrap();
+    assert_eq!(failed.len(), 1);
+    let ver = failed[0].node_version;
+
+    // Wrong version rejected with STALE_FAILURE.
+    assert!(matches!(
+        store.retry_task(admin("bad-ver"), &root, ver + 1, Some(2), Some("us-east-1")),
+        Err(Error::Rejected(Rejection::StaleFailure))
+    ));
+    // Blank hint or zero attempts rejected with INVALID_FAILURE.
+    assert!(matches!(
+        store.retry_task(admin("bad-hint"), &root, ver, Some(2), Some("   ")),
+        Err(Error::Rejected(Rejection::InvalidFailure))
+    ));
+    assert!(matches!(
+        store.retry_task(admin("bad-zero"), &root, ver, Some(0), None),
+        Err(Error::Rejected(Rejection::InvalidFailure))
+    ));
+
+    // Valid retry reopens root in-place with 2 extra attempts and a human answer hint.
+    let retried = store
+        .retry_task(admin("retry-1"), &root, ver, Some(2), Some("Use us-east-1"))
+        .unwrap();
+    assert_eq!(retried.task_id, root);
+    assert_eq!(retried.status, Status::Pending);
+    assert_eq!(retried.node_version, ver + 1);
+    // Replay returns identical receipt.
+    assert_eq!(
+        store
+            .retry_task(admin("retry-1"), &root, ver, Some(2), Some("Use us-east-1"))
+            .unwrap(),
+        retried
+    );
+
+    // Downstream child is preserved intact with the exact same ID and dependency on root.
+    let child_details = store.get_task(admin("show-child"), &child).unwrap();
+    assert_eq!(child_details.depends_on, vec![root.clone()]);
+
+    // Reopen DB to verify persistence across Master restarts.
+    drop(store);
+    let mut store = clock.open(&file);
+
+    let second = claim(&mut store, "s", "c2");
+    assert_eq!(second.binding.task_id, root);
+    assert_eq!(second.attempt_no, 1);
+    assert_eq!(second.attempt_limit, 2);
+    assert_eq!(second.retry_hint.as_deref(), Some("Use us-east-1"));
+    assert_eq!(
+        second
+            .last_failure
+            .as_ref()
+            .and_then(|f| f.help_request.as_deref()),
+        Some("Which region?")
+    );
+
+    // First failure within the 2-attempt reopened cycle auto-retries to 2/2.
+    report(&mut store, &second, "transient", None);
+    let third = claim(&mut store, "s", "c3");
+    assert_eq!(third.binding.task_id, root);
+    assert_eq!(third.attempt_no, 2);
+    assert_eq!(third.attempt_limit, 2);
+    assert_eq!(third.retry_hint.as_deref(), Some("Use us-east-1"));
+
+    // Succeeding unblocks the original child task without any ID churn.
+    store
+        .deliver_task(
+            slave("s", "ok"),
+            &third.binding,
+            &Outcome::Success {
+                outputs: b"{\"region\":\"us-east-1\"}".to_vec(),
+            },
+        )
+        .unwrap();
+    let next = claim(&mut store, "s", "c4");
+    assert_eq!(next.binding.task_id, child);
+    assert_eq!(next.inputs[&root], b"{\"region\":\"us-east-1\"}");
+}
+
+#[test]
+fn update_task_edits_pending_task_in_place_with_cycle_and_queue_checks() {
+    let mut store = Clock::default().open(":memory:");
+    store
+        .configure_project(
+            "survey",
+            &[Artifact {
+                id: "repo".into(),
+                kind: ArtifactKind::Git,
+                revision: Some("abc".into()),
+                uri: Some("file:///shared/repo.git".into()),
+            }],
+        )
+        .unwrap();
+    let a = add(&mut store, "a", b"1", &[]);
+    let b = add(&mut store, "b", b"2", &[&a]);
+    let c = add(&mut store, "c", b"3", &[&b]);
+
+    let b_before = store.get_task(admin("show-b"), &b).unwrap();
+    assert_eq!(b_before.node_version, 1);
+
+    // Stale version rejected.
+    assert!(matches!(
+        store.update_task(
+            admin("stale"),
+            &b,
+            &TaskUpdate {
+                expected_node_version: 99,
+                payload: Some(b"20".to_vec()),
+                ..Default::default()
+            }
+        ),
+        Err(Error::Rejected(Rejection::StaleNode))
+    ));
+
+    // Making b depend on its descendant c introduces a cycle and is rejected.
+    assert!(matches!(
+        store.update_task(
+            admin("cycle"),
+            &b,
+            &TaskUpdate {
+                expected_node_version: 1,
+                depends_on: Some(vec![c.clone()]),
+                ..Default::default()
+            }
+        ),
+        Err(Error::Rejected(Rejection::Cycle))
+    ));
+
+    // Update b in-place: rename, change payload, add scope, and clear depends_on (making b immediately ready!).
+    let updated = store
+        .update_task(
+            admin("upd-b"),
+            &b,
+            &TaskUpdate {
+                expected_node_version: 1,
+                name: Some("Updated B".into()),
+                payload: Some(b"{\"updated\":true}".to_vec()),
+                scope: Some(vec![Grant {
+                    id: "repo".into(),
+                    access: Access::Read,
+                    paths: vec!["src".into()],
+                }]),
+                depends_on: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.task_id, b);
+    assert_eq!(updated.status, Status::Pending);
+    assert_eq!(updated.node_version, 2);
+
+    let b_after = store.get_task(admin("show-b2"), &b).unwrap();
+    assert_eq!(b_after.name.as_deref(), Some("Updated B"));
+    assert_eq!(b_after.payload, b"{\"updated\":true}");
+    assert!(b_after.depends_on.is_empty());
+    assert_eq!(b_after.scope.len(), 1);
+
+    // Both a and b are now ready (b is no longer blocked on a).
+    let first = claim(&mut store, "w1", "c1");
+    let second = claim(&mut store, "w2", "c2");
+    assert_eq!(first.binding.task_id, a);
+    assert_eq!(second.binding.task_id, b);
+
+    // Updating a RUNNING task is rejected with NOT_PENDING.
+    assert!(matches!(
+        store.update_task(
+            admin("running"),
+            &b,
+            &TaskUpdate {
+                expected_node_version: 3,
+                payload: Some(b"0".to_vec()),
+                ..Default::default()
+            }
+        ),
+        Err(Error::Rejected(Rejection::NotPending))
+    ));
+}

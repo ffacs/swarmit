@@ -68,6 +68,36 @@ pub struct TaskCancelled {
     pub node_version: u64,
 }
 
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskRetried {
+    pub task_id: String,
+    pub status: Status,
+    pub node_version: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TaskUpdate {
+    pub expected_node_version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_name: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Vec<Grant>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskUpdated {
+    pub task_id: String,
+    pub status: Status,
+    pub node_version: u64,
+    pub graph_version: u64,
+}
+
 pub(super) fn bump_graph(db: &Connection, project: &str) -> Result<()> {
     db.prepare_cached(
         "INSERT INTO projects(project_id, graph_version) VALUES (?1,1)
@@ -366,6 +396,235 @@ impl Store {
                 ))
             },
         )
+    }
+
+    /// Re-open a FAILED task in-place without disturbing its ID or downstream
+    /// dependents, optionally attaching human guidance and extra attempt budget.
+    pub fn retry_task(
+        &mut self,
+        call: Call<'_>,
+        task: &str,
+        expected_node_version: u64,
+        extra_attempts: Option<u32>,
+        hint: Option<&str>,
+    ) -> Result<TaskRetried> {
+        let attempts = extra_attempts.unwrap_or(1);
+        self.write(
+            call,
+            Role::Admin,
+            "RetryTask",
+            &(task, expected_node_version, attempts, hint),
+            |db, schedule, now| {
+                if attempts == 0 || hint.is_some_and(|s| s.trim().is_empty()) {
+                    return Err(Rejection::InvalidFailure.into());
+                }
+                let expired = leases::expire(db, call.project, now)?;
+                let schedule = schedule.ok_or(Rejection::MissingTask)?;
+                let node = schedule.node(task).ok_or(Rejection::MissingTask)?;
+                let expired_to_failed = expired
+                    .iter()
+                    .any(|u| u.id == task && u.status == Status::Failed);
+                if node.status != Status::Failed && !expired_to_failed {
+                    return Err(Rejection::StaleFailure.into());
+                }
+                let version: u64 = db.query_row(
+                    "SELECT node_version FROM tasks WHERE project_id=?1 AND task_id=?2",
+                    [call.project, task],
+                    |r| r.get(0),
+                )?;
+                if version != expected_node_version {
+                    return Err(Rejection::StaleFailure.into());
+                }
+                let next_version: u64 = db.query_row(
+                    "UPDATE tasks SET status='PENDING', node_version=node_version+1
+                     WHERE project_id=?1 AND task_id=?2 AND status='FAILED' AND node_version=?3
+                     RETURNING node_version",
+                    params![call.project, task, expected_node_version],
+                    |r| r.get(0),
+                )?;
+                db.execute(
+                    "INSERT INTO task_retry_overrides(project_id, task_id, retry_node_version, attempt_limit, hint)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(project_id, task_id) DO UPDATE SET
+                       retry_node_version=excluded.retry_node_version,
+                       attempt_limit=excluded.attempt_limit,
+                       hint=excluded.hint",
+                    params![call.project, task, next_version, attempts, hint],
+                )?;
+                metrics::enqueue(db, call.project, task)?;
+                let retried_id = task.to_owned();
+                let project = call.project.to_owned();
+                Ok((
+                    TaskRetried {
+                        task_id: retried_id.clone(),
+                        status: Status::Pending,
+                        node_version: next_version,
+                    },
+                    move |schedule: &mut Schedule| {
+                        for update in expired {
+                            update.publish(&project, schedule);
+                        }
+                        schedule.apply_retry(retried_id);
+                    },
+                ))
+            },
+        )
+    }
+
+    /// Edit a PENDING task in-place (name, payload, scope, or direct dependencies)
+    /// while preserving its ID and downstream dependents.
+    pub fn update_task(
+        &mut self,
+        call: Call<'_>,
+        task: &str,
+        update: &TaskUpdate,
+    ) -> Result<TaskUpdated> {
+        self.write(
+            call,
+            Role::Admin,
+            "UpdateTask",
+            &(task, update),
+            |db, schedule, _| {
+                if update.clear_name && update.name.is_some() {
+                    return Err(Rejection::InvalidName.into());
+                }
+                if update.name.is_none()
+                    && !update.clear_name
+                    && update.payload.is_none()
+                    && update.scope.is_none()
+                    && update.depends_on.is_none()
+                {
+                    return Err(Rejection::InvalidPayload.into());
+                }
+                let schedule = schedule.ok_or(Rejection::MissingTask)?;
+                let node = schedule.node(task).ok_or(Rejection::MissingTask)?;
+                if node.status != Status::Pending {
+                    return Err(Rejection::NotPending.into());
+                }
+                let version: u64 = db.query_row(
+                    "SELECT node_version FROM tasks WHERE project_id=?1 AND task_id=?2",
+                    [call.project, task],
+                    |r| r.get(0),
+                )?;
+                if version != update.expected_node_version {
+                    return Err(Rejection::StaleNode.into());
+                }
+                if let Some(payload) = &update.payload
+                    && !crate::json::valid(payload)
+                {
+                    return Err(Rejection::InvalidPayload.into());
+                }
+                if let Some(scope) = &update.scope {
+                    check_scope(db, call.project, scope)?;
+                }
+                if let Some(name) = &update.name
+                    && (name.trim().is_empty()
+                        || name.chars().count() > 120
+                        || name.chars().any(char::is_control))
+                {
+                    return Err(Rejection::InvalidName.into());
+                }
+                if let Some(deps) = &update.depends_on {
+                    let mut seen = HashSet::new();
+                    for id in deps {
+                        if !seen.insert(id) {
+                            return Err(Rejection::DuplicatePrerequisite(id.clone()).into());
+                        }
+                        if schedule.node(id).is_none() {
+                            return Err(Rejection::MissingPrerequisite(id.clone()).into());
+                        }
+                    }
+                    if schedule.creates_cycle(task, deps) {
+                        return Err(Rejection::Cycle.into());
+                    }
+                }
+                if let Some(payload) = &update.payload {
+                    db.execute(
+                        "UPDATE tasks SET payload=?3 WHERE project_id=?1 AND task_id=?2",
+                        params![call.project, task, payload],
+                    )?;
+                }
+                if let Some(scope) = &update.scope {
+                    db.execute(
+                        "UPDATE tasks SET scope=?3 WHERE project_id=?1 AND task_id=?2",
+                        params![call.project, task, serde_json::to_vec(scope)?],
+                    )?;
+                }
+                if update.clear_name {
+                    db.execute(
+                        "DELETE FROM task_names WHERE project_id=?1 AND task_id=?2",
+                        [call.project, task],
+                    )?;
+                } else if let Some(name) = &update.name {
+                    db.execute(
+                        "INSERT INTO task_names(project_id, task_id, name) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(project_id, task_id) DO UPDATE SET name=excluded.name",
+                        [call.project, task, name.as_str()],
+                    )?;
+                }
+                if let Some(deps) = &update.depends_on {
+                    let was_ready = node.remaining == 0;
+                    let now_ready = deps
+                        .iter()
+                        .all(|d| schedule.node(d).is_some_and(|n| n.status == Status::Done));
+                    db.execute(
+                        "DELETE FROM dependencies WHERE project_id=?1 AND task_id=?2
+                         AND depends_on IN (
+                             SELECT task_id FROM tasks
+                             WHERE project_id=?1 AND status NOT IN ('DELETED','REPLACED')
+                         )",
+                        [call.project, task],
+                    )?;
+                    for dep in deps {
+                        connect(db, call.project, dep, task)?;
+                    }
+                    if was_ready && !now_ready {
+                        metrics::dequeue(db, call.project, task)?;
+                    } else if !was_ready && now_ready {
+                        metrics::enqueue(db, call.project, task)?;
+                    }
+                }
+                let next_version: u64 = db.query_row(
+                    "UPDATE tasks SET node_version=node_version+1
+                     WHERE project_id=?1 AND task_id=?2 AND status='PENDING'
+                     RETURNING node_version",
+                    [call.project, task],
+                    |r| r.get(0),
+                )?;
+                bump_graph(db, call.project)?;
+                let graph_version: u64 = db.query_row(
+                    "SELECT graph_version FROM projects WHERE project_id=?1",
+                    [call.project],
+                    |r| r.get(0),
+                )?;
+                let updated_id = task.to_owned();
+                let new_deps = update.depends_on.clone();
+                Ok((
+                    TaskUpdated {
+                        task_id: updated_id.clone(),
+                        status: Status::Pending,
+                        node_version: next_version,
+                        graph_version,
+                    },
+                    move |schedule: &mut Schedule| {
+                        if let Some(deps) = new_deps {
+                            schedule.apply_update_deps(&updated_id, &deps);
+                        }
+                    },
+                ))
+            },
+        )
+    }
+
+    pub(crate) fn reject_update_task(
+        &mut self,
+        call: Call<'_>,
+        digest: [u8; 32],
+        reason: Rejection,
+    ) -> Result<TaskUpdated> {
+        self.write::<_, fn(&mut Schedule)>(call, Role::Admin, "UpdateTask", &digest, |_, _, _| {
+            Err(reason.into())
+        })
     }
 }
 

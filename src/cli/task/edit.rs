@@ -101,6 +101,60 @@ pub struct Cancel {
     pub(super) project: Project,
 }
 
+#[derive(Args)]
+pub struct Retry {
+    /// Failed task ID to retry in-place.
+    #[arg(value_name = "ID")]
+    task_id: String,
+    /// Reviewed node_version of the failed task.
+    #[arg(long)]
+    expected_node_version: u64,
+    /// Attempts allowed in the reopened retry cycle (default 1).
+    #[arg(long)]
+    extra_attempts: Option<u32>,
+    /// Optional non-blank guidance or answer to a Worker help_request.
+    #[arg(long)]
+    hint: Option<String>,
+    #[command(flatten)]
+    pub(super) project: Project,
+}
+
+#[derive(Args)]
+pub struct Update {
+    /// Pending task ID to update in-place.
+    #[arg(value_name = "ID")]
+    task_id: String,
+    /// Reviewed node_version of the pending task.
+    #[arg(long)]
+    expected_node_version: u64,
+    /// New short public name for the task.
+    #[arg(long, conflicts_with = "clear_name")]
+    name: Option<String>,
+    /// Clear the task's public name.
+    #[arg(long, conflicts_with = "name")]
+    clear_name: bool,
+    /// New inline JSON payload.
+    #[arg(long, allow_hyphen_values = true, conflicts_with = "payload_file")]
+    payload: Option<String>,
+    /// Path to new UTF-8 JSON payload (use - for stdin).
+    #[arg(long, value_name = "PATH", conflicts_with = "payload")]
+    payload_file: Option<PathBuf>,
+    /// Replace direct prerequisite task IDs (repeat per dependency).
+    #[arg(long, value_name = "ID", conflicts_with = "clear_depends_on")]
+    depends_on: Vec<String>,
+    /// Clear all direct prerequisite task IDs.
+    #[arg(long, conflicts_with = "depends_on")]
+    clear_depends_on: bool,
+    /// Replace artifact grants (repeat per JSON grant object).
+    #[arg(long = "grant", value_name = "JSON", conflicts_with = "clear_scope")]
+    grants: Vec<String>,
+    /// Clear all artifact grants.
+    #[arg(long, conflicts_with = "grants")]
+    clear_scope: bool,
+    #[command(flatten)]
+    pub(super) project: Project,
+}
+
 impl Cancel {
     pub async fn run(self) -> Result<()> {
         let s = self.project.open()?;
@@ -135,6 +189,126 @@ impl Cancel {
                     "{}  version {}  {}",
                     text(&reply.task_id),
                     reply.node_version,
+                    status.as_str_name()
+                )?;
+                Ok(())
+            },
+        )
+        .await
+    }
+}
+
+impl Retry {
+    pub async fn run(self) -> Result<()> {
+        let s = self.project.open()?;
+        let body = rpc::RetryTaskRequest {
+            project_id: s.project.clone(),
+            request_id: s.request_id.clone(),
+            task_id: self.task_id,
+            expected_node_version: self.expected_node_version,
+            extra_attempts: self.extra_attempts,
+            hint: self.hint,
+        };
+        s.invoke(
+            &body,
+            |mut client, request| async move { client.retry_task(request).await },
+            |out, reply, machine| {
+                ensure!(
+                    reply.task_id == body.task_id,
+                    "unexpected task in retry receipt"
+                );
+                let status = TaskState::try_from(reply.status)?;
+                ensure!(status == TaskState::Pending, "invalid retry receipt");
+                if machine {
+                    return json(
+                        out,
+                        json!({
+                            "task_id": reply.task_id,
+                            "status": status.as_str_name(),
+                            "node_version": reply.node_version,
+                        }),
+                    );
+                }
+                writeln!(
+                    out,
+                    "{}  version {}  {}",
+                    text(&reply.task_id),
+                    reply.node_version,
+                    status.as_str_name()
+                )?;
+                Ok(())
+            },
+        )
+        .await
+    }
+}
+
+impl Update {
+    pub async fn run(self) -> Result<()> {
+        let s = self.project.open()?;
+        let replace_scope = self.clear_scope || !self.grants.is_empty();
+        let scope = self
+            .grants
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let n = i + 1;
+                ensure!(
+                    value.trim_start().starts_with('{'),
+                    "--grant #{n} requires a JSON object"
+                );
+                serde_json::from_str::<Grant>(&value)
+                    .map(Into::into)
+                    .map_err(|e| anyhow!("invalid --grant #{n}  {}", text(&e.to_string())))
+            })
+            .collect::<Result<Vec<rpc::Grant>>>()?;
+        let payload = match (self.payload, self.payload_file) {
+            (Some(value), None) => Some(value.into_bytes()),
+            (None, Some(path)) => Some(crate::cli::request_file(&path, "payload")?),
+            (None, None) => None,
+            _ => bail!("supply at most one of --payload and --payload-file"),
+        };
+        let replace_depends_on = self.clear_depends_on || !self.depends_on.is_empty();
+        let body = rpc::UpdateTaskRequest {
+            project_id: s.project.clone(),
+            request_id: s.request_id.clone(),
+            task_id: self.task_id,
+            expected_node_version: self.expected_node_version,
+            name: self.name,
+            clear_name: self.clear_name,
+            payload,
+            replace_scope,
+            scope,
+            replace_depends_on,
+            depends_on: self.depends_on,
+        };
+        s.invoke(
+            &body,
+            |mut client, request| async move { client.update_task(request).await },
+            |out, reply, machine| {
+                ensure!(
+                    reply.task_id == body.task_id,
+                    "unexpected task in update receipt"
+                );
+                let status = TaskState::try_from(reply.status)?;
+                ensure!(status == TaskState::Pending, "invalid update receipt");
+                if machine {
+                    return json(
+                        out,
+                        json!({
+                            "task_id": reply.task_id,
+                            "status": status.as_str_name(),
+                            "node_version": reply.node_version,
+                            "graph_version": reply.graph_version,
+                        }),
+                    );
+                }
+                writeln!(
+                    out,
+                    "{}  version {}  graph {}  {}",
+                    text(&reply.task_id),
+                    reply.node_version,
+                    reply.graph_version,
                     status.as_str_name()
                 )?;
                 Ok(())

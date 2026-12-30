@@ -53,6 +53,7 @@ pub(super) fn decode(project: &str, task: rpc::Assignment) -> Result<Assignment>
             reason: f.reason,
             help_request: f.help_request,
         }),
+        retry_hint: task.retry_hint,
     })
 }
 

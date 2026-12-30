@@ -28,6 +28,10 @@ pub enum Command {
     Delete(edit::Delete),
     /// Cancel a running task (revokes its active lease and marks it FAILED without retry).
     Cancel(edit::Cancel),
+    /// Retry a failed task in-place while preserving its ID and downstream dependents.
+    Retry(edit::Retry),
+    /// Update a pending task's name, payload, scope or direct dependencies in-place.
+    Update(edit::Update),
     /// Inspect a task's payload, grants and direct prerequisites as a project administrator.
     Show {
         /// Task ID from the dashboard, status or task failures.
@@ -79,6 +83,8 @@ impl Command {
             Self::PatchRebuild(args) => args.project.json,
             Self::Delete(args) => args.project.json,
             Self::Cancel(args) => args.project.json,
+            Self::Retry(args) => args.project.json,
+            Self::Update(args) => args.project.json,
             Self::Result(args) => args.task.project.json,
             Self::Results(args) => args.project.json,
             Self::ReadAttachment(args) => args.project.json,
@@ -98,6 +104,8 @@ impl Command {
             Self::PatchRebuild(args) => args.run().await,
             Self::Delete(args) => args.run().await,
             Self::Cancel(args) => args.run().await,
+            Self::Retry(args) => args.run().await,
+            Self::Update(args) => args.run().await,
             Self::Result(args) => args.run().await,
             Self::Results(args) => args.run().await,
             Self::ReadAttachment(args) => args.run().await,

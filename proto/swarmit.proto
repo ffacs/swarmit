@@ -31,6 +31,10 @@ service MasterService {
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   // Administrator-only cancellation of a RUNNING task (ends its lease and marks it FAILED).
   rpc CancelTask(CancelTaskRequest) returns (CancelTaskResponse);
+  // Administrator-only in-place retry of a FAILED task, preserving its ID and downstream graph.
+  rpc RetryTask(RetryTaskRequest) returns (RetryTaskResponse);
+  // Administrator-only in-place edit of a PENDING task (name, payload, scope, depends_on).
+  rpc UpdateTask(UpdateTaskRequest) returns (UpdateTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
   // Advertise the per-message receive limit as a decimal byte count in
   // swarmit-response-bytes (defaults to 4 MiB). Each enrolled Slave must
@@ -387,6 +391,44 @@ message CancelTaskResponse {
   uint64 node_version = 3;
 }
 
+message RetryTaskRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+  uint64 expected_node_version = 4;
+  // Number of attempts allowed in the reopened cycle (defaults to 1).
+  optional uint32 extra_attempts = 5;
+  // Optional non-blank guidance or answer to a Worker help_request.
+  optional string hint = 6;
+}
+
+message RetryTaskResponse {
+  string task_id = 1;
+  TaskState status = 2;
+  uint64 node_version = 3;
+}
+
+message UpdateTaskRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+  uint64 expected_node_version = 4;
+  optional string name = 5;
+  bool clear_name = 6;
+  optional bytes payload = 7;
+  bool replace_scope = 8;
+  repeated Grant scope = 9;
+  bool replace_depends_on = 10;
+  repeated string depends_on = 11;
+}
+
+message UpdateTaskResponse {
+  string task_id = 1;
+  TaskState status = 2;
+  uint64 node_version = 3;
+  uint64 graph_version = 4;
+}
+
 message ListFailedTasksRequest {
   string project_id = 1;
   string request_id = 2;
@@ -468,6 +510,7 @@ message Assignment {
   optional string name = 14;
   uint32 attempt_no = 15;
   uint32 attempt_limit = 16;
+  optional string retry_hint = 17;
 }
 
 enum ArtifactKind {

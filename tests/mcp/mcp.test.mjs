@@ -242,7 +242,7 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
   const all = listTools({ readOnly: false });
   const ro = listTools({ readOnly: true });
   assert.equal(all.length, TOOL_DEFINITIONS.length);
-  assert.equal(all.length, 19);
+  assert.equal(all.length, 21);
   assert.equal(ro.length, 12);
   assert.deepEqual(
     ro.map((t) => t.name),
@@ -329,7 +329,7 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
 
     // 2. List tools
     const listed = await client.request(4, "tools/list");
-    assert.equal(listed.result.tools.length, 19);
+    assert.equal(listed.result.tools.length, 21);
 
     // 3. Status & metrics
     const statusRes = await client.request(5, "tools/call", {
@@ -570,6 +570,46 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     );
     assert.deepEqual(cancelOut.argv.slice(0, 4), ["task", "cancel", "--reason", "no longer needed"]);
     assert.deepEqual(cancelOut.argv.slice(-2), ["--", "run-1"]);
+
+    const retryOut = JSON.parse(
+      (await client.request("15c", "tools/call", {
+        name: "swarmit_task_retry",
+        arguments: {
+          task_id: "fail-1",
+          expected_node_version: 4,
+          extra_attempts: 2,
+          hint: "Use staging bucket",
+        },
+      })).result.content[0].text,
+    );
+    assert.deepEqual(retryOut.argv.slice(0, 8), [
+      "task",
+      "retry",
+      "--expected-node-version",
+      "4",
+      "--extra-attempts",
+      "2",
+      "--hint",
+      "Use staging bucket",
+    ]);
+    assert.deepEqual(retryOut.argv.slice(-2), ["--", "fail-1"]);
+
+    const updateOut = JSON.parse(
+      (await client.request("15d", "tools/call", {
+        name: "swarmit_task_update",
+        arguments: {
+          task_id: "pend-1",
+          expected_node_version: 2,
+          name: "New Name",
+          payload_json: '{"big":9007199254740993}',
+          depends_on: [],
+        },
+      })).result.content[0].text,
+    );
+    assert.ok(updateOut.argv.includes("update"));
+    assert.ok(updateOut.argv.includes("--clear-depends-on"));
+    assert.equal(updateOut.stdin_raw, '{"big":9007199254740993}');
+    assert.deepEqual(updateOut.argv.slice(-2), ["--", "pend-1"]);
 
     // 10. task_download confined inside --download-root
     const dlOk = JSON.parse(

@@ -246,6 +246,20 @@ impl MasterService for Master {
         Master::cancel_task(self, request).await
     }
 
+    async fn retry_task(
+        &self,
+        request: Request<rpc::RetryTaskRequest>,
+    ) -> Result<Response<rpc::RetryTaskResponse>, Status> {
+        Master::retry_task(self, request).await
+    }
+
+    async fn update_task(
+        &self,
+        request: Request<rpc::UpdateTaskRequest>,
+    ) -> Result<Response<rpc::UpdateTaskResponse>, Status> {
+        Master::update_task(self, request).await
+    }
+
     async fn list_failed_tasks(
         &self,
         request: Request<rpc::ListFailedTasksRequest>,

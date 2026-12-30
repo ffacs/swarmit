@@ -39,6 +39,8 @@ fn contract_has_every_operation_and_only_four_streams_with_no_caller_claims() {
         "RebuildTasks",
         "DeleteTask",
         "CancelTask",
+        "RetryTask",
+        "UpdateTask",
         "ListFailedTasks",
         "WaitForTask",
         "ClaimTask",
@@ -48,12 +50,6 @@ fn contract_has_every_operation_and_only_four_streams_with_no_caller_claims() {
         "DownloadAttachment",
     ];
     assert_eq!(service.method.len(), names.len());
-    assert!(
-        !file
-            .message_type
-            .iter()
-            .any(|m| matches!(m.name(), "RetryTaskRequest" | "RetryTaskResponse"))
-    );
     for (name, removed) in [
         ("GetProjectStatusRequest", &[3][..]),
         ("GetProjectStatusResponse", &[6][..]),

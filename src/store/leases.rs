@@ -40,6 +40,7 @@ pub struct Assignment<Data = Vec<u8>> {
     pub input_attachments: BTreeMap<String, Vec<Attachment>>,
     pub scope: Vec<Grant>,
     pub last_failure: Option<Failure>,
+    pub retry_hint: Option<String>,
 }
 
 // A dispatch needs the wire size of each JSON value, whereas a claim
@@ -415,10 +416,18 @@ impl Store {
         if !input_attachments.is_empty() && !storage_ready {
             return Err(Error::StorageUnavailable);
         }
+        let retry_hint: Option<String> = db
+            .prepare_cached(
+                "SELECT hint FROM task_retry_overrides WHERE project_id=?1 AND task_id=?2",
+            )?
+            .query_row([call.project, &binding.task_id], |r| r.get(0))
+            .optional()?
+            .flatten();
         Ok(Assignment {
             snapshot_id,
             artifacts,
             last_failure: failures::last_failure(db, call.project, &binding.task_id)?,
+            retry_hint,
             inputs: delivery::current_inputs(db, call.project, &binding.task_id, budget)?,
             input_attachments,
             binding,
@@ -505,19 +514,30 @@ fn start_attempt(
         |r| r.get(0),
     )?;
     // Carry the original limit across automatic retries, even after a
-    // policy change. A legacy PENDING task may have a terminal attempt
-    // from before an administrator reopened it.
-    let (used, limit) = db
+    // policy change. When an administrator reopened a failed task via
+    // RetryTask, start a fresh attempt cycle with the requested budget.
+    let retry_override: Option<u32> = db
         .query_row(
-            "SELECT attempt_no, attempt_limit FROM (
-                SELECT attempt_no, attempt_limit, help_request FROM attempts
-                WHERE project_id=?1 AND task_id=?2 ORDER BY node_version DESC LIMIT 1
-             ) WHERE attempt_no < attempt_limit AND help_request IS NULL",
-            [call.project, task],
-            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
+            "SELECT attempt_limit FROM task_retry_overrides
+             WHERE project_id=?1 AND task_id=?2 AND retry_node_version=?3",
+            params![call.project, task, version.saturating_sub(1)],
+            |r| r.get(0),
         )
-        .optional()?
-        .unwrap_or((0, policy.max_attempts));
+        .optional()?;
+    let (used, limit) = match retry_override {
+        Some(limit) => (0, limit),
+        None => db
+            .query_row(
+                "SELECT attempt_no, attempt_limit FROM (
+                    SELECT attempt_no, attempt_limit, help_request FROM attempts
+                    WHERE project_id=?1 AND task_id=?2 ORDER BY node_version DESC LIMIT 1
+                 ) WHERE attempt_no < attempt_limit AND help_request IS NULL",
+                [call.project, task],
+                |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, policy.max_attempts)),
+    };
     db.execute(
         "INSERT INTO attempts(project_id,task_id,lease_id,holder,node_version,expires_at,attempt_limit,attempt_no)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",

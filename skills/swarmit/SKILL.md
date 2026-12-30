@@ -29,6 +29,8 @@ You are the user's upstream agent coordinating work through Swarmit. Workers are
 | Patch & atomically rebuild subgraph | `swarmit_task_patch_rebuild` | `swarmit task patch-rebuild <id> --file - --json` |
 | Atomically rebuild full snapshot | `swarmit_task_rebuild` | `swarmit task rebuild --file - --json` |
 | Cancel a running task | `swarmit_task_cancel` | `swarmit task cancel <id> [--reason <text>] --json` |
+| Retry failed task in-place | `swarmit_task_retry` | `swarmit task retry <id> --expected-node-version <n> [--extra-attempts <n>] [--hint <text>] --json` |
+| Edit pending task in-place | `swarmit_task_update` | `swarmit task update <id> --expected-node-version <n> [...] --json` |
 | Delete one leaf task | `swarmit_task_delete` | `swarmit task delete <id> --json` |
 | Read completed outputs | `swarmit_task_result` | `swarmit task result <id> [--max-output-bytes <n>] --json` |
 | Read multiple task results | `swarmit_task_results` | `swarmit task results <id>... [--max-output-bytes <n>] --json` |
