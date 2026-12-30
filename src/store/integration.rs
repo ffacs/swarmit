@@ -17,7 +17,10 @@ pub struct ArtifactChange {
 }
 
 pub(super) enum Integration {
-    Published(String),
+    Published {
+        snapshot: String,
+        changes: Vec<ArtifactChange>,
+    },
     Conflict(String),
 }
 
@@ -51,26 +54,39 @@ pub(super) fn validate_changes<'a>(
 
 pub(super) fn integrate(
     db: &Connection,
+    shared: Option<&Shared>,
     project: &str,
     binding: &Binding,
     pins: &[PinnedArtifact],
     extras: &DeliveryExtras,
 ) -> Result<Integration> {
     if extras.artifacts.is_empty() {
-        return Ok(Integration::Published(artifacts::head(db, project)?));
+        return Ok(Integration::Published {
+            snapshot: artifacts::head(db, project)?,
+            changes: Vec::new(),
+        });
     }
-    let (_, matched) = validate_changes(db, project, binding, pins, extras)?;
+    let (scope, matched) = validate_changes(db, project, binding, pins, extras)?;
     // Only a real race on a valid write consumes a retry. Reject invalid
     // metadata or claims of authority without ending the live lease.
     let mut current =
         db.prepare_cached("SELECT revision FROM artifacts WHERE project_id=?1 AND artifact_id=?2")?;
     let mut conflict = None;
-    let mut updates = Vec::new();
-    for (change, pin) in extras.artifacts.iter().zip(matched) {
+    let mut pending_merges: Vec<(usize, &PinnedArtifact, String)> = Vec::new();
+    let mut updates = Vec::with_capacity(extras.artifacts.len());
+    let mut published = extras.artifacts.clone();
+    for (idx, (change, pin)) in extras.artifacts.iter().zip(matched).enumerate() {
         let revision: Option<String> = current.query_row([project, &change.id], |r| r.get(0))?;
         let stale = revision != change.base_revision;
         if stale {
-            conflict.get_or_insert(&change.id);
+            if pin.kind == ArtifactKind::Git
+                && shared.is_some()
+                && let Some(head_rev) = revision
+            {
+                pending_merges.push((idx, pin, head_rev));
+            } else {
+                conflict.get_or_insert(&change.id);
+            }
         }
         if pin.kind == ArtifactKind::File {
             // A competing writer may have just established a new mapping.
@@ -94,6 +110,25 @@ pub(super) fn integrate(
             "Artifact write conflict for {id}"
         )));
     }
+    if let Some(shared) = shared {
+        let cancel = CancellationToken::new();
+        for (idx, pin, head_rev) in pending_merges {
+            let change = &extras.artifacts[idx];
+            match shared.merge_git_change(project, pin, &scope, change, &head_rev, &cancel)? {
+                crate::artifact::GitMerge::Merged(merged_rev) => {
+                    updates[idx].revision = Some(merged_rev.clone());
+                    published[idx].base_revision = Some(head_rev);
+                    published[idx].result_revision = merged_rev;
+                }
+                crate::artifact::GitMerge::Conflict => {
+                    return Ok(Integration::Conflict(format!(
+                        "Artifact write conflict for {}",
+                        change.id
+                    )));
+                }
+            }
+        }
+    }
     // Update only the changed entries. A read-only dependency may have
     // advanced since this attempt was assigned. Its original pin is retained.
     for item in &updates {
@@ -102,9 +137,10 @@ pub(super) fn integrate(
             params![project, item.id, item.revision, item.uri],
         )?;
     }
-    Ok(Integration::Published(artifacts::advance(
-        db, project, &updates,
-    )?))
+    Ok(Integration::Published {
+        snapshot: artifacts::advance(db, project, &updates)?,
+        changes: published,
+    })
 }
 
 fn validate(pin: &PinnedArtifact, change: &ArtifactChange, scope: &[Grant]) -> Result<()> {

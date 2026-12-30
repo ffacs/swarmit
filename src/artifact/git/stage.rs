@@ -260,7 +260,7 @@ fn split(path: &str) -> (&str, &str) {
 /// Update only trees along ancestor paths of `paths`, reusing unchanged
 /// subtrees directly from `base` and recording only newly written tree
 /// object prefixes for `sync_dir`.
-fn write_tree_incremental(
+pub(super) fn write_tree_incremental(
     repo: &Repository,
     base: &git2::Tree<'_>,
     files: &Manifest,

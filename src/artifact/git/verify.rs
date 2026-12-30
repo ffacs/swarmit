@@ -56,6 +56,35 @@ pub(super) fn diff_trees(
     artifact_id: &str,
     cancel: &CancellationToken,
 ) -> Result<BTreeMap<String, Option<Entry>>> {
+    diff_trees_inner(repo, base, after, Some((scope, artifact_id)), cancel)
+}
+
+/// Unscoped lockstep diff of `base` and `after` commits, used when comparing
+/// an already-integrated head against a worker's base during auto-merge.
+pub(super) fn diff_trees_unscoped(
+    repo: &Repository,
+    base: Option<Oid>,
+    after: Oid,
+    cancel: &CancellationToken,
+) -> Result<BTreeMap<String, Option<Entry>>> {
+    diff_trees_inner(repo, base, after, None, cancel)
+}
+
+fn diff_trees_inner(
+    repo: &Repository,
+    base: Option<Oid>,
+    after: Oid,
+    scope: Option<(&[Grant], &str)>,
+    cancel: &CancellationToken,
+) -> Result<BTreeMap<String, Option<Entry>>> {
+    let check_write = |path: &str| -> Result<()> {
+        if let Some((grants, artifact_id)) = scope
+            && !allows(grants, artifact_id, Access::Write, Some(path))
+        {
+            return Err(Error::InvalidScope);
+        }
+        Ok(())
+    };
     let before_root = base
         .map(|oid| repo.find_commit(oid).map(|c| c.tree_id()))
         .transpose()?;
@@ -95,16 +124,12 @@ pub(super) fn diff_trees(
                 (Some(o), Some(n)) if o.mode == 0o040000 => {
                     // Directory replaced by a file.
                     pending.push((format!("{path}/"), Some(o.oid), None));
-                    if !allows(scope, artifact_id, Access::Write, Some(&path)) {
-                        return Err(Error::InvalidScope);
-                    }
+                    check_write(&path)?;
                     changed.insert(path, Some(n));
                 }
                 (Some(_), Some(n)) if n.mode == 0o040000 => {
                     // File replaced by a directory.
-                    if !allows(scope, artifact_id, Access::Write, Some(&path)) {
-                        return Err(Error::InvalidScope);
-                    }
+                    check_write(&path)?;
                     changed.insert(path.clone(), None);
                     pending.push((format!("{path}/"), None, Some(n.oid)));
                 }
@@ -115,15 +140,11 @@ pub(super) fn diff_trees(
                     pending.push((format!("{path}/"), Some(o.oid), None));
                 }
                 (_, Some(n)) => {
-                    if !allows(scope, artifact_id, Access::Write, Some(&path)) {
-                        return Err(Error::InvalidScope);
-                    }
+                    check_write(&path)?;
                     changed.insert(path, Some(n));
                 }
                 (Some(_), None) => {
-                    if !allows(scope, artifact_id, Access::Write, Some(&path)) {
-                        return Err(Error::InvalidScope);
-                    }
+                    check_write(&path)?;
                     changed.insert(path, None);
                 }
                 (None, None) => unreachable!(),

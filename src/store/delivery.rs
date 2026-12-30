@@ -62,6 +62,7 @@ struct Submission<'a> {
     binding: &'a Binding,
     outcome: &'a Outcome,
     extras: &'a DeliveryExtras,
+    shared: Option<&'a Shared>,
     files: Result<()>,
     revisions: Result<()>,
 }
@@ -134,12 +135,14 @@ impl Store {
         } else {
             Ok(())
         };
+        let shared = self.shared.clone();
         self.record_delivery(
             call,
             Submission {
                 binding,
                 outcome,
                 extras,
+                shared: shared.as_deref(),
                 files,
                 revisions,
             },
@@ -157,12 +160,14 @@ impl Store {
         extras: &DeliveryExtras,
         check: impl FnOnce(&Delivered) -> Result<()>,
     ) -> Result<Delivered> {
+        let shared = self.shared.clone();
         self.record_delivery(
             call,
             Submission {
                 binding,
                 outcome: &Outcome::Split { tasks },
                 extras,
+                shared: shared.as_deref(),
                 files: Ok(()),
                 revisions: Ok(()),
             },
@@ -249,6 +254,7 @@ fn stage(
         binding,
         outcome,
         extras,
+        shared,
         files,
         revisions,
     } = submission;
@@ -263,6 +269,7 @@ fn stage(
     let delivery_id = uuid::Uuid::new_v4().to_string();
     let mut replacements = BTreeMap::new();
     let mut integrated_revision = None;
+    let mut published_changes = Vec::new();
     let (outputs, publication) = match outcome {
         Outcome::Success { outputs } => {
             if !crate::json::valid(outputs) {
@@ -271,12 +278,12 @@ fn stage(
             attachments::check_selection(db, call, binding, &extras.attachment_ids)?;
             files?;
             revisions?;
-            match integration::integrate(db, project, binding, &pins, extras)? {
+            match integration::integrate(db, shared, project, binding, &pins, extras)? {
                 integration::Integration::Conflict(reason) => {
                     let update = failures::report(db, project, binding, now, &reason, None)?;
                     (None, Publication::Release(update))
                 }
-                integration::Integration::Published(snapshot) => {
+                integration::Integration::Published { snapshot, changes } => {
                     db.execute(
                         "UPDATE attempts SET ended_at=?3, outcome='SUCCESS'
                          WHERE project_id=?1 AND lease_id=?2",
@@ -298,6 +305,7 @@ fn stage(
                     }
                     split::finish_branch(db, project, &binding.task_id)?;
                     integrated_revision = Some(snapshot);
+                    published_changes = changes;
                     (Some(outputs), Publication::Success)
                 }
             }
@@ -337,7 +345,7 @@ fn stage(
         |r| r.get(0),
     )?;
     if let Some(snapshot) = &integrated_revision {
-        integration::record(db, project, &delivery_id, snapshot, &extras.artifacts)?;
+        integration::record(db, project, &delivery_id, snapshot, &published_changes)?;
         attachments::bind(db, project, &delivery_id, &extras.attachment_ids)?;
     }
     Ok((

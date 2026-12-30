@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/git.rs"]
+mod git;
 
 use std::{fs, io::Write};
 
@@ -286,4 +288,372 @@ fn an_empty_mount_point_does_not_turn_an_outage_into_a_rejection() {
     let job = check(&mut s, call, &a, &extras);
     let ok = job.verify(&CancellationToken::new());
     assert_eq!(s.commit_delivery(call, ok).unwrap().status, Status::Done);
+}
+
+#[test]
+fn disjoint_parallel_git_writes_auto_merge_cleanly() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = git::init(src_dir.path(), git2::ObjectFormat::Sha1);
+    let mut backend_tree = src.treebuilder(None).unwrap();
+    backend_tree
+        .insert("api.rs", src.blob(b"pub fn v1() {}\n").unwrap(), 0o100644)
+        .unwrap();
+    let mut frontend_tree = src.treebuilder(None).unwrap();
+    frontend_tree
+        .insert("app.js", src.blob(b"console.log(1);\n").unwrap(), 0o100644)
+        .unwrap();
+    let mut root_tree = src.treebuilder(None).unwrap();
+    root_tree
+        .insert("backend", backend_tree.write().unwrap(), 0o040000)
+        .unwrap();
+    root_tree
+        .insert("frontend", frontend_tree.write().unwrap(), 0o040000)
+        .unwrap();
+    let base_commit = git::commit(&src, root_tree.write().unwrap());
+
+    let shared_dir = tempfile::tempdir().unwrap();
+    let shared = Shared::open(shared_dir.path()).unwrap();
+    let cancel = CancellationToken::new();
+    let repo_seed = shared
+        .import_git(
+            "survey",
+            "repo",
+            Some((src_dir.path(), &base_commit.to_string())),
+            &cancel,
+        )
+        .unwrap();
+    let clock = Clock::default();
+    let db_file2 = tempfile::NamedTempFile::new().unwrap();
+    let mut s = clock.open(&db_file2);
+    s.configure_project("survey", std::slice::from_ref(&repo_seed))
+        .unwrap();
+    s.enable_shared(shared.clone()).unwrap();
+
+    let scope_a = vec![
+        Grant {
+            id: "repo".into(),
+            access: Access::Read,
+            paths: vec!["backend".into()],
+        },
+        Grant {
+            id: "repo".into(),
+            access: Access::Write,
+            paths: vec!["backend".into()],
+        },
+    ];
+    let scope_b = vec![
+        Grant {
+            id: "repo".into(),
+            access: Access::Read,
+            paths: vec!["frontend".into()],
+        },
+        Grant {
+            id: "repo".into(),
+            access: Access::Write,
+            paths: vec!["frontend".into()],
+        },
+    ];
+    let t_a = s
+        .add_task(
+            admin("add-a"),
+            &NewTask {
+                payload: b"\"backend\"".to_vec(),
+                depends_on: vec![],
+                scope: scope_a.clone(),
+            },
+        )
+        .unwrap()
+        .task_id;
+    let t_b = s
+        .add_task(
+            admin("add-b"),
+            &NewTask {
+                payload: b"\"frontend\"".to_vec(),
+                depends_on: vec![],
+                scope: scope_b.clone(),
+            },
+        )
+        .unwrap()
+        .task_id;
+    let t_c = s
+        .add_task(
+            admin("add-c"),
+            &NewTask {
+                payload: b"\"verify\"".to_vec(),
+                depends_on: vec![t_a.clone(), t_b.clone()],
+                scope: vec![Grant {
+                    id: "repo".into(),
+                    access: Access::Read,
+                    paths: vec![],
+                }],
+            },
+        )
+        .unwrap()
+        .task_id;
+
+    let a = claim(&mut s, "worker-a", "claim-a");
+    let b = claim(&mut s, "worker-b", "claim-b");
+    assert_eq!(a.artifacts[0].base_revision, b.artifacts[0].base_revision);
+
+    let scratch = tempfile::tempdir().unwrap();
+    let ws_a = shared
+        .checkout_git("survey", &a.artifacts[0], &scope_a, scratch.path(), &cancel)
+        .unwrap();
+    fs::write(ws_a.path().join("backend/api.rs"), b"pub fn v2() {}\n").unwrap();
+    let change_a = shared
+        .stage_git("survey", &a.artifacts[0], &scope_a, ws_a.path(), &cancel)
+        .unwrap()
+        .unwrap();
+
+    let ws_b = shared
+        .checkout_git("survey", &b.artifacts[0], &scope_b, scratch.path(), &cancel)
+        .unwrap();
+    fs::write(ws_b.path().join("frontend/app.js"), b"console.log(2);\n").unwrap();
+    fs::write(
+        ws_b.path().join("frontend/new.js"),
+        b"export const x = 1;\n",
+    )
+    .unwrap();
+    let change_b = shared
+        .stage_git("survey", &b.artifacts[0], &scope_b, ws_b.path(), &cancel)
+        .unwrap()
+        .unwrap();
+
+    let extras_a = DeliveryExtras {
+        snapshot_id: Some(a.snapshot_id.clone()),
+        artifacts: vec![change_a.clone()],
+        ..Default::default()
+    };
+    let extras_b = DeliveryExtras {
+        snapshot_id: Some(b.snapshot_id.clone()),
+        artifacts: vec![change_b.clone()],
+        ..Default::default()
+    };
+
+    let call_a = slave("worker-a", "deliver-a");
+    let call_b = slave("worker-b", "deliver-b");
+    let job_a = check(&mut s, call_a, &a, &extras_a).verify(&cancel);
+    let job_b = check(&mut s, call_b, &b, &extras_b).verify(&cancel);
+
+    let del_a = s.commit_delivery(call_a, job_a).unwrap();
+    assert_eq!(del_a.status, Status::Done);
+
+    // Worker B had the same base revision as Worker A, but modified disjoint paths.
+    // Auto-merge should commit cleanly as DONE without wasting a retry.
+    let del_b = s.commit_delivery(call_b, job_b).unwrap();
+    assert_eq!(del_b.status, Status::Done);
+    assert!(del_b.integrated_revision.is_some());
+
+    // Replaying Worker B's original delivery request returns the exact same receipt.
+    assert!(matches!(
+        s.begin_delivery(call_b, b.binding.clone(), result(), extras_b.clone()),
+        Ok(DeliveryPreflight::Complete(replay)) if replay == del_b
+    ));
+
+    // Task B's published artifact points to the merged commit (not B's pre-merge commit)
+    // and records Worker A's commit as its integrated base_revision.
+    let res_b = s.get_task_result(admin("res-b"), &t_b).unwrap();
+    assert_eq!(res_b.artifacts.len(), 1);
+    assert_eq!(
+        res_b.artifacts[0].base_revision.as_deref(),
+        Some(change_a.result_revision.as_str())
+    );
+    assert_ne!(res_b.artifacts[0].result_revision, change_b.result_revision);
+    assert_eq!(
+        res_b.artifacts[0].paths,
+        vec!["frontend/app.js", "frontend/new.js"]
+    );
+
+    // Downstream task C sees BOTH Workers' edits in the merged commit!
+    let c = claim(&mut s, "worker-c", "claim-c");
+    assert_eq!(c.binding.task_id, t_c);
+    assert_eq!(
+        c.artifacts[0].base_revision.as_deref(),
+        Some(res_b.artifacts[0].result_revision.as_str())
+    );
+    let ws_c = shared
+        .checkout_git("survey", &c.artifacts[0], &c.scope, scratch.path(), &cancel)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(ws_c.path().join("backend/api.rs")).unwrap(),
+        "pub fn v2() {}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_c.path().join("frontend/app.js")).unwrap(),
+        "console.log(2);\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_c.path().join("frontend/new.js")).unwrap(),
+        "export const x = 1;\n"
+    );
+
+    // Recovery after restart verifies the retained 2-parent merge commit cleanly.
+    drop(s);
+    let mut projects = std::collections::BTreeMap::new();
+    projects.insert("survey".into(), vec![repo_seed]);
+    let _recovered = Store::open_shared(
+        &db_file2,
+        LeasePolicy::default(),
+        &projects,
+        shared,
+        &cancel,
+    )
+    .unwrap();
+}
+
+#[test]
+fn overlapping_and_structural_parallel_git_writes_still_conflict() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = git::init(src_dir.path(), git2::ObjectFormat::Sha1);
+    let base_commit = git::one_file(&src, "shared.txt", b"v0\n", 0o100644);
+
+    let shared_dir = tempfile::tempdir().unwrap();
+    let shared = Shared::open(shared_dir.path()).unwrap();
+    let cancel = CancellationToken::new();
+    let repo_seed = shared
+        .import_git(
+            "survey",
+            "repo",
+            Some((src_dir.path(), &base_commit.to_string())),
+            &cancel,
+        )
+        .unwrap();
+
+    let clock = Clock::default();
+    let mut s = clock.open(":memory:");
+    s.configure_project("survey", &[repo_seed]).unwrap();
+    s.enable_shared(shared.clone()).unwrap();
+
+    let full_scope = vec![
+        Grant {
+            id: "repo".into(),
+            access: Access::Read,
+            paths: vec![],
+        },
+        Grant {
+            id: "repo".into(),
+            access: Access::Write,
+            paths: vec![],
+        },
+    ];
+    for id in ["t1", "t2", "t3", "t4"] {
+        s.add_task(
+            admin(id),
+            &NewTask {
+                payload: b"null".to_vec(),
+                depends_on: vec![],
+                scope: full_scope.clone(),
+            },
+        )
+        .unwrap();
+    }
+
+    // 1. Overlapping same-file edit must conflict and retry.
+    let a = claim(&mut s, "w1", "c1");
+    let b = claim(&mut s, "w2", "c2");
+    let scratch = tempfile::tempdir().unwrap();
+    let ws_a = shared
+        .checkout_git(
+            "survey",
+            &a.artifacts[0],
+            &full_scope,
+            scratch.path(),
+            &cancel,
+        )
+        .unwrap();
+    fs::write(ws_a.path().join("shared.txt"), b"v1-a\n").unwrap();
+    let change_a = shared
+        .stage_git("survey", &a.artifacts[0], &full_scope, ws_a.path(), &cancel)
+        .unwrap()
+        .unwrap();
+    let ws_b = shared
+        .checkout_git(
+            "survey",
+            &b.artifacts[0],
+            &full_scope,
+            scratch.path(),
+            &cancel,
+        )
+        .unwrap();
+    fs::write(ws_b.path().join("shared.txt"), b"v1-b\n").unwrap();
+    let change_b = shared
+        .stage_git("survey", &b.artifacts[0], &full_scope, ws_b.path(), &cancel)
+        .unwrap()
+        .unwrap();
+
+    let extras_a = DeliveryExtras {
+        snapshot_id: Some(a.snapshot_id.clone()),
+        artifacts: vec![change_a],
+        ..Default::default()
+    };
+    let extras_b = DeliveryExtras {
+        snapshot_id: Some(b.snapshot_id.clone()),
+        artifacts: vec![change_b],
+        ..Default::default()
+    };
+    let call_a = slave("w1", "d1");
+    let call_b = slave("w2", "d2");
+    let job_a = check(&mut s, call_a, &a, &extras_a).verify(&cancel);
+    let job_b = check(&mut s, call_b, &b, &extras_b).verify(&cancel);
+    assert_eq!(
+        s.commit_delivery(call_a, job_a).unwrap().status,
+        Status::Done
+    );
+    let conflict = s.commit_delivery(call_b, job_b).unwrap();
+    assert_eq!(conflict.status, Status::Pending);
+    assert_eq!(conflict.integrated_revision, None);
+
+    // 2. File-vs-directory collision (`foo` file vs `foo/bar` file) must conflict.
+    let c = claim(&mut s, "w3", "c3");
+    let d = claim(&mut s, "w4", "c4");
+    let ws_c = shared
+        .checkout_git(
+            "survey",
+            &c.artifacts[0],
+            &full_scope,
+            scratch.path(),
+            &cancel,
+        )
+        .unwrap();
+    fs::write(ws_c.path().join("foo"), b"file\n").unwrap();
+    let change_c = shared
+        .stage_git("survey", &c.artifacts[0], &full_scope, ws_c.path(), &cancel)
+        .unwrap()
+        .unwrap();
+    let ws_d = shared
+        .checkout_git(
+            "survey",
+            &d.artifacts[0],
+            &full_scope,
+            scratch.path(),
+            &cancel,
+        )
+        .unwrap();
+    fs::create_dir(ws_d.path().join("foo")).unwrap();
+    fs::write(ws_d.path().join("foo/bar"), b"nested\n").unwrap();
+    let change_d = shared
+        .stage_git("survey", &d.artifacts[0], &full_scope, ws_d.path(), &cancel)
+        .unwrap()
+        .unwrap();
+    let extras_c = DeliveryExtras {
+        snapshot_id: Some(c.snapshot_id.clone()),
+        artifacts: vec![change_c],
+        ..Default::default()
+    };
+    let extras_d = DeliveryExtras {
+        snapshot_id: Some(d.snapshot_id.clone()),
+        artifacts: vec![change_d],
+        ..Default::default()
+    };
+    let call_c = slave("w3", "d3");
+    let call_d = slave("w4", "d4");
+    let job_c = check(&mut s, call_c, &c, &extras_c).verify(&cancel);
+    let job_d = check(&mut s, call_d, &d, &extras_d).verify(&cancel);
+    assert_eq!(
+        s.commit_delivery(call_c, job_c).unwrap().status,
+        Status::Done
+    );
+    let structural_conflict = s.commit_delivery(call_d, job_d).unwrap();
+    assert_eq!(structural_conflict.status, Status::Pending);
+    assert_eq!(structural_conflict.integrated_revision, None);
 }

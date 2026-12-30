@@ -41,6 +41,12 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitMerge {
+    Merged(String),
+    Conflict,
+}
+
 #[derive(Debug, Clone)]
 pub struct Shared {
     root: PathBuf,
