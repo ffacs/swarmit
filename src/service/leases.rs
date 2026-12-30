@@ -55,20 +55,12 @@ impl DispatchStream {
             let (claim, idle) = self
                 .auth
                 .execute(move |s, c| {
-                    s.dispatch(c, |s| claim_response(s, c, instance.as_deref(), limit))
+                    s.dispatch(c, |s| dispatch_response(s, c, instance.as_deref(), limit))
                 })
                 .await?;
             self.idle = idle;
             let event = match claim {
-                store::Claim::Assigned(reply) => {
-                    let Some(Poll::Assigned(task)) = reply.result else {
-                        unreachable!()
-                    };
-                    Event::Assigned(rpc::Dispatch {
-                        task_id: task.task_id,
-                        lease_id: task.lease_id,
-                    })
-                }
+                store::Claim::Assigned(dispatch) => Event::Assigned(dispatch),
                 store::Claim::Wait { .. } => Event::Wait(rpc::Wait::default()),
                 store::Claim::Complete => Event::Complete(rpc::Complete {}),
                 store::Claim::Blocked { blockers, .. } => {
@@ -219,6 +211,46 @@ impl From<store::Blocker> for rpc::Blocker {
     }
 }
 
+// Only ClaimTask materializes the potentially large inline values. Account
+// for the same Protobuf fields and worst-case timestamps before committing
+// the dispatch, so an oversized head cannot strand a lease.
+fn dispatch_response(
+    s: &mut store::Store,
+    call: store::Call<'_>,
+    instance: Option<&str>,
+    limit: usize,
+) -> store::Result<store::Claim<rpc::Dispatch>> {
+    use prost::encoding::{btree_map, string};
+
+    s.claim_with(
+        call,
+        instance,
+        limit,
+        |task: store::Assignment<usize>, _| {
+            let (meta, payload, inputs) = assignment(call.project, task);
+            let size = meta.encoded_len()
+                + bytes_len(6, payload)
+                + btree_map::encoded_len(
+                    string::encoded_len,
+                    |tag, n| bytes_len(tag, *n),
+                    7,
+                    &inputs,
+                );
+            if bytes_len(1, size) > limit {
+                return Err(store::Error::AssignmentTooLarge);
+            }
+            Ok(rpc::Dispatch {
+                task_id: meta.task_id,
+                lease_id: meta.lease_id,
+            })
+        },
+    )
+}
+
+fn bytes_len(tag: u32, size: usize) -> usize {
+    prost::encoding::key_len(tag) + prost::encoding::encoded_len_varint(size as u64) + size
+}
+
 fn claim_response(
     s: &mut store::Store,
     call: store::Call<'_>,
@@ -227,34 +259,36 @@ fn claim_response(
 ) -> store::Result<store::Claim<rpc::ClaimTaskResponse>> {
     s.claim_with(call, instance, limit, |task, now| {
         let expiry = task.expires_at;
-        // Reserve the largest Protobuf varints for both timestamps. Even
-        // after many renewals a replay must still fit the same client.
-        let mut assigned = assignment(call.project.into(), task, -1);
-        assigned.expires_at = -1;
-        let mut response = rpc::ClaimTaskResponse {
-            result: Some(Poll::Assigned(Box::new(assigned))),
-        };
-        if response.encoded_len() > limit {
+        let (mut assigned, payload, inputs) = assignment(call.project, task);
+        assigned.payload = payload;
+        assigned.inputs = inputs;
+        if bytes_len(1, assigned.encoded_len()) > limit {
             return Err(store::Error::AssignmentTooLarge);
         }
-        if let Some(Poll::Assigned(assignment)) = &mut response.result {
-            assignment.observed_at = now;
-            assignment.expires_at = expiry;
-        }
-        Ok(response)
+        assigned.observed_at = now;
+        assigned.expires_at = expiry;
+        Ok(rpc::ClaimTaskResponse {
+            result: Some(Poll::Assigned(Box::new(assigned))),
+        })
     })
 }
 
-fn assignment(project_id: String, task: store::Assignment, observed_at: i64) -> rpc::Assignment {
-    rpc::Assignment {
-        project_id,
+// Reserve the largest varints for the timestamps, including on replay.
+fn assignment<Data>(
+    project: &str,
+    task: store::Assignment<Data>,
+) -> (
+    rpc::Assignment,
+    Data,
+    std::collections::BTreeMap<String, Data>,
+) {
+    let meta = rpc::Assignment {
+        project_id: project.into(),
         task_id: task.binding.task_id,
         lease_id: task.binding.lease_id,
-        observed_at,
-        expires_at: task.expires_at,
+        observed_at: -1,
+        expires_at: -1,
         snapshot_id: task.snapshot_id,
-        payload: task.payload,
-        inputs: task.inputs,
         input_attachments: task
             .input_attachments
             .into_iter()
@@ -270,7 +304,9 @@ fn assignment(project_id: String, task: store::Assignment, observed_at: i64) -> 
         scope: task.scope.into_iter().map(Into::into).collect(),
         artifacts: task.artifacts.into_iter().map(Into::into).collect(),
         last_failure: task.last_failure.map(Into::into),
-    }
+        ..Default::default()
+    };
+    (meta, task.payload, task.inputs)
 }
 
 impl From<store::Grant> for rpc::Grant {
@@ -329,6 +365,76 @@ mod tests {
             role,
             request_id,
         }
+    }
+
+    #[test]
+    fn dispatch_sizes_match_encoded_claims_at_varint_boundaries() {
+        let mut store = Store::open(":memory:").unwrap();
+        let mut parents = Vec::new();
+        for len in [127, 128, 16383, 16384] {
+            let key = len.to_string();
+            let id = store
+                .add_task(
+                    call(Role::Admin, &key),
+                    &NewTask {
+                        payload: b"null".to_vec(),
+                        depends_on: vec![],
+                        scope: vec![],
+                    },
+                )
+                .unwrap()
+                .task_id;
+            let worker = call(Role::Slave, &key);
+            let Claim::Assigned(task) = store.claim_task(worker).unwrap() else {
+                panic!()
+            };
+            store
+                .deliver_task(
+                    worker,
+                    &task.binding,
+                    &Outcome::Success {
+                        outputs: format!(r#""{}""#, "x".repeat(len - 2)).into_bytes(),
+                    },
+                )
+                .unwrap();
+            parents.push(id);
+        }
+        store
+            .add_task(
+                call(Role::Admin, "join"),
+                &NewTask {
+                    payload: format!(r#""{}""#, "y".repeat(126)).into_bytes(),
+                    depends_on: parents,
+                    scope: vec![],
+                },
+            )
+            .unwrap();
+        let key = call(Role::Slave, "join");
+        let Claim::Assigned(assignment) =
+            dispatch_response(&mut store, key, None, usize::MAX).unwrap()
+        else {
+            panic!()
+        };
+        let Claim::Assigned(mut reply) = claim_response(&mut store, key, None, usize::MAX).unwrap()
+        else {
+            panic!()
+        };
+        let Some(Poll::Assigned(task)) = &mut reply.result else {
+            panic!()
+        };
+        assert_eq!(task.lease_id, assignment.lease_id);
+        assert_eq!(task.inputs.len(), 4);
+        task.expires_at = -1;
+        task.observed_at = -1;
+        let exact = reply.encoded_len();
+        assert!(matches!(
+            dispatch_response(&mut store, key, None, exact - 1),
+            Err(store::Error::AssignmentTooLarge)
+        ));
+        assert_eq!(
+            dispatch_response(&mut store, key, None, exact).unwrap(),
+            Claim::Assigned(assignment)
+        );
     }
 
     #[test]

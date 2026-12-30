@@ -25,16 +25,37 @@ pub struct Binding {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Assignment {
+pub struct Assignment<Data = Vec<u8>> {
     pub binding: Binding,
     pub expires_at: i64,
     pub snapshot_id: String,
     pub artifacts: Vec<PinnedArtifact>,
-    pub payload: Vec<u8>,
-    pub inputs: BTreeMap<String, Vec<u8>>,
+    pub payload: Data,
+    pub inputs: BTreeMap<String, Data>,
     pub input_attachments: BTreeMap<String, Vec<Attachment>>,
     pub scope: Vec<Grant>,
     pub last_failure: Option<Failure>,
+}
+
+// A dispatch needs the wire size of each JSON value, whereas a claim
+// needs the bytes. SQLite can answer length(BLOB) without reading its body.
+pub(crate) trait InlineData: rusqlite::types::FromSql {
+    const LENGTH_ONLY: bool;
+    fn byte_len(&self) -> usize;
+}
+
+impl InlineData for Vec<u8> {
+    const LENGTH_ONLY: bool = false;
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl InlineData for usize {
+    const LENGTH_ONLY: bool = true;
+    fn byte_len(&self) -> usize {
+        *self
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -149,12 +170,12 @@ impl Store {
 
     /// Only the Master's own hard limit can fail a fresh attempt during
     /// preparation. Reusing an existing lease never consumes another try.
-    pub(crate) fn claim_with<T>(
+    pub(crate) fn claim_with<Data: InlineData, T>(
         &mut self,
         call: Call<'_>,
         instance: Option<&str>,
         max_bytes: usize,
-        render: impl Fn(Assignment, i64) -> Result<T>,
+        render: impl Fn(Assignment<Data>, i64) -> Result<T>,
     ) -> Result<Claim<T>> {
         let policy = self.policy;
         let storage_ready = self.storage.is_some();
@@ -253,7 +274,7 @@ impl Store {
         }
     }
 
-    fn assignment(
+    fn assignment<Data: InlineData>(
         db: &Connection,
         call: Call<'_>,
         instance: Option<&str>,
@@ -261,22 +282,29 @@ impl Store {
         now: i64,
         storage_ready: bool,
         max_bytes: usize,
-    ) -> Result<Assignment> {
+    ) -> Result<Assignment<Data>> {
         let expires_at = live_expiry(db, call, &binding, now)?;
         // Check the instance on every live assignment, including a receipt
         // replay. Legacy attempts have no instance and only match a legacy call.
-        let (payload, scope): (Vec<u8>, _) = db
+        let (payload, scope): (Data, _) = db
             .query_row(
-                "SELECT payload,scope FROM tasks WHERE project_id=?1 AND task_id=?2
+                "SELECT CASE WHEN ?5 THEN length(payload) ELSE payload END,scope
+                 FROM tasks WHERE project_id=?1 AND task_id=?2
                  AND (SELECT instance_id FROM attempt_details
                       WHERE project_id=?1 AND lease_id=?3) IS ?4",
-                params![call.project, binding.task_id, binding.lease_id, instance],
+                params![
+                    call.project,
+                    binding.task_id,
+                    binding.lease_id,
+                    instance,
+                    Data::LENGTH_ONLY
+                ],
                 |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
             )
             .optional()?
             .ok_or(Rejection::InstanceConflict)?;
         let mut budget = max_bytes
-            .checked_sub(payload.len())
+            .checked_sub(payload.byte_len())
             .ok_or(Error::AssignmentTooLarge)?;
         let (snapshot_id, artifacts) = artifacts::pinned(db, call.project, &binding.lease_id)?;
         let input_attachments =

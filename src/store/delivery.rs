@@ -360,25 +360,26 @@ pub(super) fn bind_inputs(db: &Connection, project: &str, consumer: &str) -> Res
 
 /// A retained binding to an old dependency does not grant access. Only
 /// direct edges in the current assignment determine which results are sent.
-pub(super) fn current_inputs(
+pub(super) fn current_inputs<Data: leases::InlineData>(
     db: &Connection,
     project: &str,
     consumer: &str,
     mut budget: usize,
-) -> Result<BTreeMap<String, Vec<u8>>> {
+) -> Result<BTreeMap<String, Data>> {
     let mut query = db.prepare(
-        "SELECT e.depends_on, d.outputs FROM current_edges e
+        "SELECT e.depends_on, CASE WHEN ?3 THEN length(d.outputs) ELSE d.outputs END
+         FROM current_edges e
          LEFT JOIN input_refs i ON i.project_id=e.project_id AND i.consumer_id=e.task_id
              AND i.producer_id=e.depends_on
          LEFT JOIN deliveries d ON d.project_id=i.project_id AND d.delivery_id=i.delivery_id
          WHERE e.project_id=?1 AND e.task_id=?2",
     )?;
-    let mut rows = query.query([project, consumer])?;
+    let mut rows = query.query(params![project, consumer, Data::LENGTH_ONLY])?;
     let mut inputs = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        let data: Vec<u8> = row.get(1)?;
+        let data: Data = row.get(1)?;
         budget = budget
-            .checked_sub(data.len())
+            .checked_sub(data.byte_len())
             .ok_or(Error::AssignmentTooLarge)?;
         inputs.insert(row.get(0)?, data);
     }
