@@ -113,6 +113,79 @@ impl Master {
         }))
     }
 
+    pub async fn get_project_activity(
+        &self,
+        request: Request<rpc::GetProjectActivityRequest>,
+    ) -> Result<Response<rpc::GetProjectActivityResponse>, Status> {
+        let required = if request.get_ref().details {
+            Role::Admin
+        } else {
+            Role::Member
+        };
+        let (auth, body) = self.request(request, required, |r| (&r.project_id, &r.request_id))?;
+        let details = body.details;
+        let project_id = body.project_id.clone();
+        let activity = auth
+            .execute(move |s, c| s.project_activity(c, details))
+            .await?;
+        let has_slave_details = activity.slaves.is_some();
+        let slaves = activity
+            .slaves
+            .unwrap_or_default()
+            .into_iter()
+            .map(|slave| rpc::SlaveActivity {
+                holder: slave.holder,
+                waiting_connections: slave.waiting_connections,
+                task_id: slave.task_id,
+                started_at: slave.started_at,
+                last_heartbeat_at: slave.last_heartbeat_at,
+                expires_at: slave.expires_at,
+            })
+            .collect();
+        auth.check()?;
+        Ok(Response::new(rpc::GetProjectActivityResponse {
+            project_id,
+            observed_at: activity.observed_at,
+            waiting_connections: activity.waiting_connections,
+            active_leases: activity.active_leases,
+            slaves,
+            has_slave_details,
+        }))
+    }
+
+    pub async fn get_task_history(
+        &self,
+        request: Request<rpc::GetTaskHistoryRequest>,
+    ) -> Result<Response<rpc::GetTaskHistoryResponse>, Status> {
+        let (auth, body) =
+            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        let history = auth
+            .execute(move |s, c| s.task_history(c, &body.task_id))
+            .await?;
+        let reply = rpc::GetTaskHistoryResponse {
+            task_id: history.task_id,
+            node_version: history.node_version,
+            observed_at: history.observed_at,
+            attempts: history
+                .attempts
+                .into_iter()
+                .map(|a| rpc::Attempt {
+                    attempt_no: a.attempt_no,
+                    attempt_limit: a.attempt_limit,
+                    holder: a.holder,
+                    started_at: a.started_at,
+                    expires_at: a.expires_at,
+                    ended_at: a.ended_at,
+                    outcome: a.outcome,
+                    reason: a.reason,
+                    help_request: a.help_request,
+                })
+                .collect(),
+        };
+        auth.check()?;
+        Ok(Response::new(reply))
+    }
+
     pub async fn list_artifacts(
         &self,
         request: Request<rpc::ListArtifactsRequest>,

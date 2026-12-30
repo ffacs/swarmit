@@ -2,10 +2,10 @@ use anyhow::{Result, ensure};
 use clap::Subcommand;
 use swarmit::{
     rpc::{
-        ExportTaskRequest, GetTaskRequest, ListFailedTasksRequest, ListFailedTasksResponse,
-        TaskState,
+        ExportTaskRequest, GetTaskHistoryRequest, GetTaskRequest, ListFailedTasksRequest,
+        ListFailedTasksResponse, TaskState,
     },
-    store::{TaskDetails, TaskExport},
+    store::{Attempt, TaskDetails, TaskExport, TaskHistory},
 };
 
 use super::connect::{Project, json, text, utc};
@@ -27,6 +27,14 @@ pub enum Command {
     /// Inspect a task's payload, grants and direct prerequisites as a project administrator.
     Show {
         /// Task ID from the dashboard, status or task failures.
+        #[arg(value_name = "ID")]
+        task_id: String,
+        #[command(flatten)]
+        project: Project,
+    },
+    /// Inspect all execution attempts for a task as a project administrator.
+    History {
+        /// Task ID to inspect attempt history for.
         #[arg(value_name = "ID")]
         task_id: String,
         #[command(flatten)]
@@ -80,6 +88,43 @@ impl Command {
                 )
                 .await
             }
+            Self::History { task_id, project } => {
+                let s = project.open()?;
+                let body = GetTaskHistoryRequest {
+                    project_id: s.project.clone(),
+                    request_id: s.request_id.clone(),
+                    task_id,
+                };
+                s.invoke(
+                    &body,
+                    |mut client, request| async move { client.get_task_history(request).await },
+                    |out, reply, machine| {
+                        ensure!(reply.task_id == body.task_id, "unexpected task in response");
+                        let view = TaskHistory {
+                            task_id: reply.task_id,
+                            node_version: reply.node_version,
+                            observed_at: reply.observed_at,
+                            attempts: reply
+                                .attempts
+                                .into_iter()
+                                .map(|a| Attempt {
+                                    attempt_no: a.attempt_no,
+                                    attempt_limit: a.attempt_limit,
+                                    holder: a.holder,
+                                    started_at: a.started_at,
+                                    expires_at: a.expires_at,
+                                    ended_at: a.ended_at,
+                                    outcome: a.outcome,
+                                    reason: a.reason,
+                                    help_request: a.help_request,
+                                })
+                                .collect(),
+                        };
+                        history(out, &view, machine)
+                    },
+                )
+                .await
+            }
             Self::Export { task_id, project } => {
                 let s = project.open()?;
                 let body = ExportTaskRequest {
@@ -118,6 +163,44 @@ impl Command {
             }
         }
     }
+}
+
+fn history(out: &mut dyn std::io::Write, h: &TaskHistory, machine: bool) -> Result<()> {
+    if machine {
+        return json(out, h);
+    }
+    writeln!(
+        out,
+        "{}  version {}  {} attempt(s)  observed at {}",
+        text(&h.task_id),
+        h.node_version,
+        h.attempts.len(),
+        utc(h.observed_at)
+    )?;
+    for a in &h.attempts {
+        let outcome = a.outcome.as_deref().unwrap_or("RUNNING");
+        write!(
+            out,
+            "  attempt {}/{}  {}  {}",
+            a.attempt_no,
+            a.attempt_limit,
+            text(&a.holder),
+            text(outcome)
+        )?;
+        if let Some(ended) = a.ended_at {
+            write!(out, "  ended {}", utc(ended))?;
+        } else {
+            write!(out, "  expires {}", utc(a.expires_at))?;
+        }
+        writeln!(out)?;
+        if let Some(reason) = &a.reason {
+            writeln!(out, "    reason: {}", text(reason))?;
+        }
+        if let Some(help) = &a.help_request {
+            writeln!(out, "    help_request: {}", text(help))?;
+        }
+    }
+    Ok(())
 }
 
 fn show(out: &mut dyn std::io::Write, task: TaskDetails, machine: bool) -> Result<()> {

@@ -1,43 +1,43 @@
 use super::*;
 
-#[derive(Serialize)]
-pub(crate) struct ProjectActivity {
-    observed_at: i64,
-    waiting_connections: u64,
-    active_leases: u64,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectActivity {
+    pub observed_at: i64,
+    pub waiting_connections: u64,
+    pub active_leases: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    slaves: Option<Vec<SlaveActivity>>,
+    pub slaves: Option<Vec<SlaveActivity>>,
 }
 
-#[derive(Serialize)]
-struct SlaveActivity {
-    holder: String,
-    waiting_connections: u64,
-    task_id: Option<String>,
-    started_at: Option<i64>,
-    last_heartbeat_at: Option<i64>,
-    expires_at: Option<i64>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlaveActivity {
+    pub holder: String,
+    pub waiting_connections: u64,
+    pub task_id: Option<String>,
+    pub started_at: Option<i64>,
+    pub last_heartbeat_at: Option<i64>,
+    pub expires_at: Option<i64>,
 }
 
-#[derive(Serialize)]
-pub(crate) struct TaskHistory {
-    task_id: String,
-    node_version: u64,
-    observed_at: i64,
-    attempts: Vec<Attempt>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskHistory {
+    pub task_id: String,
+    pub node_version: u64,
+    pub observed_at: i64,
+    pub attempts: Vec<Attempt>,
 }
 
-#[derive(Serialize)]
-struct Attempt {
-    attempt_no: u32,
-    attempt_limit: u32,
-    holder: String,
-    started_at: Option<i64>,
-    expires_at: i64,
-    ended_at: Option<i64>,
-    outcome: Option<String>,
-    reason: Option<String>,
-    help_request: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub attempt_no: u32,
+    pub attempt_limit: u32,
+    pub holder: String,
+    pub started_at: Option<i64>,
+    pub expires_at: i64,
+    pub ended_at: Option<i64>,
+    pub outcome: Option<String>,
+    pub reason: Option<String>,
+    pub help_request: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -56,11 +56,7 @@ pub(crate) struct TimelineEntry {
 }
 
 impl Store {
-    pub(crate) fn project_activity(
-        &mut self,
-        call: Call<'_>,
-        details: bool,
-    ) -> Result<ProjectActivity> {
+    pub fn project_activity(&mut self, call: Call<'_>, details: bool) -> Result<ProjectActivity> {
         call.authorize(if details { Role::Admin } else { Role::Member })?;
         let observed_at = self.reclaim_due(call.project)?;
         if details {
@@ -136,7 +132,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn task_history(&mut self, call: Call<'_>, task: &str) -> Result<TaskHistory> {
+    pub fn task_history(&mut self, call: Call<'_>, task: &str) -> Result<TaskHistory> {
         call.authorize(Role::Admin)?;
         let observed_at = self.reclaim_due(call.project)?;
         let node_version = self

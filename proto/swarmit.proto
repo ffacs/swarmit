@@ -10,10 +10,14 @@ service MasterService {
   // Wait until project status satisfies the requested condition or timeout_ms elapses.
   rpc WaitForStatus(WaitForStatusRequest) returns (WaitForStatusResponse);
   rpc GetProjectMetrics(GetProjectMetricsRequest) returns (GetProjectMetricsResponse);
+  // Live Slave connectivity and active lease summary (details require admin role).
+  rpc GetProjectActivity(GetProjectActivityRequest) returns (GetProjectActivityResponse);
   // Member-visible listing of registered project artifacts without storage URIs.
   rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
   // Administrator-only live read, including tasks retained in history.
   rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
+  // Administrator-only attempt history for one task.
+  rpc GetTaskHistory(GetTaskHistoryRequest) returns (GetTaskHistoryResponse);
   // Administrator-only snapshot of a failed task and all active descendants.
   rpc ExportTask(ExportTaskRequest) returns (ExportTaskResponse);
   // Project administrators can retrieve published results of DONE tasks.
@@ -122,6 +126,56 @@ message ListArtifactsResponse {
   string project_id = 1;
   int64 observed_at = 2;
   repeated ArtifactSummary artifacts = 3;
+}
+
+message GetProjectActivityRequest {
+  string project_id = 1;
+  string request_id = 2;
+  // Include per-Slave activity details (requires admin role).
+  bool details = 3;
+}
+
+message SlaveActivity {
+  string holder = 1;
+  uint64 waiting_connections = 2;
+  optional string task_id = 3;
+  optional int64 started_at = 4;
+  optional int64 last_heartbeat_at = 5;
+  optional int64 expires_at = 6;
+}
+
+message GetProjectActivityResponse {
+  string project_id = 1;
+  int64 observed_at = 2;
+  uint64 waiting_connections = 3;
+  uint64 active_leases = 4;
+  repeated SlaveActivity slaves = 5;
+  bool has_slave_details = 6;
+}
+
+message GetTaskHistoryRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+}
+
+message Attempt {
+  uint32 attempt_no = 1;
+  uint32 attempt_limit = 2;
+  string holder = 3;
+  optional int64 started_at = 4;
+  int64 expires_at = 5;
+  optional int64 ended_at = 6;
+  optional string outcome = 7;
+  optional string reason = 8;
+  optional string help_request = 9;
+}
+
+message GetTaskHistoryResponse {
+  string task_id = 1;
+  uint64 node_version = 2;
+  int64 observed_at = 3;
+  repeated Attempt attempts = 4;
 }
 
 // Project lifetime aggregates. Unknown means and rates are absent.

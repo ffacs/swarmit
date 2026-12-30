@@ -245,3 +245,78 @@ async fn status_supports_current_only_incremental_cursor_and_wait() {
     live.close().await;
     thread.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn activity_and_task_history_expose_slaves_and_all_attempts() {
+    let (master, _, writer, thread) = support::setup(|| Store::open(":memory:")).await;
+    let live = grpc::Running::start(master).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let task_id = writer
+        .call(|s| {
+            let id = add(s, "flaky", b"{\"step\":1}", &[]);
+            let first = claim(s, "worker", "c1");
+            s.deliver_task(
+                slave("worker", "f1"),
+                &first.binding,
+                &Outcome::Failure {
+                    reason: "transient network timeout".into(),
+                    help_request: None,
+                },
+            )?;
+            let second = claim(s, "worker", "c2");
+            assert_eq!(second.binding.task_id, id);
+            Ok(id)
+        })
+        .await
+        .unwrap();
+
+    let summary =
+        json(client(dir.path(), &live.endpoint, "member").args(["status", "--activity"])).await;
+    assert_eq!(summary["active_leases"], 1);
+    assert!(summary.get("slaves").is_none());
+
+    failure(
+        client(dir.path(), &live.endpoint, "member").args(["status", "--activity", "--details"]),
+        "PermissionDenied",
+    )
+    .await;
+
+    let detailed = json(client(dir.path(), &live.endpoint, "owner").args([
+        "status",
+        "--activity",
+        "--details",
+    ]))
+    .await;
+    assert_eq!(detailed["active_leases"], 1);
+    let slaves = detailed["slaves"].as_array().unwrap();
+    assert_eq!(slaves.len(), 1);
+    assert_eq!(slaves[0]["holder"], "worker");
+    assert_eq!(slaves[0]["task_id"], task_id);
+
+    let hist =
+        json(client(dir.path(), &live.endpoint, "owner").args(["task", "history", &task_id])).await;
+    assert_eq!(hist["task_id"], task_id);
+    let attempts = hist["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["attempt_no"], 2);
+    assert!(attempts[0]["outcome"].is_null());
+    assert_eq!(attempts[1]["attempt_no"], 1);
+    assert_eq!(attempts[1]["outcome"], "FAILURE");
+    assert_eq!(attempts[1]["reason"], "transient network timeout");
+
+    let text_hist =
+        success(client(dir.path(), &live.endpoint, "owner").args(["task", "history", &task_id]))
+            .await;
+    assert!(text_hist.contains("2 attempt(s)"));
+    assert!(text_hist.contains("transient network timeout"));
+
+    failure(
+        client(dir.path(), &live.endpoint, "member").args(["task", "history", &task_id]),
+        "PermissionDenied",
+    )
+    .await;
+
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}

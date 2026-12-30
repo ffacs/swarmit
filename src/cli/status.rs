@@ -7,18 +7,24 @@ use serde::Serialize;
 use std::{io::Write, time::Duration};
 use swarmit::{
     rpc::{
-        GetProjectMetricsRequest, GetProjectMetricsResponse, GetProjectStatusRequest, TaskState,
-        WaitForStatusRequest,
+        GetProjectActivityRequest, GetProjectMetricsRequest, GetProjectMetricsResponse,
+        GetProjectStatusRequest, TaskState, WaitForStatusRequest,
     },
     schedule::Status as State,
-    store::{Decision, ProjectStatus, TaskStatus},
+    store::{Decision, ProjectActivity, ProjectStatus, SlaveActivity, TaskStatus},
 };
 
 #[derive(Args)]
 pub struct Status {
     /// Show lifetime queue, execution, failure and retry statistics.
-    #[arg(long, conflicts_with_all = ["wait", "current_only", "since"])]
+    #[arg(long, conflicts_with_all = ["activity", "wait", "current_only", "since"])]
     metrics: bool,
+    /// Show connected Slaves and active leases (pass --details as admin for per-Slave info).
+    #[arg(long, conflicts_with_all = ["metrics", "wait", "current_only", "since"])]
+    activity: bool,
+    /// Include per-Slave lease and heartbeat details (requires --activity and admin role).
+    #[arg(long, requires = "activity")]
+    details: bool,
     /// Omit historical DELETED and REPLACED tasks and return an incremental cursor.
     #[arg(long)]
     current_only: bool,
@@ -91,6 +97,49 @@ impl Status {
                             json(out, reply)
                         } else {
                             metrics(out, &reply)
+                        }
+                    },
+                )
+                .await;
+        }
+        if self.activity {
+            let body = GetProjectActivityRequest {
+                project_id: s.project.clone(),
+                request_id: s.request_id.clone(),
+                details: self.details,
+            };
+            return s
+                .invoke(
+                    &body,
+                    |mut c, r| async move { c.get_project_activity(r).await },
+                    |out, reply, machine| {
+                        ensure!(
+                            reply.project_id == body.project_id,
+                            "unexpected project in activity"
+                        );
+                        let view = ProjectActivity {
+                            observed_at: reply.observed_at,
+                            waiting_connections: reply.waiting_connections,
+                            active_leases: reply.active_leases,
+                            slaves: reply.has_slave_details.then(|| {
+                                reply
+                                    .slaves
+                                    .into_iter()
+                                    .map(|sl| SlaveActivity {
+                                        holder: sl.holder,
+                                        waiting_connections: sl.waiting_connections,
+                                        task_id: sl.task_id,
+                                        started_at: sl.started_at,
+                                        last_heartbeat_at: sl.last_heartbeat_at,
+                                        expires_at: sl.expires_at,
+                                    })
+                                    .collect()
+                            }),
+                        };
+                        if machine {
+                            json(out, &view)
+                        } else {
+                            activity(out, &reply.project_id, &view)
                         }
                     },
                 )
@@ -172,6 +221,33 @@ impl Status {
         )
         .await
     }
+}
+
+fn activity(out: &mut dyn Write, project: &str, a: &ProjectActivity) -> Result<()> {
+    writeln!(out, "{}  observed at {}", text(project), utc(a.observed_at))?;
+    writeln!(out, "Waiting Slaves   {}", a.waiting_connections)?;
+    writeln!(out, "Active leases    {}", a.active_leases)?;
+    if let Some(slaves) = &a.slaves {
+        if !slaves.is_empty() {
+            writeln!(out, "\nSlaves")?;
+        }
+        for sl in slaves {
+            write!(
+                out,
+                "  {}  waiting {}",
+                text(&sl.holder),
+                sl.waiting_connections
+            )?;
+            if let Some(task) = &sl.task_id {
+                write!(out, "  running {}", text(task))?;
+            }
+            if let Some(exp) = sl.expires_at {
+                write!(out, "  expires {}", utc(exp))?;
+            }
+            writeln!(out)?;
+        }
+    }
+    Ok(())
 }
 
 fn metrics(out: &mut dyn Write, m: &GetProjectMetricsResponse) -> Result<()> {

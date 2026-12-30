@@ -321,6 +321,29 @@ export const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "swarmit_activity",
+    readOnly: true,
+    description:
+      "Inspect live Slave connectivity (waiting_connections) and active_leases; pass details=true (admin role) for per-Slave task, heartbeat, and lease expiry details.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        details: {
+          type: "boolean",
+          description: "When true (admin role), include per-Slave holder, running task, heartbeat, and expiry information.",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
     name: "swarmit_artifacts",
     readOnly: true,
     description:
@@ -356,6 +379,27 @@ export const TOOL_DEFINITIONS = [
       required: ["task_id"],
       properties: {
         task_id: { type: "string", description: "Task ID to inspect." },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_history",
+    readOnly: true,
+    description:
+      "Inspect all execution attempts for one task, including attempt numbers, holders, outcomes, failure reasons, help requests, and timestamps (requires admin role).",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_id"],
+      properties: {
+        task_id: { type: "string", description: "Task ID to inspect attempt history for." },
         request_id: REQUEST_ID_PROP,
       },
     },
@@ -714,12 +758,29 @@ export function buildCliInvocation(toolName, rawArgs, config) {
     case "swarmit_metrics":
       return { argv: ["status", "--metrics", ...common], stdin: undefined };
 
+    case "swarmit_activity": {
+      const argv = ["status", "--activity"];
+      if (args.details !== undefined) {
+        if (typeof args.details !== "boolean") {
+          throw new ValidationError("details must be a boolean");
+        }
+        if (args.details) argv.push("--details");
+      }
+      argv.push(...common);
+      return { argv, stdin: undefined };
+    }
+
     case "swarmit_artifacts":
       return { argv: ["artifact", "list", ...common], stdin: undefined };
 
     case "swarmit_task_show": {
       const taskId = assertNonBlankString(args.task_id, "task_id");
       return { argv: ["task", "show", ...common, "--", taskId], stdin: undefined };
+    }
+
+    case "swarmit_task_history": {
+      const taskId = assertNonBlankString(args.task_id, "task_id");
+      return { argv: ["task", "history", ...common, "--", taskId], stdin: undefined };
     }
 
     case "swarmit_task_failures":
