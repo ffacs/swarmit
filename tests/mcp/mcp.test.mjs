@@ -5,6 +5,7 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -20,10 +21,12 @@ import {
 } from "../../mcp/lib/server.mjs";
 import {
   TOOL_DEFINITIONS,
+  ValidationError,
   buildCliInvocation,
   formatCliError,
   listTools,
   resolveDownloadDir,
+  runSwarmitCli,
 } from "../../mcp/lib/tools.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -189,13 +192,14 @@ test("parseCliArgs parses flags and env defaults and rejects invalid options", (
 });
 
 test("resolveDownloadDir confines targets and blocks traversal and symlink escapes", () => {
-  const base = mkdtempSync(path.join(os.tmpdir(), "swarmit-mcp-dl-"));
+  const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), "swarmit-mcp-dl-")));
   try {
     const root = path.join(base, "allowed");
     const outside = path.join(base, "outside");
     mkdirSync(root);
     mkdirSync(outside);
     symlinkSync(outside, path.join(root, "escape-link"));
+    symlinkSync(path.join(root, "missing-target"), path.join(root, "dangling-link"));
 
     assert.equal(
       resolveDownloadDir("run-1/sub", root),
@@ -217,6 +221,10 @@ test("resolveDownloadDir confines targets and blocks traversal and symlink escap
     assert.throws(
       () => resolveDownloadDir("escape-link/nested", root),
       /resolves outside the configured download root/,
+    );
+    assert.throws(
+      () => resolveDownloadDir("dangling-link/nested", root),
+      (err) => err instanceof ValidationError && /unresolvable symlink/.test(err.message),
     );
   } finally {
     rmSync(base, { recursive: true, force: true });
@@ -278,13 +286,14 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
 });
 
 test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refusals, and cancellation", async () => {
-  const tmp = mkdtempSync(path.join(os.tmpdir(), "swarmit-mcp-e2e-"));
+  const tmp = realpathSync(mkdtempSync(path.join(os.tmpdir(), "swarmit-mcp-e2e-")));
+  let client;
   try {
     const fakeBin = createFakeSwarmit(tmp);
     const dlRoot = path.join(tmp, "downloads");
     mkdirSync(dlRoot);
 
-    const client = startMcpProcess({
+    client = startMcpProcess({
       args: [
         "--swarmit-bin",
         fakeBin,
@@ -644,8 +653,10 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     assert.equal(afterCancel.id, 22);
 
     const { exitCode } = await client.close();
+    client = null;
     assert.equal(exitCode, 0);
   } finally {
+    if (client) await client.close().catch(() => {});
     rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -678,11 +689,12 @@ test("MCP server reports missing CLI as isError and honors --read-only over stdi
 });
 
 test("MCP server supports prompts, 2025-06-18 structuredContent, and --projects allowlist", async () => {
-  const tmp = mkdtempSync(path.join(os.tmpdir(), "swarmit-mcp-p2-"));
+  const tmp = realpathSync(mkdtempSync(path.join(os.tmpdir(), "swarmit-mcp-p2-")));
+  let client;
   try {
     const fakeBin = createFakeSwarmit(tmp);
 
-    const client = startMcpProcess({
+    client = startMcpProcess({
       args: [
         "--swarmit-bin",
         fakeBin,
@@ -756,8 +768,29 @@ test("MCP server supports prompts, 2025-06-18 structuredContent, and --projects 
     assert.equal("structuredContent" in legacyCall.result, false);
 
     const { exitCode } = await client.close();
+    client = null;
     assert.equal(exitCode, 0);
   } finally {
+    if (client) await client.close().catch(() => {});
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("runSwarmitCli escalates to SIGKILL when a timed-out child ignores SIGTERM", async () => {
+  const script = `
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+  `;
+  const started = Date.now();
+  await assert.rejects(
+    runSwarmitCli({
+      bin: process.execPath,
+      argv: ["-e", script],
+      timeoutMs: 100,
+      graceMs: 120,
+    }),
+    /timed out after 100ms/,
+  );
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 3000, `expected fast SIGKILL escalation, took ${elapsed}ms`);
 });

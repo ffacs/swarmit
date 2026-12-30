@@ -263,7 +263,12 @@ export function resolveDownloadDir(outputDir, downloadRoot) {
       throw new ValidationError(`Cannot inspect output_dir ancestor: ${error.message}`);
     }
   }
-  const existingReal = realpathSync(probe);
+  let existingReal;
+  try {
+    existingReal = realpathSync(probe);
+  } catch (error) {
+    throw new ValidationError(`output_dir contains an unresolvable symlink or path: ${error.message}`);
+  }
   const resolvedTarget = path.resolve(existingReal, ...tail);
   const relReal = path.relative(rootReal, resolvedTarget);
   if (relReal.startsWith("..") || path.isAbsolute(relReal)) {
@@ -1202,6 +1207,7 @@ export function runSwarmitCli({
   argv,
   stdin,
   timeoutMs = 60_000,
+  graceMs = 2_000,
   signal,
   env = process.env,
 }) {
@@ -1221,20 +1227,38 @@ export function runSwarmitCli({
     const stderrChunks = [];
     let settled = false;
     let timedOut = false;
+    let terminating = false;
+    let forceTimer = null;
 
     const cleanup = () => {
       if (timer) clearTimeout(timer);
+      if (forceTimer) {
+        clearTimeout(forceTimer);
+        forceTimer = null;
+      }
       if (signal) signal.removeEventListener("abort", onAbort);
     };
 
     const killChild = () => {
-      if (!child.killed) {
-        child.kill("SIGTERM");
-        const force = setTimeout(() => {
-          if (!child.killed) child.kill("SIGKILL");
-        }, 2000);
-        force.unref();
+      if (terminating || child.exitCode !== null || child.signalCode !== null) {
+        return;
       }
+      terminating = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        return;
+      }
+      forceTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Child exited concurrently.
+          }
+        }
+      }, graceMs);
+      forceTimer.unref();
     };
 
     const onAbort = () => {
