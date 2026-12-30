@@ -276,3 +276,58 @@ fn cancellation_and_deadline_can_remove_a_queued_launch() {
     drop(runtime);
     assert!(!dir.path().join("started").exists());
 }
+
+#[tokio::test]
+async fn cancellation_sends_sigterm_for_cleanup_and_escalates_to_sigkill_if_ignored() {
+    // Cooperative trap receives SIGTERM and runs cleanup before exiting.
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let path = dir.path().to_owned();
+    let run = tokio::spawn(async move {
+        sh(r#"trap 'echo cleaned > cleaned; exit 0' TERM; echo $$ > pid; while true; do sleep 0.05; done"#)
+            .run(vec![], &path, &token)
+            .await
+    });
+    let child = pid(dir.path()).await;
+    cancel.cancel();
+    assert!(matches!(run.await.unwrap(), Err(ProcessError::Cancelled)));
+    assert!(reaped(child));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("cleaned"))
+            .unwrap()
+            .trim(),
+        "cleaned"
+    );
+
+    // Stubborn process ignoring SIGTERM is escalated to SIGKILL within the grace period.
+    let dir2 = tempfile::tempdir().unwrap();
+    let cancel2 = CancellationToken::new();
+    let token2 = cancel2.clone();
+    let path2 = dir2.path().to_owned();
+    let run2 = tokio::spawn(async move {
+        sh(r#"trap '' TERM; echo $$ > pid; while true; do sleep 0.05; done"#)
+            .run(vec![], &path2, &token2)
+            .await
+    });
+    let child2 = pid(dir2.path()).await;
+    cancel2.cancel();
+    assert!(matches!(
+        timeout(Duration::from_secs(4), run2)
+            .await
+            .expect("escalated to SIGKILL")
+            .unwrap(),
+        Err(ProcessError::Cancelled)
+    ));
+    assert!(reaped(child2));
+}
+
+#[tokio::test]
+async fn heavy_stderr_output_never_deadlocks_pipes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    // Write 256 KiB (> OS pipe buffer) to stderr while emitting valid stdout.
+    let cmd = sh("head -c 262144 /dev/zero | tr '\\0' 'e' >&2; printf ok");
+    let out = cmd.run(vec![], dir.path(), &cancel).await.unwrap();
+    assert_eq!(out, b"ok");
+}

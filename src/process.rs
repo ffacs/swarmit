@@ -2,6 +2,7 @@
 //! passes explicit arguments and selected environment variables, never a shell
 //! command line. The protocol layer decides how to encode/decode the bytes.
 use std::{
+    collections::VecDeque,
     io,
     path::Path,
     process::{ExitStatus, Stdio},
@@ -11,13 +12,16 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const STDERR_TAIL_BYTES: usize = 8 * 1024;
+#[cfg(unix)]
+const TERM_GRACE: Duration = Duration::from_millis(1_500);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,7 +146,7 @@ impl Process {
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         for name in std::iter::once("PATH").chain(self.env.iter().map(String::as_str)) {
             if let Some(value) = std::env::var_os(name) {
@@ -156,8 +160,11 @@ impl Process {
         let token = cancel.child_token();
         let _guard = token.clone().drop_guard();
         let limit = self.max_output_bytes;
+        let program = self.program.clone();
         tokio::spawn(async move {
             let mut child = start(command, &token, deadline).await?;
+            let stderr = child.stderr.take().expect("piped stderr");
+            let stderr_task = tokio::spawn(drain_tail(stderr, STDERR_TAIL_BYTES));
             let result = tokio::select! {
                 biased;
                 _ = token.cancelled() => Err(ProcessError::Cancelled),
@@ -166,6 +173,32 @@ impl Process {
             };
             if result.is_err() && child.id().is_some() {
                 terminate(&mut child).await?;
+            }
+            if let Err(ref error) = result
+                && matches!(
+                    error,
+                    ProcessError::Exit(_) | ProcessError::Timeout | ProcessError::TooLarge
+                )
+            {
+                let tail = match tokio::time::timeout(Duration::from_millis(50), stderr_task).await
+                {
+                    Ok(Ok(bytes)) => bytes,
+                    _ => Vec::new(),
+                };
+                if !tail.is_empty() {
+                    let message = String::from_utf8_lossy(&tail);
+                    let trimmed = message.trim();
+                    if !trimmed.is_empty() {
+                        tracing::warn!(
+                            program = %program,
+                            %error,
+                            stderr = %trimmed,
+                            "agent process stderr"
+                        );
+                    }
+                }
+            } else {
+                stderr_task.abort();
             }
             result
         })
@@ -288,21 +321,59 @@ fn leader_exited(group: i32) -> io::Result<bool> {
     }
 }
 
-#[cfg(unix)]
-fn kill_group(group: i32) {
-    // SAFETY: process_group(0) made this unreaped child a group leader.
-    if unsafe { libc::killpg(group, libc::SIGKILL) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            tracing::warn!(%error, "could not stop agent process group");
+async fn drain_tail<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut ring = VecDeque::with_capacity(limit.min(4096));
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let slice = &buf[..n];
+                if slice.len() >= limit {
+                    ring.clear();
+                    ring.extend(&slice[slice.len() - limit..]);
+                } else {
+                    let overflow = ring.len().saturating_add(slice.len()).saturating_sub(limit);
+                    ring.drain(..overflow);
+                    ring.extend(slice);
+                }
+            }
         }
     }
+    ring.into()
+}
+
+#[cfg(unix)]
+fn signal_group(group: i32, sig: libc::c_int) {
+    // SAFETY: process_group(0) made this unreaped child a group leader.
+    if unsafe { libc::killpg(group, sig) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            tracing::warn!(%error, signal = sig, "could not signal agent process group");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_group(group: i32) {
+    signal_group(group, libc::SIGKILL);
 }
 
 async fn terminate(child: &mut Child) -> Result<()> {
     #[cfg(unix)]
     if let Ok(group) = group_id(child) {
-        kill_group(group);
+        signal_group(group, libc::SIGTERM);
+        match tokio::time::timeout(TERM_GRACE, child.wait()).await {
+            Ok(status) => {
+                status?;
+                // Reap/clear any lingering helpers in the process group.
+                kill_group(group);
+                return Ok(());
+            }
+            Err(_) => {
+                kill_group(group);
+            }
+        }
     }
     // Fall back to the direct child on every platform. A child that just
     // exited still needs wait(), even if the kill itself returned an error.
