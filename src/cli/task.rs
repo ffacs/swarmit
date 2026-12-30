@@ -1,6 +1,9 @@
 use anyhow::{Result, ensure};
 use clap::Subcommand;
-use swarmit::rpc::{ListFailedTasksRequest, ListFailedTasksResponse};
+use swarmit::{
+    rpc::{GetTaskRequest, ListFailedTasksRequest, ListFailedTasksResponse, TaskState},
+    store::TaskDetails,
+};
 
 use super::connect::{Project, json, text, utc};
 
@@ -12,6 +15,14 @@ pub enum Command {
     Add(edit::Add),
     /// Delete a pending or failed task with no remaining successors.
     Delete(edit::Delete),
+    /// Inspect a task's payload, grants and direct prerequisites as a project administrator.
+    Show {
+        /// Task ID from the dashboard, status or task failures.
+        #[arg(value_name = "ID")]
+        task_id: String,
+        #[command(flatten)]
+        project: Project,
+    },
     /// List failed tasks, their open questions and blocked successors.
     Failures(Project),
 }
@@ -21,6 +32,23 @@ impl Command {
         match self {
             Self::Add(args) => args.run().await,
             Self::Delete(args) => args.run().await,
+            Self::Show { task_id, project } => {
+                let s = project.open()?;
+                let body = GetTaskRequest {
+                    project_id: s.project.clone(),
+                    request_id: s.request_id.clone(),
+                    task_id,
+                };
+                s.invoke(
+                    &body,
+                    |mut client, request| async move { client.get_task(request).await },
+                    |out, reply, machine| {
+                        ensure!(reply.task_id == body.task_id, "unexpected task in response");
+                        show(out, TaskDetails::try_from(reply)?, machine)
+                    },
+                )
+                .await
+            }
             Self::Failures(project) => {
                 let s = project.open()?;
                 s.invoke(
@@ -35,6 +63,32 @@ impl Command {
             }
         }
     }
+}
+
+fn show(out: &mut dyn std::io::Write, task: TaskDetails, machine: bool) -> Result<()> {
+    if machine {
+        out.write_all(&task.encode_json()?)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    let deps = if task.depends_on.is_empty() {
+        "none".to_owned()
+    } else {
+        task.depends_on.join(", ")
+    };
+    let payload = std::str::from_utf8(&task.payload)?;
+    let scope = serde_json::to_string(&task.scope)?;
+    writeln!(
+        out,
+        "{}  version {}  {}",
+        text(&task.task_id),
+        task.node_version,
+        TaskState::from(task.status).as_str_name()
+    )?;
+    writeln!(out, "  Depends on  {}", text(&deps))?;
+    writeln!(out, "  Payload     {}", text(payload))?;
+    writeln!(out, "  Scope       {}", text(&scope))?;
+    Ok(())
 }
 
 fn failures(

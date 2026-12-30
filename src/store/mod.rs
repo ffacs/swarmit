@@ -41,7 +41,7 @@ pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Renewal};
 pub use maintenance::{
     Execution, MaintenanceInput, MaintenanceJob, MaintenanceProposal, MaintenanceResult, Operation,
 };
-pub use status::{Decision, ProjectStatus, TaskStatus};
+pub use status::{Decision, ProjectStatus, TaskDetails, TaskStatus};
 pub use tasks::{Access, Grant, NewTask, ProposedTask, TaskCreated, TaskDeleted};
 pub(crate) use tasks::{allows, valid_component, valid_path};
 

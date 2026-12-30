@@ -27,6 +27,25 @@ pub struct TaskStatus {
     pub needs_answer: bool,
 }
 
+/// Administrator view of a single task. Use `encode_json` to embed its
+/// original payload without converting numbers or changing whitespace.
+#[derive(Debug, Serialize)]
+pub struct TaskDetails {
+    pub task_id: String,
+    pub node_version: u64,
+    pub status: Status,
+    pub depends_on: Vec<String>,
+    #[serde(serialize_with = "graph::json_value")]
+    pub payload: Vec<u8>,
+    pub scope: Vec<Grant>,
+}
+
+impl TaskDetails {
+    pub fn encode_json(&self) -> serde_json::Result<Vec<u8>> {
+        crate::json::encode(self)
+    }
+}
+
 /// Shared by live status and fresh empty-queue polls. A ready or blocked
 /// PENDING task is unfinished, even when no active attempt exists.
 pub(super) fn complete(db: &Connection, project: &str) -> Result<bool> {
@@ -38,6 +57,42 @@ pub(super) fn complete(db: &Connection, project: &str) -> Result<bool> {
 }
 
 impl Store {
+    /// Like project_status, this live read never saves a replay receipt.
+    pub fn get_task(&mut self, call: Call<'_>, task: &str) -> Result<TaskDetails> {
+        call.authorize(Role::Admin)?;
+        self.reclaim_due(call.project)?;
+        let db = self.db.transaction()?;
+        let (node_version, status, payload, scope) = db
+            .query_row(
+                "SELECT node_version,status,payload,scope FROM tasks
+                 WHERE project_id=?1 AND task_id=?2",
+                [call.project, task],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, Vec<u8>>(3)?)),
+            )
+            .optional()?
+            .ok_or(Rejection::MissingTask)?;
+        // As in project status, the target can be historical. Only exclude
+        // retired prerequisites, including old edges left behind by a split.
+        let depends_on = db
+            .prepare(
+                "SELECT e.depends_on FROM dependencies e
+                 JOIN tasks p ON p.project_id=e.project_id AND p.task_id=e.depends_on
+                 WHERE e.project_id=?1 AND e.task_id=?2 AND p.status NOT IN ('DELETED','REPLACED')
+                 ORDER BY e.depends_on",
+            )?
+            .query_map([call.project, task], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        db.commit()?;
+        Ok(TaskDetails {
+            task_id: task.to_owned(),
+            node_version,
+            status,
+            depends_on,
+            payload,
+            scope: serde_json::from_slice(&scope)?,
+        })
+    }
+
     /// GetProjectStatus is a live read. Its request ID is never a cache key.
     pub fn project_status(&mut self, call: Call<'_>) -> Result<ProjectStatus> {
         call.authorize(Role::Member)?;

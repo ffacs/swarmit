@@ -29,7 +29,7 @@ pub struct TaskView {
 
 // The graph is an agent view. Internal receipts continue to fingerprint
 // the original bytes, including any surrounding whitespace.
-fn json_value<S: serde::Serializer>(
+pub(super) fn json_value<S: serde::Serializer>(
     bytes: &[u8],
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {

@@ -28,6 +28,74 @@ fn needs_help() -> swarmit::store::Result<Store> {
 }
 
 #[tokio::test]
+async fn show_reads_failed_and_waiting_tasks_before_rebuilding_them() {
+    let (master, _, _, thread) = support::setup(needs_help).await;
+    let live = grpc::Running::start(master).await;
+    let dir = tempfile::tempdir().unwrap();
+    let as_user = |who| client(dir.path(), &live.endpoint, who);
+    let owner = || as_user("owner");
+    let list = json(owner().args(["task", "failures"])).await;
+    let failed = &list["tasks"][0];
+    let id = failed["task_id"].as_str().unwrap();
+    let child = failed["successors"][0].as_str().unwrap();
+    let show = [
+        "task",
+        "show",
+        id,
+        "--project",
+        "survey",
+        "--request-id",
+        "inspect",
+    ];
+    let detail = json(owner().args(show)).await;
+    assert_eq!(
+        detail,
+        serde_json::json!({
+            "task_id": id, "node_version": 3, "status": "FAILED",
+            "depends_on": [], "payload": true, "scope": []
+        })
+    );
+    let waiting = json(owner().args(["task", "show", child])).await;
+    assert_eq!(waiting["depends_on"], serde_json::json!([id]));
+    let text = success(owner().args(["task", "show", child])).await;
+    assert!(text.contains(&format!("{child}  version 1  PENDING")));
+    assert!(text.contains(id) && text.contains("false") && text.contains("[]"));
+    failure(as_user("member").args(show), "PermissionDenied").await;
+    failure(owner().args(["task", "show", "missing"]), "MISSING_TASK").await;
+
+    success(owner().args(["task", "delete", child])).await;
+    success(owner().args([
+        "task",
+        "delete",
+        id,
+        "--expected-node-version",
+        &detail["node_version"].to_string(),
+    ]))
+    .await;
+    let retired = json(owner().args(show)).await;
+    assert_eq!(retired["status"], "DELETED");
+    assert_eq!(retired["node_version"], 4);
+    assert_eq!(retired["payload"], detail["payload"]);
+
+    let revised = json(owner().args(["task", "add", "--payload", r#""use r42""#])).await;
+    let new_id = revised["task_id"].as_str().unwrap();
+    let rebuilt = json(owner().args([
+        "task",
+        "add",
+        "--payload",
+        &waiting["payload"].to_string(),
+        "--depends-on",
+        new_id,
+    ]))
+    .await;
+    let current = json(owner().args(["task", "show", rebuilt["task_id"].as_str().unwrap()])).await;
+    assert_eq!(current["payload"], waiting["payload"]);
+    assert_eq!(current["depends_on"], serde_json::json!([new_id]));
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn review_and_delete_use_the_exact_failed_version_and_request_identity() {
     let (master, auth, writer, thread) = support::setup(needs_help).await;
     let live = grpc::Running::start(master).await;

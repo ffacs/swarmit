@@ -25,6 +25,7 @@ fn contract_has_every_operation_and_only_three_streams_with_no_caller_claims() {
         .unwrap();
     let names = [
         "GetProjectStatus",
+        "GetTask",
         "AddTask",
         "DeleteTask",
         "ListFailedTasks",

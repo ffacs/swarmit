@@ -17,7 +17,7 @@ Project member (Web UI) ⇄ GetProjectStatus ─────────⇄ Mast
 Maintenance timer       ── review the graph ─────────▶ Master ──▶ Maintainer
 
 Project administrator ── AddTask / DeleteTask ─────────────────▶ Master
-Project administrator ⇄ ListFailedTasks ───────────────────────⇄ Master
+Project administrator ⇄ GetTask / ListFailedTasks ─────────────⇄ Master
 Slave 1..N            ⇄ WaitForTask / ClaimTask ──────────────⇄ Master
                       ⇄ RenewLease / DeliverTask ─────────────⇄ Master
                       ⇄ UploadAttachment / DownloadAttachment ⇄ Master
@@ -318,6 +318,7 @@ The Master exposes project, administration and Slave operations. Task dispatch a
 ```protobuf
 service MasterService {
   rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
+  rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
   rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
@@ -333,12 +334,13 @@ service MasterService {
 Every call carries `project_id` and `request_id`. The Master derives the caller from the authenticated connection and checks access within that project.
 
 - Members can read project status.
-- Administrators have member access and can call `AddTask`, `DeleteTask` and `ListFailedTasks`. The user's agent needs this role to add or delete nodes.
+- Administrators have member access and can call `GetTask`, `AddTask`, `DeleteTask` and `ListFailedTasks`. The user's agent needs this role to inspect task contents and revise nodes.
 - Enrolled Slaves receive assignments, renew their own leases, transfer files for their assignments and deliver results. The Master handles Maintainer proposals internally.
 
 | Method | Additional request fields | Successful response |
 | --- | --- | --- |
 | `GetProjectStatus` | None | [Project status](#project-status) with task progress and pending decisions |
+| `GetTask` | `task_id` | [Task details](#task-details) with the original payload, grants and current direct prerequisites |
 | `AddTask` | `depends_on`, `payload` and optional `scope` | New `task_id` and state |
 | `DeleteTask` | `task_id` and an optional `expected_node_version`, required for a failed leaf | `task_id` and `DELETED` |
 | `ListFailedTasks` | None | Current failures with their node versions and [details for review](#42-human-intervention) |
@@ -377,9 +379,17 @@ Follow split mappings from historical tasks to their replacements. Count each cu
 
 A status read never calls `ClaimTask`, reserves work or starts an agent. Refresh even when `graph_version` is unchanged. A Worker can finish without changing any edge.
 
+### Task details
+
+`GetTask` reads one task in the requested project, including a `DELETED` or `REPLACED` task in history. Only project administrators can use this gRPC call or its CLI command, `swarmit task show <ID> --project <project>`. A missing ID in that project returns `MISSING_TASK`. The Web dashboard and member status response expose neither payloads nor grants.
+
+The Master reads `task_id`, `node_version`, `status`, `depends_on`, `payload` and `scope` from one snapshot. As in `GetProjectStatus`, direct prerequisites include completed tasks and exclude deleted or replaced tasks. After a split, a successor lists the new exit tasks. Even for a historical task, the list reflects which prerequisites remain active at query time.
+
+The CLI's `--json` output embeds the original payload bytes as a JSON value, preserving whitespace, large numbers and explicit `null`. The separate `scope` array preserves grant order, access modes and paths. Each grant uses the same form as `task add --grant`.
+
 ### Request identity and replay
 
-`GetProjectStatus` is a live read. Each call, including a retry, reads the latest state under the caller's current permissions. Its request ID is for tracing. This avoids storing a copy of the project on every refresh.
+`GetProjectStatus` and `GetTask` are live reads. Each call, including a retry, checks the caller's current permissions and processes expired leases before reading the latest state. The request ID is for tracing. Neither call stores a replay receipt.
 
 `WaitForTask` and its follow-up `ClaimTask` share one `request_id`. Idle stream updates create no receipt. The Master commits the binding under the `ClaimTask` key before sending `ASSIGNED`. On a transport error, reconnect with the same ID to recover a committed binding or resume waiting. A clean end without `ASSIGNED` means assignment preparation failed. Start each new wait with a fresh ID.
 
@@ -683,6 +693,8 @@ The list shows one row per task, oldest failure first. Each row includes the tas
 In the [survey example](#reporting-a-failure), `count` can finish while `pick` blocks `writer`. Once no automatic work remains, the Master sends `BLOCKED` with the failed task ID and reason to waiting Slaves.
 
 **Agree on revised instructions.** The user reviews the failure on the dashboard and discusses it with their own agent outside Swarmit. Suppose the user confirms that only quotes from `r42` and `r57` are approved for export `r1`. The agent uses its project administrator credential to revise the affected work.
+
+Before deleting any nodes, the agent calls [`GetTask`](#task-details) for `pick` and `writer`. It checks the reviewed version and saves both payloads, the grants and the direct prerequisites so it can map old task IDs to their replacements.
 
 1. **Delete affected tasks from the leaves inward.** Only a `PENDING` or `FAILED` task with no active successors is [eligible for deletion](#21-adding-tasks-changing-dependencies-and-deleting-tasks). The agent calls `DeleteTask` for the waiting `writer` first. If the user reviewed version 3 of `pick`, the agent then deletes `pick` with `expected_node_version` set to 3. The Master removes `pick` from the failure list and retains both deleted tasks in history.
 2. **Add new tasks in dependency order.** The agent calls `AddTask` with `prepare` as the prerequisite, the approved source IDs and export revision in the payload, and the required artifact scope. It then adds a new writing task with `count` and the new quote selection task ID as prerequisites. The Master gives each new task its own ID. It never reconnects dependencies automatically after deletion.

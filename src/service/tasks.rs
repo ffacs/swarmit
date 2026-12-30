@@ -19,6 +19,27 @@ pub(crate) fn scope(grants: &[rpc::Grant]) -> Result<Vec<store::Grant>, store::R
 }
 
 impl Master {
+    pub async fn get_task(
+        &self,
+        request: Request<rpc::GetTaskRequest>,
+    ) -> Result<Response<rpc::GetTaskResponse>, Status> {
+        let (auth, body) =
+            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        let task = auth
+            .execute(move |s, c| s.get_task(c, &body.task_id))
+            .await?;
+        let reply = rpc::GetTaskResponse {
+            task_id: task.task_id,
+            node_version: task.node_version,
+            status: rpc::TaskState::from(task.status).into(),
+            depends_on: task.depends_on,
+            payload: task.payload,
+            scope: task.scope.into_iter().map(Into::into).collect(),
+        };
+        auth.check()?;
+        Ok(Response::new(reply))
+    }
+
     pub async fn add_task(
         &self,
         request: Request<rpc::AddTaskRequest>,
@@ -91,6 +112,36 @@ impl Master {
         let tasks = failed.into_iter().map(Into::into).collect();
         auth.check()?;
         Ok(Response::new(rpc::ListFailedTasksResponse { tasks }))
+    }
+}
+
+impl TryFrom<rpc::GetTaskResponse> for store::TaskDetails {
+    type Error = Status;
+
+    fn try_from(reply: rpc::GetTaskResponse) -> Result<Self, Status> {
+        if reply.task_id.trim().is_empty() || reply.node_version == 0 {
+            return Err(Status::data_loss("missing task identity or version"));
+        }
+        let status = match reply.status() {
+            rpc::TaskState::Pending => schedule::Status::Pending,
+            rpc::TaskState::Running => schedule::Status::Running,
+            rpc::TaskState::Done => schedule::Status::Done,
+            rpc::TaskState::Failed => schedule::Status::Failed,
+            rpc::TaskState::Replaced => schedule::Status::Replaced,
+            rpc::TaskState::Deleted => schedule::Status::Deleted,
+            rpc::TaskState::Unspecified => return Err(Status::data_loss("invalid task state")),
+        };
+        if !crate::json::valid(&reply.payload) {
+            return Err(Status::data_loss("invalid task payload"));
+        }
+        Ok(Self {
+            task_id: reply.task_id,
+            node_version: reply.node_version,
+            status,
+            depends_on: reply.depends_on,
+            payload: reply.payload,
+            scope: scope(&reply.scope).map_err(|_| Status::data_loss("invalid task scope"))?,
+        })
     }
 }
 

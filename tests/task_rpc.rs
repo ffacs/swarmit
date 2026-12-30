@@ -45,6 +45,18 @@ async fn all_task_administration_checks_the_current_role_before_validation_or_re
         .await
         .unwrap()
         .into_inner();
+    let inspect = GetTaskRequest {
+        project_id: "survey".into(),
+        request_id: "inspect".into(),
+        task_id: saved.task_id.clone(),
+    };
+    let details = server
+        .get_task(request("owner", inspect.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(details.payload, b"null");
+    assert_eq!(details.status(), TaskState::Pending);
     server
         .list_failed_tasks(request("owner", failures("read")))
         .await
@@ -55,6 +67,14 @@ async fn all_task_administration_checks_the_current_role_before_validation_or_re
         .unwrap();
     auth.replace(&config("member")).unwrap();
     for caller in ["owner", "member", "worker"] {
+        assert_eq!(
+            server
+                .get_task(request(caller, inspect.clone()))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
         assert_eq!(
             server
                 .add_task(request(caller, add_request("a", Some(b"null"))))

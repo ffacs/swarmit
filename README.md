@@ -62,10 +62,19 @@ Select the failed task to see every task it blocks. Each task appears once with 
 
 Project administrators can also see the failure reason and the Worker's question. Choose **复制问题信息** to copy these details, the failed task's ID, version and prerequisites, and the full list of blocked tasks with their dependencies. Paste them into your conversation with your own agent. For example, you might tell it that only `r42` and `r57` from export `r1` are approved for quotation.
 
-If you agree to [revise the task](DESIGN.md#42-human-intervention), your agent can use an administrator token to replace it. Only `PENDING` or `FAILED` tasks with no active successors can be deleted. Suppose you reviewed version 3 of `pick`.
+If you agree to [revise the task](DESIGN.md#42-human-intervention), have your agent use a project administrator token to inspect each affected task **before deleting anything**. For example, with the task IDs saved in `pick_id` and `writer_id`, it can run these read-only commands.
+
+```sh
+swarmit task show "$pick_id" --project survey --json
+swarmit task show "$writer_id" --project survey --json
+```
+
+Each result includes `task_id`, `node_version`, `status`, the direct prerequisites in `depends_on`, the original JSON `payload` and the resource grants in `scope`. Save these details while the dependency links are still visible. Omit `--json` for a terminal summary.
+
+Only `PENDING` or `FAILED` tasks with no active successors can be deleted. Suppose you reviewed version 3 of `pick`.
 
 1. Your agent uses `swarmit task delete` to remove the waiting `writer` first. It can then delete `pick`, passing the required `--expected-node-version 3` for the failed task.
-2. It uses `swarmit task add` to create a new quote selection task that depends on `prepare` and includes the approved IDs. It then recreates `writer` with `count` and the new task ID as prerequisites.
+2. It uses `swarmit task add` to create a new quote selection task that depends on `prepare` and includes the approved IDs. It then recreates `writer` with `count` and the new task ID as prerequisites. It passes the grants still needed from each saved `scope` as separate `--grant` JSON objects.
 
 The Master keeps the deleted tasks in history. Each new task gets its own ID, so your agent must specify its dependencies explicitly.
 

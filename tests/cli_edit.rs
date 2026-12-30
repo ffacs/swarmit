@@ -47,6 +47,17 @@ async fn payloads_arrive_verbatim_and_only_explicit_grants_reach_the_claim() {
     let receipt = json(owner().args(args).arg("task.json")).await;
     assert_eq!(receipt["status"], "PENDING");
     let id = receipt["task_id"].as_str().unwrap();
+    let detail = success(owner().args(["task", "show", id, "--json"])).await;
+    assert!(detail.contains(std::str::from_utf8(raw).unwrap()));
+    let shown: serde_json::Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(shown["payload"]["x"], 9007199254740993_u64);
+    assert_eq!(
+        shown["scope"],
+        serde_json::json!([
+            {"id":"index","access":"write","paths":["public"]},
+            {"id":"index","access":"read","paths":[]}
+        ])
+    );
     let replay = json(
         owner()
             .args(args)

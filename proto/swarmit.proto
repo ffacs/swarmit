@@ -7,6 +7,8 @@ package swarmit.v1;
 // operation with its original request_id. New waits and heartbeats need new IDs.
 service MasterService {
   rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
+  // Administrator-only live read, including tasks retained in history.
+  rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
   rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
@@ -93,6 +95,23 @@ message Grant {
   string id = 1;
   Access access = 2;
   repeated string paths = 3;
+}
+
+message GetTaskRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+}
+
+message GetTaskResponse {
+  string task_id = 1;
+  uint64 node_version = 2;
+  TaskState status = 3;
+  // The same direct prerequisites as GetProjectStatus, including DONE tasks.
+  repeated string depends_on = 4;
+  // The original UTF-8 JSON bytes and explicit artifact grants.
+  bytes payload = 5;
+  repeated Grant scope = 6;
 }
 
 // Task data is exactly one UTF-8 JSON value. Explicit null is the four

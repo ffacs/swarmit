@@ -23,7 +23,14 @@ fn live_reads_never_consume_work_and_follow_execution_without_graph_changes() {
     assert_eq!(initial.tasks[1].unfinished, std::slice::from_ref(&a));
     assert_eq!(initial.tasks[0].status, Status::Pending);
     assert!(!initial.project_complete);
+    let details = store.get_task(admin("read"), &a).unwrap();
+    assert_eq!(details.status, Status::Pending);
+    assert_eq!(details.payload, b"true");
     let job = claim(&mut store, "s", "a");
+    assert_eq!(
+        store.get_task(admin("read"), &a).unwrap().status,
+        Status::Running
+    );
     assert_eq!(
         store.project_status(reader).unwrap().tasks[0].status,
         Status::Running
@@ -52,6 +59,90 @@ fn live_reads_never_consume_work_and_follow_execution_without_graph_changes() {
         )
         .unwrap();
     assert_eq!(receipts, 0);
+}
+
+#[test]
+fn task_details_follow_status_edges_after_split_and_deletion() {
+    let mut store = Store::open(":memory:").unwrap();
+    let done = add(&mut store, "prepare", b"1", &[]);
+    let parent = add(&mut store, "parent", b"2", &[&done]);
+    let writer = add(&mut store, "writer", b"3", &[&parent, &done]);
+    let read = admin("inspect");
+    let first = claim(&mut store, "s", "prepare");
+    success(&mut store, "s", "prepared", &first, b"null");
+    let second = claim(&mut store, "s", "parent");
+    let split = Outcome::Split {
+        tasks: vec![ProposedTask {
+            id: "pick".into(),
+            task: NewTask {
+                payload: b"null".to_vec(),
+                depends_on: vec![],
+                scope: vec![],
+            },
+        }],
+    };
+    let result = store
+        .deliver_task(slave("s", "split"), &second.binding, &split)
+        .unwrap();
+    let pick = &result.replacements["pick"];
+    let mut expected = vec![done.clone(), pick.clone()];
+    expected.sort();
+    let task = store.get_task(read, &writer).unwrap();
+    assert_eq!(task.depends_on, expected);
+    assert_eq!(task.node_version, 2);
+    assert_eq!(
+        store.get_task(read, pick).unwrap().depends_on,
+        std::slice::from_ref(&done)
+    );
+    assert_eq!(
+        store.get_task(read, &parent).unwrap().status,
+        Status::Replaced
+    );
+
+    store
+        .delete_task(admin("remove-writer"), &writer, None)
+        .unwrap();
+    store.delete_task(admin("remove-pick"), pick, None).unwrap();
+    let history = store.get_task(read, &writer).unwrap();
+    assert_eq!(history.status, Status::Deleted);
+    assert_eq!(history.payload, b"3");
+    assert_eq!(history.depends_on, [done]);
+    for row in store.project_status(read).unwrap().tasks {
+        let detail = store.get_task(read, &row.task_id).unwrap();
+        assert_eq!(detail.task_id, row.task_id);
+        assert_eq!(detail.node_version, row.node_version);
+        assert_eq!(detail.status, row.status);
+        assert_eq!(detail.depends_on, row.depends_on);
+    }
+}
+
+#[test]
+fn only_a_project_admin_can_read_task_details_and_observe_lease_expiry() {
+    let clock = Clock::default();
+    let mut store = clock.open(":memory:");
+    let id = add(&mut store, "task", b"null", &[]);
+    let read = admin("inspect");
+    claim(&mut store, "s", "claim");
+    clock.set(100);
+    for caller in [member("alice", "read"), slave("s", "read")] {
+        assert!(matches!(store.get_task(caller, &id), Err(Error::Forbidden)));
+    }
+    let other = Call {
+        project: "library",
+        ..read
+    };
+    assert!(matches!(
+        store.get_task(other, &id),
+        Err(Error::Rejected(Rejection::MissingTask))
+    ));
+    assert!(store.schedule("survey").unwrap().next_ready().is_none());
+    let detail = store.get_task(read, &id).unwrap();
+    assert_eq!(detail.status, Status::Pending);
+    assert_eq!(detail.node_version, 3);
+    assert_eq!(
+        store.schedule("survey").unwrap().next_ready(),
+        Some(id.as_str())
+    );
 }
 
 #[test]
