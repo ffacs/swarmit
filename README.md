@@ -94,7 +94,7 @@ The receipt contains one `graph_version` and a `mapping` from local IDs to perma
 
 The Master schedules these tasks directly. By default, it serves a read-only dashboard at [http://127.0.0.1:7330](http://127.0.0.1:7330). Enter the project ID (`survey`) and your access token. The dashboard refreshes automatically. Project members can inspect dependencies, see what blocks each task and review the history of deleted and replaced tasks.
 
-Open **依赖图** to follow the arrows from prerequisites to successors. Select a node to highlight its direct connections and inspect the full ID. Enter a name or a complete or partial task ID and choose **定位** to find it across current tasks and history. Use **下一项** to cycle through matches.
+Open **依赖图** to follow the arrows from prerequisites to successors. Select a node to highlight its direct connections and inspect the full ID. Enter a name or a complete or partial task ID and choose **定位** to find it across current tasks and history. Use **下一项** to cycle through matches across all pages. **历史记录** loads deleted and replaced tasks on demand, 50 per page.
 
 The **Slave 状态** row counts idle connections waiting for an assignment and active leases. A lease can stay active through a disconnect. Administrators can select a current or historical task to see each attempt's executor, times, outcome and any failure or question. Older attempts may have no recorded start time.
 

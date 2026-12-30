@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE INDEX IF NOT EXISTS unfinished_tasks ON tasks(project_id)
     WHERE status NOT IN ('DONE','DELETED','REPLACED');
+CREATE INDEX IF NOT EXISTS current_tasks ON tasks(project_id,creation_order)
+    WHERE status NOT IN ('DELETED','REPLACED');
+CREATE INDEX IF NOT EXISTS historical_tasks ON tasks(project_id,creation_order)
+    WHERE status IN ('DELETED','REPLACED');
 
 CREATE TABLE IF NOT EXISTS task_names (
     project_id TEXT NOT NULL,

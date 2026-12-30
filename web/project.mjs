@@ -19,7 +19,10 @@ function indexTasks(result, previous) {
   // Map replacement preserves creation order. A reset drops all rows from
   // the old writer, including any remembered history and dependency links.
   const byId = new Map(result.delta ? previous.byId : []);
-  for (const task of result.tasks) byId.set(task.task_id, task);
+  for (const task of result.tasks) {
+    if (result.current_only && ["DELETED", "REPLACED"].includes(task.status)) byId.delete(task.task_id);
+    else byId.set(task.task_id, task);
+  }
   if (result.delta) result.tasks = Array.from(byId.values());
   const current = [], history = [], successors = new Map(), failed = new Map();
   const counts = { DONE: 0, RUNNING: 0, READY: 0, WAITING: 0, FAILED: 0 };
@@ -46,7 +49,7 @@ function indexTasks(result, previous) {
 
 export async function readProject(api, previous) {
   const { result, role, caller_id } = await api.prepare({
-    method: "GetProjectStatus", updates: true, since: previous?.status.cursor,
+    method: "GetProjectStatus", updates: true, current_only: true, since: previous?.status.cursor,
   }).send();
   const view = {
     status: result, role, caller: caller_id, failures: new Map(), ...indexTasks(result, previous),
@@ -136,6 +139,26 @@ export function matchingTasks(view, query) {
   if (!key) return [];
   return view.status.tasks.filter(task => task.task_id.toLowerCase().includes(key)
     || task.name?.toLowerCase().includes(key));
+}
+
+export async function readHistoryPage(api, query, page) {
+  const { role, result } = await api.prepare({ method: "GetProjectHistory", query, page }).send();
+  if (result.page !== page) throw new ApiError("INVALID_RESPONSE");
+  return { ...result, query, role, total: Number(result.total) };
+}
+
+// Locate the next match across current tasks and all filtered history
+// pages. Only the visible page needs to be kept in memory.
+export function searchPosition(view, query, selected, history) {
+  const matches = matchingTasks(view, query);
+  const total = matches.length + (history?.total ?? 0);
+  let index = matches.findIndex(t => t.task_id === selected);
+  const past = history?.tasks.findIndex(t => t.task_id === selected) ?? -1;
+  if (past >= 0) index = matches.length + history.page * history.page_size + past;
+  const next = total ? (index + 1) % total : 0;
+  if (next < matches.length || !total) return { index, total, id: matches[next]?.task_id };
+  const offset = next - matches.length;
+  return { index, total, page: Math.floor(offset / history.page_size), row: offset % history.page_size };
 }
 
 export function blockedTasks(view, task) {

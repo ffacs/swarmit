@@ -139,3 +139,57 @@ async fn rollbacks_leave_no_marker_and_retirement_also_updates_historical_links(
     assert_eq!(last["tasks"][1]["depends_on"], json!([]));
     thread.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn current_baselines_omit_history_and_search_pages_older_tasks_by_literal_name_or_id() {
+    let (_, auth, writer, thread) = support::setup(|| {
+        let mut s = Store::open(":memory:")?;
+        for i in 0..52 {
+            let task = s.add_named_task(
+                admin(&i.to_string()),
+                &NewTask {
+                    depends_on: vec![],
+                    payload: br#""hidden""#.to_vec(),
+                    scope: vec![],
+                },
+                Some(&format!("Report {i}%")),
+            )?;
+            s.delete_task(admin(&i.to_string()), &task.task_id, None)?;
+        }
+        add(&mut s, "live", b"true", &[]);
+        Ok(s)
+    })
+    .await;
+    let app = api(&auth, &writer);
+    let op = json!({"method":"GetProjectStatus","updates":true,"current_only":true});
+    let first = call(&app, "member", "read", op, 200).await;
+    let current = &first["result"];
+    assert_eq!(current["tasks"].as_array().unwrap().len(), 1);
+    let all = updates(&app, &current["cursor"]).await;
+    assert_eq!(all["delta"], false);
+    assert_eq!(all["tasks"].as_array().unwrap().len(), 53);
+    let page = |page, query: &str| {
+        call(
+            &app,
+            "member",
+            "read",
+            json!({"method":"GetProjectHistory","query":query,"page":page}),
+            200,
+        )
+    };
+    let latest = page(0, "").await;
+    assert_eq!(latest["result"]["tasks"][0]["name"], "Report 51%");
+    assert_eq!(latest["result"]["total"], "52");
+    assert_eq!(latest["result"]["tasks"].as_array().unwrap().len(), 50);
+    assert!(!latest.to_string().contains("hidden"));
+    let older = page(1, "").await;
+    assert_eq!(older["result"]["tasks"].as_array().unwrap().len(), 2);
+    let last = &older["result"]["tasks"][1];
+    assert_eq!(last["name"], "Report 0%");
+    assert_eq!(page(0, "REPORT 0%").await["result"]["tasks"], json!([last]));
+    let id = last["task_id"].as_str().unwrap();
+    assert_eq!(page(0, id).await["result"]["tasks"], json!([last]));
+    assert_eq!(page(0, "_").await["result"]["total"], "0");
+    assert_eq!(page(2, "").await["result"]["tasks"], json!([]));
+    thread.shutdown().await.unwrap();
+}

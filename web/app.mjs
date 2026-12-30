@@ -1,6 +1,6 @@
 import { ProjectApi } from "./api.mjs";
 import { drawGraph } from "./graph.mjs";
-import { blockedTasks, elapsed, issueText, matchingTasks, readAttempts, readDashboard, state } from "./project.mjs";
+import { blockedTasks, elapsed, issueText, readAttempts, readDashboard, readHistoryPage, searchPosition, state } from "./project.mjs";
 
 const byId = id => document.getElementById(id);
 const labels = {
@@ -18,6 +18,7 @@ const errors = {
 const message = error => errors[error.code] || "无法同步项目，请检查与 Master 的连接。";
 let api, view, selected, timer;
 let mode = "current";
+let historyPage, historyTimer, historyRequest;
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -36,6 +37,8 @@ function badge(task) {
 
 function disconnect(error) {
   clearTimeout(timer);
+  clearTimeout(historyTimer);
+  historyPage = historyRequest = undefined;
   api?.close();
   api = view = selected = undefined;
   mode = "current";
@@ -73,13 +76,28 @@ function openDashboard() {
     };
   }
   byId("filter").onchange = () => showTasks("current", selected);
-  byId("query").oninput = search;
-  byId("lookup").onsubmit = event => {
+  byId("previous").onclick = () => loadPage(historyPage.page - 1);
+  byId("next").onclick = () => loadPage(historyPage.page + 1);
+  byId("query").oninput = () => {
+    clearTimeout(historyTimer);
+    historyRequest = undefined;
+    search();
+    if (mode === "history" || queryText()) historyTimer = setTimeout(() => loadPage(0), 220);
+  };
+  byId("lookup").onsubmit = async event => {
     event.preventDefault();
-    const matches = search();
-    if (!matches.length) return;
-    const index = matches.findIndex(t => t.task_id === selected);
-    follow(matches[(index + 1) % matches.length].task_id);
+    const client = api, query = queryText(), from = selected;
+    if (!query) return;
+    clearTimeout(historyTimer);
+    if (!pageFor(query) && !await loadPage(0)) return;
+    if (client !== api || queryText() !== query) return;
+    const next = searchPosition(view, query, from, pageFor(query));
+    if (!next.total) return;
+    if (next.id) return follow(next.id);
+    if (historyPage.page !== next.page && !await loadPage(next.page)) return;
+    if (client === api && queryText() === query && historyPage?.tasks[next.row]) {
+      follow(historyPage.tasks[next.row].task_id);
+    }
   };
   byId("back").onclick = () => byId("rows").querySelector('[aria-pressed="true"]')?.focus();
 }
@@ -104,15 +122,20 @@ async function refresh() {
     const changed = !view || view.role !== next.role ||
       view.detailError !== next.detailError || view.failures.size !== next.failures.size ||
       next.changes?.length !== 0;
+    const reset = !view || next.changes === null || view.status.graph_version !== next.status.graph_version;
+    const pageNumber = pageFor(queryText())?.page ?? 0;
+    if (reset) historyPage = historyRequest = undefined;
     view = next;
     byId("stale").textContent = "";
     byId("updated").classList.remove("offline");
     byId("updated").textContent = "上次同步 " + new Date().toLocaleTimeString("zh-CN");
     renderSummary();
-    if (changed) showTasks(mode, selected);
+    if (changed || reset) showTasks(mode, selected, pageNumber);
     else if (byId("attempts")?.dataset.refresh === "true") {
-      loadAttempts(view.byId.get(selected), byId("attempts"));
+      const task = view.byId.get(selected) ?? historyPage?.tasks.find(t => t.task_id === selected);
+      if (task) loadAttempts(task, byId("attempts"));
     }
+    if (!historyRequest && !pageFor(queryText()) && (queryText() || mode === "history")) loadPage(pageNumber, selected);
   }
   byId("reload").disabled = false;
   timer = setTimeout(refresh, 5000);
@@ -136,18 +159,57 @@ function renderSummary() {
       "有任务已就绪，暂无 Slave 等待领取" : "";
 }
 
-function search() {
-  const query = byId("query").value.trim();
-  const matches = matchingTasks(view, query);
-  const index = matches.findIndex(t => t.task_id === selected);
-  byId("matches").textContent = !query ? "" : !matches.length ? "未找到" :
-    index < 0 ? `${matches.length} 项` : `${index + 1} / ${matches.length}`;
-  byId("locate").disabled = !matches.length;
-  byId("locate").textContent = matches.length > 1 && index >= 0 ? "下一项" : "定位";
-  return matches;
+const queryText = () => byId("query").value.trim();
+const pageFor = query => historyPage?.query === query ? historyPage : undefined;
+
+async function loadPage(page, target) {
+  const client = api, query = queryText();
+  const request = historyRequest = readHistoryPage(client, query, page);
+  const current = () => client === api && historyRequest === request && query === queryText();
+  try {
+    const data = await request;
+    if (!current()) return false;
+    if (page > 0 && !data.tasks.length) return loadPage(0, target);
+    historyPage = data;
+    if (data.role !== "admin" && view.role === "admin") {
+      view.role = "member";
+      view.failures.clear();
+      delete view.pendingList;
+      renderSummary();
+      showTasks(mode, selected);
+    } else if (mode === "history") {
+      showTasks(mode, target);
+      byId("rows").scrollTop = 0;
+    } else search();
+    return true;
+  } catch (error) {
+    if (!current()) return false;
+    if (client.closed || error.denied) disconnect(error);
+    else {
+      if (mode === "history") {
+        historyPage = undefined;
+        byId("pages").hidden = true;
+        selectTask();
+        byId("rows").replaceChildren(element("p", message(error), "empty"));
+      }
+      byId("matches").textContent = "历史读取失败";
+    }
+    return false;
+  } finally {
+    if (historyRequest === request) historyRequest = undefined;
+  }
 }
 
-function showTasks(tab, target) {
+function search() {
+  const query = queryText(), page = query && pageFor(query);
+  const { index, total } = searchPosition(view, query, selected, page || undefined);
+  byId("matches").textContent = !query ? "" : !page ? "搜索中…" : !total ? "未找到" :
+    index < 0 ? `${total} 项` : `${index + 1} / ${total}`;
+  byId("locate").disabled = !query || Boolean(page && !total);
+  byId("locate").textContent = total > 1 && index >= 0 ? "下一项" : "定位";
+}
+
+function showTasks(tab, target, pageNumber = 0) {
   mode = tab;
   const past = tab === "history", graph = tab === "graph";
   for (const name of ["current", "graph", "history"]) {
@@ -157,9 +219,22 @@ function showTasks(tab, target) {
   filter.hidden = tab !== "current";
   byId("labels").hidden = graph;
   byId("direction").hidden = !graph;
-  const tasks = past ? view.history : view.current;
   const rows = byId("rows");
   rows.classList.toggle("diagram", graph);
+  const page = pageFor(queryText());
+  byId("pages").hidden = !past || !page || page.total <= page.page_size;
+  if (past && !page) {
+    rows.replaceChildren(element("p", "正在读取历史记录…", "empty"));
+    selectTask();
+    loadPage(pageNumber, target);
+    return;
+  }
+  if (past) {
+    byId("previous").disabled = page.page === 0;
+    byId("next").disabled = (page.page + 1) * page.page_size >= page.total;
+    byId("page").textContent = `第 ${page.page + 1} / ${Math.ceil(page.total / page.page_size)} 页 · 共 ${page.total} 项`;
+  }
+  const tasks = past ? page.tasks : view.current;
   if (graph && tasks.length) {
     const { canvas, buttons } = drawGraph(tasks, taskLabel, selectTask);
     rows.replaceChildren(canvas);
@@ -197,14 +272,17 @@ function showTasks(tab, target) {
 
 function follow(id) {
   byId("filter").value = "";
-  const past = view.history.some(t => t.task_id === id);
+  const past = !view.byId.has(id);
+  if (past && !pageFor(queryText())?.tasks.some(t => t.task_id === id)) {
+    byId("query").value = id;
+  }
   showTasks(past ? "history" : mode === "graph" ? "graph" : "current", id);
   byId("rows").querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 function taskLink(id, name) {
   const link = element("button", "", "link");
-  name ??= view.byId.get(id)?.name;
+  name ??= view.byId.get(id)?.name ?? historyPage?.tasks.find(t => t.task_id === id)?.name;
   if (name) link.append(element("span", name));
   link.append(element("code", id));
   link.onclick = () => follow(id);

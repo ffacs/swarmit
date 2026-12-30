@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ProjectApi } from "../../web/api.mjs";
-import { blockedTasks, elapsed, issueText, readAttempts, readDashboard, readProject, state } from "../../web/project.mjs";
+import { blockedTasks, elapsed, issueText, readAttempts, readDashboard, readHistoryPage, readProject, searchPosition, state } from "../../web/project.mjs";
 
 const failed = {
   task_id: "pick", status: "FAILED", node_version: "9007199254740993", depends_on: ["prepare"],
@@ -223,4 +223,31 @@ test("cursor polls merge changed rows and preserve indices on idle ticks", async
   assert.deepEqual(fresh.current, [parent]);
   assert.deepEqual(fresh.history, []);
   assert.equal(fresh.changes, null);
+});
+
+test("retired tasks leave the current index and search wraps across history pages", async () => {
+  const update = (cursor, delta, tasks) => Response.json({
+    role: "member", caller_id: "owner",
+    result: { project_id: "survey", graph_version: "7", current_only: true,
+      tasks, pending_decisions: [], cursor, delta },
+  });
+  const history = (page, ids) => Response.json({
+    role: "member", result: { page, page_size: 2, total: "3", graph_version: "7",
+      tasks: ids.map(task_id => ({ task_id, status: "DELETED" })) },
+  });
+  const { api, requests } = session(
+    update("first", false, [waiting, failed]),
+    update("second", true, [{ ...waiting, status: "DELETED" }]),
+    history(0, ["pick-old", "pick-older"]), history(1, ["pick-first"]),
+  );
+  const view = await readProject(api, await readProject(api));
+  assert.deepEqual(view.status.tasks, [failed]);
+  assert.equal(view.byId.has("write"), false);
+  assert.equal(JSON.parse(requests[0]).operation.current_only, true);
+  const page = await readHistoryPage(api, "pick", 0);
+  assert.deepEqual(searchPosition(view, "pick", "pick", page), { index: 0, total: 4, page: 0, row: 0 });
+  assert.deepEqual(searchPosition(view, "pick", "pick-older", page), { index: 2, total: 4, page: 1, row: 0 });
+  const last = await readHistoryPage(api, "pick", 1);
+  assert.deepEqual(searchPosition(view, "pick", "pick-first", last), { index: 3, total: 4, id: "pick" });
+  assert.deepEqual(JSON.parse(requests.at(-1)).operation, { method: "GetProjectHistory", query: "pick", page: 1 });
 });

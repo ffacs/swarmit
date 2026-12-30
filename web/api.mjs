@@ -35,6 +35,11 @@ function validResult(method, result) {
           id(result.cursor) && typeof result.delta === "boolean");
     case "GetProjectActivity":
       return [result.waiting_connections, result.active_leases].every(n => id(n) && /^\d+$/.test(n));
+    case "GetProjectHistory":
+      return id(result.graph_version) && Number.isInteger(result.page) && result.page >= 0 &&
+        Number.isInteger(result.page_size) && result.page_size > 0 && /^\d+$/.test(result.total) &&
+        Array.isArray(result.tasks) && result.tasks.length <= result.page_size &&
+        result.tasks.every(t => id(t?.task_id) && ["DELETED", "REPLACED"].includes(t.status));
     case "GetTaskHistory":
       return id(result.task_id) && id(result.node_version) && id(result.observed_at) &&
         Array.isArray(result.attempts) && result.attempts.every(a =>

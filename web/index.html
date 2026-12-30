@@ -117,13 +117,18 @@
           </div>
           <form class="lookup" id="lookup" role="search" autocomplete="off">
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M16 16l5 5"/></svg>
-            <input type="search" id="query" aria-label="搜索任务名称或 ID" placeholder="搜索任务名称或 ID" spellcheck="false" autocapitalize="off">
+            <input type="search" id="query" aria-label="搜索任务名称或 ID" placeholder="搜索任务名称或 ID" maxlength="240" spellcheck="false" autocapitalize="off">
             <span id="matches" role="status"></span>
             <button id="locate" disabled>定位</button>
           </form>
           <div class="row labels" id="labels" aria-hidden="true"><span>任务名称 / ID</span><span>状态</span><span>前置任务</span></div>
           <div id="direction" class="note" hidden>前置任务 → 后续任务 · 选择节点查看详情</div>
           <div id="rows"></div>
+          <nav id="pages" aria-label="历史记录分页" hidden>
+            <button id="previous">上一页</button>
+            <span id="page" role="status"></span>
+            <button id="next">下一页</button>
+          </nav>
         </section>
         <section class="panel info" id="info" aria-label="任务详情" tabindex="-1">
           <div class="info-title"><h2>任务详情</h2><button id="back">返回列表</button></div>

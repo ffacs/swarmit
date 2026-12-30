@@ -8,7 +8,15 @@ pub(super) enum Operation {
     GetProjectStatus {
         #[serde(default)]
         updates: bool,
+        #[serde(default)]
+        current_only: bool,
         since: Option<String>,
+    },
+    GetProjectHistory {
+        #[serde(default)]
+        page: u32,
+        #[serde(default)]
+        query: String,
     },
     GetProjectActivity {},
     GetTaskHistory {
@@ -39,7 +47,9 @@ struct FailureList {
 impl Operation {
     pub(super) fn role(&self) -> Role {
         match self {
-            Self::GetProjectStatus { .. } | Self::GetProjectActivity {} => Role::Member,
+            Self::GetProjectStatus { .. }
+            | Self::GetProjectHistory { .. }
+            | Self::GetProjectActivity {} => Role::Member,
             Self::GetTaskHistory { .. }
             | Self::AddTask { .. }
             | Self::ListFailedTasks {}
@@ -52,16 +62,23 @@ impl Operation {
             Self::GetProjectStatus {
                 updates: true,
                 since,
+                current_only,
             } => {
                 session
-                    .execute(move |s, c| s.dashboard(c, since.as_deref()))
+                    .execute(move |s, c| s.dashboard(c, since.as_deref(), current_only))
                     .await
             }
             Self::GetProjectStatus {
                 updates: false,
                 since: None,
+                current_only: false,
             } => session.execute(|s, c| s.project_status(c)).await,
             Self::GetProjectStatus { .. } => Err(Error::BAD_INPUT),
+            Self::GetProjectHistory { page, query } => {
+                session
+                    .execute(move |s, c| s.project_history(c, page, query.trim()))
+                    .await
+            }
             Self::GetProjectActivity {} => session.execute(|s, c| s.project_activity(c)).await,
             Self::GetTaskHistory { task_id } => {
                 session
