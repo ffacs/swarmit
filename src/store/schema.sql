@@ -73,6 +73,16 @@ CREATE TABLE IF NOT EXISTS task_options (
     FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, task_id)
 ) STRICT;
 
+-- Optional scheduling metadata: higher priority runs first; tags filter eligible Slaves.
+CREATE TABLE IF NOT EXISTS task_scheduling (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    tags BLOB NOT NULL DEFAULT X'5b5d',
+    PRIMARY KEY (project_id, task_id),
+    FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, task_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS dependencies (
     project_id TEXT NOT NULL,
     task_id TEXT NOT NULL,

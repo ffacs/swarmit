@@ -29,6 +29,12 @@ pub struct Add {
     /// Optional per-task execution timeout in milliseconds.
     #[arg(long, value_name = "MS")]
     timeout_ms: Option<u64>,
+    /// Scheduling priority (higher runs first, default 0).
+    #[arg(long, allow_hyphen_values = true)]
+    priority: Option<i32>,
+    /// Required Slave capability tag (repeat per tag).
+    #[arg(long = "tag", value_name = "TAG")]
+    tags: Vec<String>,
     #[command(flatten)]
     pub(super) project: Project,
 }
@@ -66,6 +72,8 @@ impl Add {
             scope,
             payload: Some(payload),
             timeout_ms: self.timeout_ms,
+            priority: self.priority,
+            tags: self.tags,
         };
         s.invoke(
             &body,
@@ -161,6 +169,15 @@ pub struct Update {
     /// Clear the per-task execution timeout.
     #[arg(long, conflicts_with = "timeout_ms")]
     clear_timeout_ms: bool,
+    /// Scheduling priority (higher runs first).
+    #[arg(long, allow_hyphen_values = true)]
+    priority: Option<i32>,
+    /// Replace required Slave capability tags (repeat per tag).
+    #[arg(long = "tag", value_name = "TAG", conflicts_with = "clear_tags")]
+    tags: Vec<String>,
+    /// Clear all required capability tags.
+    #[arg(long, conflicts_with = "tags")]
+    clear_tags: bool,
     #[command(flatten)]
     pub(super) project: Project,
 }
@@ -279,6 +296,7 @@ impl Update {
             _ => bail!("supply at most one of --payload and --payload-file"),
         };
         let replace_depends_on = self.clear_depends_on || !self.depends_on.is_empty();
+        let replace_tags = self.clear_tags || !self.tags.is_empty();
         let body = rpc::UpdateTaskRequest {
             project_id: s.project.clone(),
             request_id: s.request_id.clone(),
@@ -293,6 +311,9 @@ impl Update {
             depends_on: self.depends_on,
             timeout_ms: self.timeout_ms,
             clear_timeout_ms: self.clear_timeout_ms,
+            priority: self.priority,
+            replace_tags,
+            tags: self.tags,
         };
         s.invoke(
             &body,

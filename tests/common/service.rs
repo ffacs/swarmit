@@ -82,6 +82,7 @@ pub async fn assigned(server: &Master, who: &str, key: &str) -> swarmit::rpc::As
             ClaimTaskRequest {
                 project_id: "survey".into(),
                 request_id: key.into(),
+                ..Default::default()
             },
         ))
         .await

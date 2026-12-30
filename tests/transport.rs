@@ -291,6 +291,7 @@ async fn claim(client: &mut Client, who: &str, key: &str) -> Assignment {
     let body = ClaimTaskRequest {
         project_id: project(),
         request_id: key.into(),
+        ..Default::default()
     };
     let reply = client
         .claim_task(request(who, body))
@@ -353,6 +354,7 @@ fn wait_request(key: &str) -> WaitForTaskRequest {
     WaitForTaskRequest {
         project_id: project(),
         request_id: key.into(),
+        ..Default::default()
     }
 }
 
@@ -403,6 +405,7 @@ async fn a_dispatch_reserves_one_lease_and_expiry_wakes_the_other_waiter_without
             ClaimTaskRequest {
                 project_id: project(),
                 request_id: "competing".into(),
+                ..Default::default()
             },
         ))
         .await
@@ -504,6 +507,7 @@ async fn blocked_replies_fit_even_when_a_single_reason_is_too_large_and_waiters_
     let poll = ClaimTaskRequest {
         project_id: project(),
         request_id: "poll".into(),
+        ..Default::default()
     };
     let Some(Poll::Blocked(snapshot)) = client
         .claim_task(request("worker", poll.clone()))
@@ -983,6 +987,7 @@ async fn a_narrow_receiver_cannot_reserve_or_fail_the_queue_head() {
     let body = ClaimTaskRequest {
         project_id: project(),
         request_id: "join".into(),
+        ..Default::default()
     };
     let unconfigured = raw
         .claim_task(request("next", body.clone()))
@@ -1008,6 +1013,7 @@ async fn a_narrow_receiver_cannot_reserve_or_fail_the_queue_head() {
             ClaimTaskRequest {
                 project_id: project(),
                 request_id: "join".into(),
+                ..Default::default()
             },
         ))
         .await
@@ -1043,6 +1049,7 @@ async fn master_limit_lists_one_failure_and_unblocks_independent_work_across_res
             ClaimTaskRequest {
                 project_id: project(),
                 request_id: key.into(),
+                ..Default::default()
             },
         )
     };
@@ -1169,6 +1176,7 @@ async fn invalid_limits_never_precede_authorization_or_expose_capacity() {
         let mut poll = tonic::Request::new(ClaimTaskRequest {
             project_id: project(),
             request_id: "claim".into(),
+            ..Default::default()
         });
         let mut download = tonic::Request::new(DownloadAttachmentRequest {
             project_id: project(),

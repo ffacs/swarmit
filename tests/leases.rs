@@ -283,6 +283,154 @@ fn policy_changes_do_not_reset_the_active_attempt_budget() {
 }
 
 #[test]
+fn priority_ordering_and_capability_tag_routing_survive_restart() {
+    use std::collections::BTreeSet;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let clock = Clock::default();
+    let mut store = clock.open(&file);
+
+    let low = store
+        .add_task_with_options(
+            admin("low"),
+            &NewTask {
+                payload: b"\"low\"".to_vec(),
+                depends_on: vec![],
+                scope: vec![],
+            },
+            Some("Low"),
+            &TaskOptions {
+                priority: -5,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .task_id;
+    let normal = add(&mut store, "normal", b"\"normal\"", &[]);
+    let high_gpu = store
+        .add_task_with_options(
+            admin("high-gpu"),
+            &NewTask {
+                payload: b"\"gpu\"".to_vec(),
+                depends_on: vec![],
+                scope: vec![],
+            },
+            Some("GPU High"),
+            &TaskOptions {
+                priority: 10,
+                tags: vec!["gpu".into(), "linux".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .task_id;
+    let urgent = store
+        .add_task_with_options(
+            admin("urgent"),
+            &NewTask {
+                payload: b"\"urgent\"".to_vec(),
+                depends_on: vec![],
+                scope: vec![],
+            },
+            Some("Urgent"),
+            &TaskOptions {
+                priority: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .task_id;
+
+    // Reload from SQLite to confirm priority and tags persist across restarts.
+    drop(store);
+    let mut store = clock.open(&file);
+
+    // CPU slave (no capabilities) skips high_gpu and claims urgent (priority 5) before normal (0) and low (-5).
+    let no_caps = BTreeSet::new();
+    let Claim::Assigned(first) = store
+        .claim_task_with_capabilities(slave("cpu", "c1"), &no_caps)
+        .unwrap()
+    else {
+        panic!("expected urgent task");
+    };
+    assert_eq!(first.binding.task_id, urgent);
+
+    // Slave with only ["gpu"] still cannot claim high_gpu (which requires both "gpu" and "linux");
+    // it claims normal (priority 0) instead.
+    let gpu_only = BTreeSet::from(["gpu".to_owned()]);
+    let Claim::Assigned(second) = store
+        .claim_task_with_capabilities(slave("gpu-only", "c2"), &gpu_only)
+        .unwrap()
+    else {
+        panic!("expected normal task");
+    };
+    assert_eq!(second.binding.task_id, normal);
+
+    // Slave with ["gpu", "linux", "ssd"] matches high_gpu (priority 10) ahead of low (-5).
+    let gpu_linux = BTreeSet::from(["gpu".to_owned(), "linux".to_owned(), "ssd".to_owned()]);
+    let Claim::Assigned(third) = store
+        .claim_task_with_capabilities(slave("gpu-box", "c3"), &gpu_linux)
+        .unwrap()
+    else {
+        panic!("expected high_gpu task");
+    };
+    assert_eq!(third.binding.task_id, high_gpu);
+
+    // Remaining low task is claimed last.
+    let Claim::Assigned(fourth) = store
+        .claim_task_with_capabilities(slave("cpu2", "c4"), &no_caps)
+        .unwrap()
+    else {
+        panic!("expected low task");
+    };
+    assert_eq!(fourth.binding.task_id, low);
+}
+
+#[test]
+fn update_task_priority_and_tags_reorders_ready_queue() {
+    use std::collections::BTreeSet;
+    let mut store = Clock::default().open(":memory:");
+    let first = add(&mut store, "first", b"1", &[]);
+    let second = add(&mut store, "second", b"2", &[]);
+    assert_eq!(
+        store.schedule("survey").unwrap().next_ready(),
+        Some(first.as_str())
+    );
+
+    // Boost second's priority above first -> second moves to queue head.
+    store
+        .update_task(
+            admin("boost"),
+            &second,
+            &TaskUpdate {
+                expected_node_version: 1,
+                priority: Some(20),
+                tags: Some(vec!["special".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Without "special" capability, slave still gets first.
+    let Claim::Assigned(a) = store
+        .claim_task_with_capabilities(slave("plain", "c1"), &BTreeSet::new())
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(a.binding.task_id, first);
+
+    // With "special" capability, slave gets second.
+    let special = BTreeSet::from(["special".to_owned()]);
+    let Claim::Assigned(b) = store
+        .claim_task_with_capabilities(slave("spec", "c2"), &special)
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(b.binding.task_id, second);
+}
+
+#[test]
 fn observed_deadlines_survive_clock_rollback_and_restart() {
     for replay in [false, true] {
         let file = tempfile::NamedTempFile::new().unwrap();

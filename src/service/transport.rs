@@ -37,12 +37,14 @@ impl ResponseLimit {
 #[derive(Clone)]
 pub struct Headers {
     limit: ResponseLimit,
+    worker_slot: Option<u8>,
 }
 
 impl std::fmt::Debug for Headers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Headers")
             .field("limit", &self.limit)
+            .field("worker_slot", &self.worker_slot)
             .finish_non_exhaustive()
     }
 }
@@ -51,6 +53,9 @@ impl Interceptor for Headers {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
         let meta = request.metadata_mut();
         meta.insert(RESPONSE_LIMIT, self.limit.get().into());
+        if let Some(slot) = self.worker_slot {
+            meta.insert(WORKER_SLOT, u16::from(slot).into());
+        }
         Ok(request)
     }
 }
@@ -78,8 +83,16 @@ pub fn grpc_client(channel: Channel) -> GrpcClient {
 /// To claim work, the peer must accommodate the configured Master limit.
 /// Use at least 1 KiB even when testing with smaller servers.
 pub fn grpc_client_with_limit(channel: Channel, limit: ResponseLimit) -> GrpcClient {
+    grpc_client_with_slot(channel, limit, None)
+}
+
+pub(crate) fn grpc_client_with_slot(
+    channel: Channel,
+    limit: ResponseLimit,
+    worker_slot: Option<u8>,
+) -> GrpcClient {
     let transport: Transport = tower::ServiceExt::map_err(channel, transport_error as fn(_) -> _);
-    MasterServiceClient::with_interceptor(transport, Headers { limit })
+    MasterServiceClient::with_interceptor(transport, Headers { limit, worker_slot })
         .max_encoding_message_size(MAX_REQUEST_BYTES)
         .max_decoding_message_size(limit.get() as usize)
 }

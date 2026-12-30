@@ -80,6 +80,7 @@ async fn activity_counts_wait_streams_and_live_leases_without_exposing_execution
             WaitForTaskRequest {
                 project_id: "survey".into(),
                 request_id: "idle".into(),
+                ..Default::default()
             },
         ))
         .await
@@ -614,6 +615,7 @@ async fn admin_slave_details_distinguish_idle_streams_leases_and_actual_heartbea
             WaitForTaskRequest {
                 project_id: "survey".into(),
                 request_id: "idle".into(),
+                ..Default::default()
             },
         ))
         .await

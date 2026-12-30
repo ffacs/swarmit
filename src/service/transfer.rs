@@ -106,6 +106,7 @@ impl Master {
         S: Stream<Item = Frame> + Send + Unpin,
     {
         let credential = credential(&request)?;
+        let worker_slot = worker_slot(request.metadata())?;
         let mut stream = request.into_inner();
         let first = time::timeout(IDLE, stream.next())
             .await
@@ -115,12 +116,15 @@ impl Master {
         let Some(Part::Header(header)) = first.part else {
             return Err(malformed());
         };
-        let auth = self.gateway.authorize(
+        let mut auth = self.gateway.authorize(
             &credential,
             &header.project_id,
             &header.request_id,
             Role::Slave,
         )?;
+        if let Some(slot) = worker_slot {
+            auth = auth.with_slave_slot(slot);
+        }
         let slot = self
             .uploads
             .clone()

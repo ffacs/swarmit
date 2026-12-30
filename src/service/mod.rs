@@ -22,6 +22,25 @@ mod transfer;
 mod transport;
 
 pub(crate) const INSTANCE_ID: &str = "swarmit-instance-id";
+pub(crate) const WORKER_SLOT: &str = "swarmit-worker-slot";
+
+pub(super) fn worker_slot(metadata: &MetadataMap) -> Result<Option<u8>, Status> {
+    let mut values = metadata.get_all(WORKER_SLOT).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let invalid = || Status::invalid_argument("expected slot 1..=64 in swarmit-worker-slot");
+    if values.next().is_some() {
+        return Err(invalid());
+    }
+    let slot: u8 = value
+        .to_str()
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| (1..=64).contains(&n))
+        .ok_or_else(invalid)?;
+    Ok(Some(slot))
+}
 
 pub use client::{Client, Reply, retryable};
 pub use error::rejection;
@@ -85,10 +104,18 @@ impl Master {
         request: Request<T>,
         required: Role,
         identity: fn(&T) -> (&str, &str),
-    ) -> Result<(Authorized, T), AccessError> {
+    ) -> Result<(Authorized, T), Status> {
         let key = credential(&request)?;
+        let slot = if required == Role::Slave {
+            worker_slot(request.metadata())?
+        } else {
+            None
+        };
         let (project, id) = identity(request.get_ref());
-        let binding = self.gateway.authorize(&key, project, id, required)?;
+        let mut binding = self.gateway.authorize(&key, project, id, required)?;
+        if let Some(slot) = slot {
+            binding = binding.with_slave_slot(slot);
+        }
         Ok((binding, request.into_inner()))
     }
 
@@ -376,6 +403,8 @@ impl From<store::ProjectStatus> for rpc::GetProjectStatusResponse {
                     unfinished: t.unfinished,
                     replacements: t.replacements,
                     needs_answer: t.needs_answer,
+                    priority: t.priority,
+                    tags: t.tags,
                 })
                 .collect(),
             cursor: None,

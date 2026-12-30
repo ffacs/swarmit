@@ -314,6 +314,7 @@ impl Gateway {
         let request = Authorized {
             gateway: self.clone(),
             credential: credential.clone(),
+            base_caller: caller.clone(),
             caller,
             role,
             project: project.into(),
@@ -334,6 +335,7 @@ impl Gateway {
 pub struct Authorized {
     gateway: Gateway,
     credential: Credential,
+    base_caller: Arc<str>,
     caller: Arc<str>,
     role: Role,
     project: Arc<str>,
@@ -342,6 +344,13 @@ pub struct Authorized {
 }
 
 impl Authorized {
+    /// Partition a verified Slave principal into an explicit concurrent worker
+    /// slot (1..=64) while retaining base-key authorization and revocation checks.
+    pub(crate) fn with_slave_slot(mut self, slot: u8) -> Self {
+        debug_assert_eq!(self.role, Role::Slave);
+        self.caller = format!("{}#{slot}", self.base_caller).into();
+        self
+    }
     pub(crate) fn access_changes(&self) -> watch::Receiver<()> {
         self.gateway.authority.changes.subscribe()
     }
@@ -375,7 +384,7 @@ impl Authorized {
         // Promotion preserves all member rights. The admitted request
         // retains its original, narrower role when calling the store.
         let promoted = self.role == Role::Member && role == Role::Admin;
-        if caller != self.caller || (role != self.role && !promoted) {
+        if caller != self.base_caller || (role != self.role && !promoted) {
             return Err(AccessError::Forbidden);
         }
         Ok(())

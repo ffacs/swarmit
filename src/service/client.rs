@@ -42,8 +42,13 @@ pub fn retryable(status: &Status) -> bool {
 impl Client {
     /// Authentication belongs to the underlying SSH connection.
     pub fn new(channel: Channel, limit: ResponseLimit) -> Self {
+        Self::new_with_slot(channel, limit, None)
+    }
+
+    /// Create a Slave client bound to a specific concurrent worker slot (1..=64).
+    pub fn new_with_slot(channel: Channel, limit: ResponseLimit, slot: Option<u8>) -> Self {
         Self {
-            stub: transport::grpc_client_with_limit(channel, limit),
+            stub: transport::grpc_client_with_slot(channel, limit, slot),
             limit,
         }
     }

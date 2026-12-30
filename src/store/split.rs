@@ -100,10 +100,17 @@ pub(super) fn replace(
     }
     // A cycle crossing the new boundary would contract to a cycle through
     // the old parent. Only internal edges can introduce a new cycle.
-    let subgraph = match Schedule::rebuild(nodes, edges) {
+    let mut subgraph = match Schedule::rebuild(nodes, edges) {
         Err(ScheduleError::Cycle) => return Err(Rejection::Cycle.into()),
         other => other?,
     };
+    for child in children {
+        let id = &mapping[&child.id];
+        if child.options.priority != 0 || !child.options.tags.is_empty() {
+            let tags = tasks::validate_tags(&child.options.tags)?;
+            subgraph.set_scheduling(id, child.options.priority, tags);
+        }
+    }
     let exits: Vec<_> = subgraph.leaves().collect();
     // Successors may have been added since the claim. Bump each target only
     // once for the replacement of its direct prerequisite set.

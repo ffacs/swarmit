@@ -1,6 +1,7 @@
 use super::*;
 use prost::Message;
 use rpc::{claim_task_response::Result as Poll, wait_for_task_response::Result as Event};
+use std::collections::BTreeSet;
 use tokio::sync::{Notify, watch};
 use tonic::codegen::BoxStream;
 
@@ -33,6 +34,7 @@ impl Drop for Handoff {
 struct DispatchStream {
     auth: Authorized,
     instance: Option<String>,
+    capabilities: Arc<BTreeSet<String>>,
     access: watch::Receiver<()>,
     shutdown: CancellationToken,
     limit: usize,
@@ -76,10 +78,13 @@ impl DispatchStream {
             }
             let limit = self.limit;
             let instance = self.instance.clone();
+            let capabilities = self.capabilities.clone();
             let (claim, idle) = self
                 .auth
                 .execute(move |s, c| {
-                    s.dispatch(c, |s| dispatch_response(s, c, instance.as_deref(), limit))
+                    s.dispatch_with_capabilities(c, &capabilities, |s| {
+                        dispatch_response(s, c, instance.as_deref(), &capabilities, limit)
+                    })
                 })
                 .await?;
             wake.0 = None;
@@ -120,10 +125,13 @@ impl Master {
         capacity: Result<usize, Status>,
     ) -> Result<Response<BoxStream<rpc::WaitForTaskResponse>>, Status> {
         let instance = instance_id(request.metadata());
-        let (auth, _) = self.request(request, Role::Slave, |r| (&r.project_id, &r.request_id))?;
+        let (auth, body) =
+            self.request(request, Role::Slave, |r| (&r.project_id, &r.request_id))?;
         self.require_capacity(capacity)?;
+        let capabilities = Arc::new(body.capabilities.into_iter().collect());
         let stream = DispatchStream {
             instance: instance?,
+            capabilities,
             access: auth.access_changes(),
             auth,
             shutdown: self.shutdown.clone(),
@@ -151,15 +159,17 @@ impl Master {
         capacity: Result<usize, Status>,
     ) -> Result<Response<rpc::ClaimTaskResponse>, Status> {
         let instance = instance_id(request.metadata());
-        let (auth, _) = self.request(request, Role::Slave, |r| (&r.project_id, &r.request_id))?;
+        let (auth, body) =
+            self.request(request, Role::Slave, |r| (&r.project_id, &r.request_id))?;
         let instance = instance?;
+        let capabilities: BTreeSet<String> = body.capabilities.into_iter().collect();
         // Reject an incompatible Slave before it joins the queue, even
         // when the first task happens to be small. All admitted Slaves
         // must be able to take the oldest task in creation order.
         self.require_capacity(capacity)?;
         let limit = self.response_limit;
         let claim = auth
-            .execute(move |s, c| claim_response(s, c, instance.as_deref(), limit))
+            .execute(move |s, c| claim_response(s, c, instance.as_deref(), &capabilities, limit))
             .await?;
         let result = match claim {
             store::Claim::Assigned(reply) => return Ok(Response::new(reply)),
@@ -253,13 +263,15 @@ fn dispatch_response(
     s: &mut store::Store,
     call: store::Call<'_>,
     instance: Option<&str>,
+    capabilities: &BTreeSet<String>,
     limit: usize,
 ) -> store::Result<store::Claim<rpc::Dispatch>> {
     use prost::encoding::{btree_map, string};
 
-    s.claim_with(
+    s.claim_with_capabilities(
         call,
         instance,
+        capabilities,
         limit,
         |task: store::Assignment<usize>, _| {
             let (meta, payload, inputs) = assignment(call.project, task);
@@ -290,9 +302,10 @@ fn claim_response(
     s: &mut store::Store,
     call: store::Call<'_>,
     instance: Option<&str>,
+    capabilities: &BTreeSet<String>,
     limit: usize,
 ) -> store::Result<store::Claim<rpc::ClaimTaskResponse>> {
-    s.claim_with(call, instance, limit, |task, now| {
+    s.claim_with_capabilities(call, instance, capabilities, limit, |task, now| {
         let expiry = task.expires_at;
         let (mut assigned, payload, inputs) = assignment(call.project, task);
         assigned.payload = payload;
@@ -451,11 +464,12 @@ mod tests {
             .unwrap();
         let key = call(Role::Slave, "join");
         let Claim::Assigned(assignment) =
-            dispatch_response(&mut store, key, None, usize::MAX).unwrap()
+            dispatch_response(&mut store, key, None, &BTreeSet::new(), usize::MAX).unwrap()
         else {
             panic!()
         };
-        let Claim::Assigned(mut reply) = claim_response(&mut store, key, None, usize::MAX).unwrap()
+        let Claim::Assigned(mut reply) =
+            claim_response(&mut store, key, None, &BTreeSet::new(), usize::MAX).unwrap()
         else {
             panic!()
         };
@@ -468,11 +482,11 @@ mod tests {
         task.observed_at = -1;
         let exact = reply.encoded_len();
         assert!(matches!(
-            dispatch_response(&mut store, key, None, exact - 1),
+            dispatch_response(&mut store, key, None, &BTreeSet::new(), exact - 1),
             Err(store::Error::AssignmentTooLarge)
         ));
         assert_eq!(
-            dispatch_response(&mut store, key, None, exact).unwrap(),
+            dispatch_response(&mut store, key, None, &BTreeSet::new(), exact).unwrap(),
             Claim::Assigned(assignment)
         );
     }
@@ -526,7 +540,7 @@ mod tests {
         clock.store(100, Ordering::Relaxed);
         let claim = call(Role::Slave, "two");
         assert!(matches!(
-            claim_response(&mut s, claim, None, 1024),
+            claim_response(&mut s, claim, None, &BTreeSet::new(), 1024),
             Err(store::Error::AssignmentTooLarge)
         ));
         clock.store(99, Ordering::Relaxed);
@@ -556,12 +570,15 @@ mod tests {
             .unwrap()
             .task_id;
         let key = call(Role::Slave, "blocked");
-        let result = claim_response(&mut s, key, None, 1024).unwrap();
+        let result = claim_response(&mut s, key, None, &BTreeSet::new(), 1024).unwrap();
         let Claim::Blocked { blockers, .. } = &result else {
             panic!()
         };
         assert_eq!(blockers[0].task_id, id);
-        assert_eq!(claim_response(&mut s, key, None, 2048).unwrap(), result);
+        assert_eq!(
+            claim_response(&mut s, key, None, &BTreeSet::new(), 2048).unwrap(),
+            result
+        );
         assert_eq!(s.schedule("survey").unwrap().next_ready(), None);
     }
 
@@ -603,7 +620,9 @@ mod tests {
             .unwrap();
         }
         let request = call(Role::Slave, "joined");
-        let Claim::Assigned(reply) = claim_response(&mut s, request, None, 2048).unwrap() else {
+        let Claim::Assigned(reply) =
+            claim_response(&mut s, request, None, &BTreeSet::new(), 2048).unwrap()
+        else {
             panic!()
         };
         let Some(Poll::Assigned(a)) = reply.result.as_ref() else {
@@ -617,13 +636,13 @@ mod tests {
         for key in [request, call(Role::Slave, "reuse")] {
             for limit in [1024, 1250] {
                 assert!(matches!(
-                    claim_response(&mut s, key, None, limit),
+                    claim_response(&mut s, key, None, &BTreeSet::new(), limit),
                     Err(store::Error::AssignmentTooLarge)
                 ));
             }
         }
         assert_eq!(
-            claim_response(&mut s, request, None, 2048).unwrap(),
+            claim_response(&mut s, request, None, &BTreeSet::new(), 2048).unwrap(),
             Claim::Assigned(reply)
         );
     }

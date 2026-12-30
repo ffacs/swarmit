@@ -75,6 +75,8 @@ impl Master {
                 };
                 let options = store::TaskOptions {
                     timeout_ms: body.timeout_ms,
+                    priority: body.priority.unwrap_or(0),
+                    tags: body.tags,
                 };
                 auth.execute(move |s, c| {
                     s.add_task_with_options(c, &task, body.name.as_deref(), &options)
@@ -198,6 +200,41 @@ impl Master {
                         depends_on: body.depends_on,
                         timeout_ms: body.timeout_ms,
                         clear_timeout_ms: body.clear_timeout_ms,
+                        priority: body.priority,
+                        replace_tags: body.replace_tags,
+                        tags: body.tags,
+                    })
+                    .await?;
+                    return Ok(Response::new(
+                        auth.execute(move |s, c| {
+                            s.reject_update_task(c, digest, store::Rejection::InvalidPayload)
+                        })
+                        .await?
+                        .into(),
+                    ));
+                } else {
+                    None
+                };
+                let tags = if body.replace_tags {
+                    Some(body.tags)
+                } else if !body.tags.is_empty() {
+                    let digest = rejected_digest(rpc::UpdateTaskRequest {
+                        project_id: body.project_id,
+                        request_id: body.request_id,
+                        task_id: body.task_id,
+                        expected_node_version: body.expected_node_version,
+                        name: body.name,
+                        clear_name: body.clear_name,
+                        payload: body.payload,
+                        replace_scope: body.replace_scope,
+                        scope: body.scope,
+                        replace_depends_on: body.replace_depends_on,
+                        depends_on: depends_on.unwrap_or_default(),
+                        timeout_ms: body.timeout_ms,
+                        clear_timeout_ms: body.clear_timeout_ms,
+                        priority: body.priority,
+                        replace_tags: body.replace_tags,
+                        tags: body.tags,
                     })
                     .await?;
                     return Ok(Response::new(
@@ -219,6 +256,8 @@ impl Master {
                     depends_on,
                     timeout_ms: body.timeout_ms,
                     clear_timeout_ms: body.clear_timeout_ms,
+                    priority: body.priority,
+                    tags,
                 };
                 auth.execute(move |s, c| s.update_task(c, &body.task_id, &update))
                     .await?
@@ -267,6 +306,8 @@ impl From<store::TaskDetails> for rpc::GetTaskResponse {
             payload: task.payload,
             scope: task.scope.into_iter().map(Into::into).collect(),
             timeout_ms: task.timeout_ms,
+            priority: task.priority,
+            tags: task.tags,
         }
     }
 }
@@ -299,6 +340,8 @@ impl TryFrom<rpc::GetTaskResponse> for store::TaskDetails {
             payload: reply.payload,
             scope: scope(&reply.scope).map_err(|_| Status::data_loss("invalid task scope"))?,
             timeout_ms: reply.timeout_ms,
+            priority: reply.priority,
+            tags: reply.tags,
         })
     }
 }

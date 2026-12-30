@@ -69,6 +69,8 @@ fn task(t: rpc::TaskStatus) -> Result<TaskStatus> {
         unfinished: t.unfinished,
         replacements: t.replacements,
         needs_answer: t.needs_answer,
+        priority: t.priority,
+        tags: t.tags,
     })
 }
 

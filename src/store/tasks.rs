@@ -40,16 +40,24 @@ pub struct NewTask {
     pub scope: Vec<Grant>,
 }
 
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TaskOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub priority: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl TaskOptions {
     pub fn is_default(&self) -> bool {
-        self.timeout_ms.is_none()
+        self.timeout_ms.is_none() && self.priority == 0 && self.tags.is_empty()
     }
 }
 
@@ -107,6 +115,10 @@ pub struct TaskUpdate {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clear_timeout_ms: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -196,12 +208,32 @@ pub(super) fn connect(db: &Connection, project: &str, source: &str, target: &str
     Ok(())
 }
 
+pub(super) fn validate_tags(tags: &[String]) -> Result<std::collections::BTreeSet<String>> {
+    const MAX_TAGS: usize = 32;
+    const MAX_TAG_CHARS: usize = 64;
+    let mut set = std::collections::BTreeSet::new();
+    for tag in tags {
+        if tag.trim().is_empty()
+            || tag.chars().count() > MAX_TAG_CHARS
+            || tag.chars().any(char::is_control)
+        {
+            return Err(Rejection::InvalidPayload.into());
+        }
+        set.insert(tag.clone());
+    }
+    if set.len() > MAX_TAGS {
+        return Err(Rejection::InvalidPayload.into());
+    }
+    Ok(set)
+}
+
 pub(super) fn validate_options(options: &TaskOptions) -> Result<()> {
     if let Some(ms) = options.timeout_ms
         && (ms == 0 || ms > i64::MAX as u64)
     {
         return Err(Rejection::InvalidPayload.into());
     }
+    validate_tags(&options.tags)?;
     Ok(())
 }
 
@@ -218,6 +250,19 @@ pub(super) fn insert_options(
              ON CONFLICT(project_id, task_id) DO UPDATE SET timeout_ms=excluded.timeout_ms",
         )?
         .execute(params![project, task, ms as i64])?;
+    }
+    if options.priority != 0 || !options.tags.is_empty() {
+        let canonical: Vec<String> = validate_tags(&options.tags)?.into_iter().collect();
+        db.prepare_cached(
+            "INSERT INTO task_scheduling(project_id, task_id, priority, tags) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(project_id, task_id) DO UPDATE SET priority=excluded.priority, tags=excluded.tags",
+        )?
+        .execute(params![
+            project,
+            task,
+            i64::from(options.priority),
+            serde_json::to_vec(&canonical)?
+        ])?;
     }
     Ok(())
 }
@@ -311,12 +356,22 @@ impl Store {
                 for dep in &task.depends_on {
                     connect(db, call.project, dep, &id)?;
                 }
+                let priority = options.priority;
+                let tag_set = validate_tags(&options.tags)?;
                 Ok((
                     TaskCreated {
                         task_id: id.clone(),
                         status: Status::Pending,
                     },
-                    move |schedule: &mut Schedule| schedule.apply_add(id, order, &task.depends_on),
+                    move |schedule: &mut Schedule| {
+                        schedule.apply_add_with_scheduling(
+                            id,
+                            order,
+                            &task.depends_on,
+                            priority,
+                            tag_set,
+                        )
+                    },
                 ))
             },
         )
@@ -566,6 +621,8 @@ impl Store {
                     && update.depends_on.is_none()
                     && update.timeout_ms.is_none()
                     && !update.clear_timeout_ms
+                    && update.priority.is_none()
+                    && update.tags.is_none()
                 {
                     return Err(Rejection::InvalidPayload.into());
                 }
@@ -597,6 +654,11 @@ impl Store {
                 {
                     return Err(Rejection::InvalidName.into());
                 }
+                let validated_tags = update
+                    .tags
+                    .as_deref()
+                    .map(validate_tags)
+                    .transpose()?;
                 if let Some(deps) = &update.depends_on {
                     let mut seen = HashSet::new();
                     for id in deps {
@@ -669,6 +731,23 @@ impl Store {
                         params![call.project, task, ms as i64],
                     )?;
                 }
+                if update.priority.is_some() || validated_tags.is_some() {
+                    let next_priority = update.priority.unwrap_or(node.priority);
+                    let next_tags_set = validated_tags
+                        .clone()
+                        .unwrap_or_else(|| node.tags.clone());
+                    let next_tags: Vec<String> = next_tags_set.into_iter().collect();
+                    db.execute(
+                        "INSERT INTO task_scheduling(project_id, task_id, priority, tags) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(project_id, task_id) DO UPDATE SET priority=excluded.priority, tags=excluded.tags",
+                        params![
+                            call.project,
+                            task,
+                            i64::from(next_priority),
+                            serde_json::to_vec(&next_tags)?
+                        ],
+                    )?;
+                }
                 let next_version: u64 = db.query_row(
                     "UPDATE tasks SET node_version=node_version+1
                      WHERE project_id=?1 AND task_id=?2 AND status='PENDING'
@@ -684,6 +763,14 @@ impl Store {
                 )?;
                 let updated_id = task.to_owned();
                 let new_deps = update.depends_on.clone();
+                let sched_update = (update.priority.is_some() || validated_tags.is_some()).then(
+                    || {
+                        (
+                            update.priority.unwrap_or(node.priority),
+                            validated_tags.unwrap_or_else(|| node.tags.clone()),
+                        )
+                    },
+                );
                 Ok((
                     TaskUpdated {
                         task_id: updated_id.clone(),
@@ -694,6 +781,9 @@ impl Store {
                     move |schedule: &mut Schedule| {
                         if let Some(deps) = new_deps {
                             schedule.apply_update_deps(&updated_id, &deps);
+                        }
+                        if let Some((priority, tags)) = sched_update {
+                            schedule.set_scheduling(&updated_id, priority, tags);
                         }
                     },
                 ))

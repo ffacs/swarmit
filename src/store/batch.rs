@@ -158,11 +158,19 @@ struct Pending {
     id: String,
     creation_order: u64,
     depends_on: Vec<String>,
+    priority: i32,
+    tags: std::collections::BTreeSet<String>,
 }
 
 fn publish(graph: &mut Schedule, nodes: Vec<Pending>) {
     for node in nodes {
-        graph.apply_add(node.id, node.creation_order, &node.depends_on);
+        graph.apply_add_with_scheduling(
+            node.id,
+            node.creation_order,
+            &node.depends_on,
+            node.priority,
+            node.tags,
+        );
     }
 }
 
@@ -228,10 +236,13 @@ fn stage(
             depends_on.push(source.clone());
         }
         metrics::added(db, project, graph, &id, &depends_on)?;
+        let tags = tasks::validate_tags(&node.options.tags)?;
         nodes.push(Pending {
             id,
             creation_order: orders[index],
             depends_on,
+            priority: node.options.priority,
+            tags,
         });
         for &child in &children[index] {
             incoming[child] -= 1;

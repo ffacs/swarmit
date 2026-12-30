@@ -20,6 +20,8 @@ impl From<InputError> for AgentError {
 fn proposed(raw: &str) -> Result<ProposedTask> {
     let mut fields = Fields::read(raw)?;
     let timeout_ms: Option<u64> = fields.optional("timeout_ms")?;
+    let priority: i32 = fields.optional("priority")?.unwrap_or(0);
+    let tags: Vec<String> = fields.optional("tags")?.unwrap_or_default();
     let node = ProposedTask {
         id: fields.require("id")?,
         name: fields.optional("name")?,
@@ -30,7 +32,11 @@ fn proposed(raw: &str) -> Result<ProposedTask> {
                 decode::<Grant>("scope entry", s)
             })?,
         },
-        options: TaskOptions { timeout_ms },
+        options: TaskOptions {
+            timeout_ms,
+            priority,
+            tags,
+        },
     };
     Ok(fields.finish(node)?)
 }

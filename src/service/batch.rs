@@ -25,6 +25,8 @@ fn parse(tasks: &mut Vec<rpc::BatchTask>) -> Result<Vec<store::BatchTask>, store
             },
             options: store::TaskOptions {
                 timeout_ms: node.timeout_ms,
+                priority: node.priority.unwrap_or(0),
+                tags: node.tags,
             },
         })
         .collect())

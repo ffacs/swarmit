@@ -4,7 +4,7 @@
 //! the index, then publishes each change here only after the transaction commits.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -77,6 +77,8 @@ impl std::error::Error for ScheduleError {}
 #[derive(Debug)]
 pub struct Node {
     pub creation_order: u64,
+    pub priority: i32,
+    pub tags: BTreeSet<String>,
     pub status: Status,
     pub dependencies: BTreeSet<String>,
     /// Number of direct prerequisites that have not reached DONE.
@@ -87,14 +89,22 @@ impl Node {
     fn is_ready(&self) -> bool {
         self.status == Status::Pending && self.remaining == 0
     }
+
+    pub(crate) fn matches(&self, capabilities: &BTreeSet<String>) -> bool {
+        self.tags.is_empty() || self.tags.is_subset(capabilities)
+    }
+
+    fn ready_key(&self, id: String) -> (Reverse<i32>, u64, String) {
+        (Reverse(self.priority), self.creation_order, id)
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Schedule {
     nodes: HashMap<String, Node>,
     dependents: HashMap<String, Vec<String>>,
-    // A previously blocked task can precede an already queued task.
-    ready: BinaryHeap<Reverse<(u64, String)>>,
+    // Ordered by highest priority first, then earliest creation_order, then task ID.
+    ready: BTreeSet<(Reverse<i32>, u64, String)>,
 }
 
 impl Schedule {
@@ -110,6 +120,8 @@ impl Schedule {
         for task in tasks {
             let node = Node {
                 creation_order: task.creation_order,
+                priority: 0,
+                tags: BTreeSet::new(),
                 status: task.status,
                 dependencies: BTreeSet::new(),
                 remaining: 0,
@@ -144,7 +156,7 @@ impl Schedule {
         let mut schedule = Self {
             nodes,
             dependents,
-            ready: BinaryHeap::new(),
+            ready: BTreeSet::new(),
         };
         schedule.check_acyclic()?;
         for (id, node) in &schedule.nodes {
@@ -156,9 +168,24 @@ impl Schedule {
             .nodes
             .iter()
             .filter(|(_, node)| node.is_ready())
-            .map(|(id, node)| Reverse((node.creation_order, id.clone())))
+            .map(|(id, node)| node.ready_key(id.clone()))
             .collect();
         Ok(schedule)
+    }
+
+    pub(crate) fn set_scheduling(&mut self, id: &str, priority: i32, tags: BTreeSet<String>) {
+        let Some(node) = self.nodes.get_mut(id) else {
+            return;
+        };
+        let was_ready = node.is_ready();
+        if was_ready {
+            self.ready.remove(&node.ready_key(id.to_owned()));
+        }
+        node.priority = priority;
+        node.tags = tags;
+        if was_ready {
+            self.ready.insert(node.ready_key(id.to_owned()));
+        }
     }
 
     // Kahn's algorithm needs the full indegree, even for completed tasks.
@@ -205,18 +232,40 @@ impl Schedule {
 
     /// O(1), without reserving work. An empty queue alone does not imply completion.
     pub fn next_ready(&self) -> Option<&str> {
-        self.ready.peek().map(|Reverse((_, id))| id.as_str())
+        self.ready.first().map(|(_, _, id)| id.as_str())
+    }
+
+    /// Return the highest-priority ready task whose required tags are satisfied
+    /// by `capabilities`.
+    pub(crate) fn next_ready_for(&self, capabilities: &BTreeSet<String>) -> Option<&str> {
+        self.ready
+            .iter()
+            .find(|(_, _, id)| self.nodes[id].matches(capabilities))
+            .map(|(_, _, id)| id.as_str())
+    }
+
+    pub(crate) fn has_tagged_ready(&self) -> bool {
+        self.ready
+            .iter()
+            .any(|(_, _, id)| !self.nodes[id].tags.is_empty())
     }
 
     pub(crate) fn ready_count(&self) -> usize {
         self.ready.len()
     }
 
-    /// A new leaf with validated, existing prerequisites cannot create a cycle.
-    /// Only the serialized writer may publish it after a successful INSERT.
-    pub(crate) fn apply_add(&mut self, id: String, creation_order: u64, deps: &[String]) {
+    pub(crate) fn apply_add_with_scheduling(
+        &mut self,
+        id: String,
+        creation_order: u64,
+        deps: &[String],
+        priority: i32,
+        tags: BTreeSet<String>,
+    ) {
         let node = Node {
             creation_order,
+            priority,
+            tags,
             status: Status::Pending,
             dependencies: deps.iter().cloned().collect(),
             remaining: deps
@@ -231,7 +280,7 @@ impl Schedule {
                 .push(id.clone());
         }
         if node.is_ready() {
-            self.ready.push(Reverse((creation_order, id.clone())));
+            self.ready.insert(node.ready_key(id.clone()));
         }
         self.nodes.insert(id, node);
     }
@@ -242,7 +291,7 @@ impl Schedule {
         debug_assert!(self.dependents(id).next().is_none());
         self.dependents.remove(id);
         if node.is_ready() {
-            self.ready.retain(|Reverse((_, queued))| queued != id);
+            self.ready.remove(&node.ready_key(id.to_owned()));
         }
         for prerequisite in node.dependencies {
             let children = self
@@ -291,7 +340,7 @@ impl Schedule {
         for dep in original.dependencies {
             let targets = self.dependents.get_mut(&dep).expect("parent edge exists");
             targets.retain(|id| id != parent);
-            for Reverse((_, entry)) in &children.ready {
+            for (_, _, entry) in &children.ready {
                 targets.push(entry.clone());
                 children
                     .nodes
@@ -333,7 +382,26 @@ impl Schedule {
         if !head {
             return Err(ScheduleError::NotQueueHead(id.to_owned()));
         }
-        self.ready.pop();
+        self.ready.remove(&node.ready_key(id.to_owned()));
+        node.status = Status::Running;
+        Ok(())
+    }
+
+    /// Publish a committed claim for a Slave with specific capabilities.
+    pub(crate) fn apply_claim_matching(
+        &mut self,
+        id: &str,
+        capabilities: &BTreeSet<String>,
+    ) -> Result<(), ScheduleError> {
+        let head = self.next_ready_for(capabilities) == Some(id);
+        let node = self
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| ScheduleError::UnknownTask(id.to_owned()))?;
+        if !head {
+            return Err(ScheduleError::NotQueueHead(id.to_owned()));
+        }
+        self.ready.remove(&node.ready_key(id.to_owned()));
         node.status = Status::Running;
         Ok(())
     }
@@ -346,7 +414,8 @@ impl Schedule {
         debug_assert!(matches!(status, Status::Pending | Status::Failed));
         node.status = status;
         if node.is_ready() {
-            self.ready.push(Reverse((node.creation_order, id)));
+            let key = node.ready_key(id);
+            self.ready.insert(key);
         }
     }
 
@@ -356,7 +425,8 @@ impl Schedule {
         debug_assert_eq!(node.status, Status::Failed);
         node.status = Status::Pending;
         if node.is_ready() {
-            self.ready.push(Reverse((node.creation_order, id)));
+            let key = node.ready_key(id);
+            self.ready.insert(key);
         }
     }
 
@@ -413,11 +483,11 @@ impl Schedule {
         node.dependencies = new_deps.iter().cloned().collect();
         node.remaining = remaining;
         let now_ready = node.is_ready();
-        let order = node.creation_order;
+        let key = node.ready_key(id.to_owned());
         if was_ready && !now_ready {
-            self.ready.retain(|Reverse((_, queued))| queued != id);
+            self.ready.remove(&key);
         } else if !was_ready && now_ready {
-            self.ready.push(Reverse((order, id.to_owned())));
+            self.ready.insert(key);
         }
     }
 
@@ -436,8 +506,8 @@ impl Schedule {
             let target = self.nodes.get_mut(child).expect("successor exists");
             target.remaining -= 1;
             if target.is_ready() {
-                self.ready
-                    .push(Reverse((target.creation_order, child.clone())));
+                let key = target.ready_key(child.clone());
+                self.ready.insert(key);
             }
         }
         Ok(())

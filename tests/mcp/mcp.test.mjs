@@ -604,6 +604,8 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
           payload_json: '{"big":9007199254740993}',
           depends_on: [],
           timeout_ms: 45000,
+          priority: 10,
+          tags: ["gpu", "linux"],
         },
       })).result.content[0].text,
     );
@@ -611,6 +613,11 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     assert.ok(updateOut.argv.includes("--clear-depends-on"));
     assert.ok(updateOut.argv.includes("--timeout-ms"));
     assert.ok(updateOut.argv.includes("45000"));
+    assert.ok(updateOut.argv.includes("--priority"));
+    assert.ok(updateOut.argv.includes("10"));
+    assert.ok(updateOut.argv.includes("--tag"));
+    assert.ok(updateOut.argv.includes("gpu"));
+    assert.ok(updateOut.argv.includes("linux"));
     assert.equal(updateOut.stdin_raw, '{"big":9007199254740993}');
     assert.deepEqual(updateOut.argv.slice(-2), ["--", "pend-1"]);
 

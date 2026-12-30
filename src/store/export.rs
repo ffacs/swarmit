@@ -86,6 +86,8 @@ fn active_details(
             payload: row.get(2)?,
             scope: serde_json::from_slice(&row.get::<_, Vec<u8>>(3)?)?,
             timeout_ms: row.get::<_, Option<i64>>(5)?.map(|ms| ms as u64),
+            priority: node.priority,
+            tags: node.tags.iter().cloned().collect(),
         });
     }
     tasks

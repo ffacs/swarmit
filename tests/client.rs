@@ -46,6 +46,7 @@ async fn credentials_stay_at_the_transport_boundary_including_streams() {
         ClaimTaskRequest {
             project_id: "survey".into(),
             request_id: "bound".into(),
+            ..Default::default()
         },
     );
     conflict

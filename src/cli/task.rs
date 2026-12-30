@@ -287,6 +287,12 @@ fn show(out: &mut dyn std::io::Write, task: TaskDetails, machine: bool) -> Resul
     if let Some(ms) = task.timeout_ms {
         writeln!(out, "  Timeout     {ms} ms")?;
     }
+    if task.priority != 0 {
+        writeln!(out, "  Priority    {}", task.priority)?;
+    }
+    if !task.tags.is_empty() {
+        writeln!(out, "  Tags        {}", text(&task.tags.join(", ")))?;
+    }
     Ok(())
 }
 

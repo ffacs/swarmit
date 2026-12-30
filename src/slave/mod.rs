@@ -104,6 +104,7 @@ pub struct Remote {
     project: String,
     client: service::Client,
     instance: uuid::Uuid,
+    capabilities: Vec<String>,
 }
 
 impl Remote {
@@ -116,7 +117,13 @@ impl Remote {
             project,
             client,
             instance: uuid::Uuid::new_v4(),
+            capabilities: Vec::new(),
         })
+    }
+
+    pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Self {
+        self.capabilities = capabilities;
+        self
     }
 
     pub fn project(&self) -> &str {

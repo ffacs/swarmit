@@ -16,6 +16,10 @@ pub enum Decision {
     Task { task_id: String, needs_answer: bool },
 }
 
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskStatus {
     pub task_id: String,
@@ -27,6 +31,10 @@ pub struct TaskStatus {
     pub unfinished: Vec<String>,
     pub replacements: BTreeMap<String, String>,
     pub needs_answer: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub priority: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// Administrator view of a single task. Use `encode_json` to embed its
@@ -44,6 +52,10 @@ pub struct TaskDetails {
     pub scope: Vec<Grant>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub priority: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl TaskDetails {
@@ -52,11 +64,13 @@ impl TaskDetails {
     }
 
     pub(super) fn load(db: &Connection, project: &str, task: &str) -> Result<Self> {
-        let (node_version, status, payload, scope, name, timeout_ms) = db
+        let (node_version, status, payload, scope, name, timeout_ms, priority, tags_raw) = db
             .prepare_cached(
-                "SELECT t.node_version,t.status,t.payload,t.scope,n.name,o.timeout_ms FROM tasks t
+                "SELECT t.node_version,t.status,t.payload,t.scope,n.name,o.timeout_ms,
+                        COALESCE(s.priority,0),s.tags FROM tasks t
                  LEFT JOIN task_names n USING(project_id,task_id)
                  LEFT JOIN task_options o USING(project_id,task_id)
+                 LEFT JOIN task_scheduling s USING(project_id,task_id)
                  WHERE t.project_id=?1 AND t.task_id=?2",
             )?
             .query_row([project, task], |r| {
@@ -67,10 +81,16 @@ impl TaskDetails {
                     r.get::<_, Vec<u8>>(3)?,
                     r.get(4)?,
                     r.get::<_, Option<i64>>(5)?.map(|ms| ms as u64),
+                    r.get::<_, i64>(6)? as i32,
+                    r.get::<_, Option<Vec<u8>>>(7)?,
                 ))
             })
             .optional()?
             .ok_or(Rejection::MissingTask)?;
+        let tags: Vec<String> = match tags_raw {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => Vec::new(),
+        };
         // As in project status, the target can be historical. Only exclude
         // retired prerequisites, including old edges left behind by a split.
         let depends_on = db
@@ -91,6 +111,8 @@ impl TaskDetails {
             payload,
             scope: serde_json::from_slice(&scope)?,
             timeout_ms,
+            priority,
+            tags,
         })
     }
 }
@@ -179,18 +201,27 @@ pub(super) fn current_tasks(db: &Connection, project: &str) -> Result<Vec<TaskSt
                 SELECT a.help_request IS NOT NULL FROM attempts a
                 WHERE a.project_id=t.project_id AND a.task_id=t.task_id ORDER BY a.node_version DESC LIMIT 1
             ),0) ELSE 0 END,
-            n.name FROM tasks t LEFT JOIN task_names n USING(project_id,task_id)
+            n.name,COALESCE(s.priority,0),s.tags
+         FROM tasks t
+         LEFT JOIN task_names n USING(project_id,task_id)
+         LEFT JOIN task_scheduling s USING(project_id,task_id)
          WHERE t.project_id=?1 AND t.status NOT IN ('DELETED','REPLACED')
          ORDER BY t.creation_order",
     )?;
     let mut tasks = rows
         .query_map([project], |r| {
+            let tags_raw: Option<Vec<u8>> = r.get(6)?;
+            let tags = tags_raw
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
             Ok(TaskStatus {
                 task_id: r.get(0)?,
                 node_version: r.get(1)?,
                 status: r.get(2)?,
                 needs_answer: r.get(3)?,
                 name: r.get(4)?,
+                priority: r.get::<_, i64>(5)? as i32,
+                tags,
                 depends_on: Vec::new(),
                 unfinished: Vec::new(),
                 replacements: BTreeMap::new(),
@@ -252,19 +283,28 @@ pub(super) fn selected_tasks(
                 SELECT a.help_request IS NOT NULL FROM attempts a
                 WHERE a.project_id=t.project_id AND a.task_id=t.task_id ORDER BY a.node_version DESC LIMIT 1
             ),0) ELSE 0 END,
-            n.name FROM tasks t LEFT JOIN task_names n USING(project_id,task_id)
+            n.name,COALESCE(s.priority,0),s.tags
+         FROM tasks t
+         LEFT JOIN task_names n USING(project_id,task_id)
+         LEFT JOIN task_scheduling s USING(project_id,task_id)
          WHERE t.project_id=?1",
         "t.task_id",
         "ORDER BY t.creation_order",
     )?;
     let mut tasks = rows
         .query_map(args(), |r| {
+            let tags_raw: Option<Vec<u8>> = r.get(6)?;
+            let tags = tags_raw
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
             Ok(TaskStatus {
                 task_id: r.get(0)?,
                 node_version: r.get(1)?,
                 status: r.get(2)?,
                 needs_answer: r.get(3)?,
                 name: r.get(4)?,
+                priority: r.get::<_, i64>(5)? as i32,
+                tags,
                 depends_on: Vec::new(),
                 unfinished: Vec::new(),
                 replacements: BTreeMap::new(),

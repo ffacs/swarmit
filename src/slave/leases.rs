@@ -47,6 +47,7 @@ impl Remote {
         let request = rpc::WaitForTaskRequest {
             project_id: self.project.clone(),
             request_id: request_id.into(),
+            capabilities: self.capabilities.clone(),
         };
         let mut stream = self
             .client
@@ -86,6 +87,7 @@ impl Remote {
         let request = rpc::ClaimTaskRequest {
             project_id: self.project.clone(),
             request_id: request_id.into(),
+            capabilities: self.capabilities.clone(),
         };
         let reply = self
             .client

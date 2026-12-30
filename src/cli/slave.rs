@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
 use serde::Deserialize;
 use swarmit::{
@@ -11,6 +11,7 @@ use swarmit::{
     slave::{self, Remote, Runner, Workspace},
     ssh,
 };
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -37,15 +38,35 @@ struct Config {
     worker: ConfigObject<Process>,
     scratch: Option<PathBuf>,
     shared: Option<PathBuf>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default = "default_concurrency")]
+    concurrency: usize,
 }
 
 fn default_response() -> u32 {
     DEFAULT_RESPONSE_BYTES.get()
 }
 
+fn default_concurrency() -> usize {
+    1
+}
+
 impl Slave {
     pub async fn run(self) -> Result<()> {
         let (base, config) = daemon::load::<Config>(&self.config)?;
+        ensure!(
+            (1..=64).contains(&config.concurrency),
+            "concurrency must be between 1 and 64"
+        );
+        for cap in &config.capabilities {
+            ensure!(
+                !cap.trim().is_empty()
+                    && cap.chars().count() <= 64
+                    && !cap.chars().any(char::is_control),
+                "capabilities must be nonblank tags of at most 64 characters without control characters"
+            );
+        }
         let ConfigObject(mut process) = config.worker;
         daemon::resolve_program(&base, &mut process).context("worker configuration")?;
         let scratch = config
@@ -75,26 +96,90 @@ impl Slave {
         let target = ssh::Target::new(address, key, config.host_key)?;
         let limit = ResponseLimit::new(config.response_bytes)
             .context("response_bytes must be at least 1024")?;
-        let client = Client::new(target.channel(), limit);
-        let remote = Remote::new(&config.project, client)?;
         let signal = daemon::stop_signal().context("cannot register shutdown signals")?;
         let stop = CancellationToken::new();
-        let runner = Runner::new(remote, process, scratch, shared);
-        let run = runner.run(&stop);
-        tokio::pin!(run);
-        let result = tokio::select! {
-            result = &mut run => result,
+
+        if config.concurrency == 1 {
+            let client = Client::new(target.channel(), limit);
+            let remote =
+                Remote::new(&config.project, client)?.with_capabilities(config.capabilities);
+            let runner = Runner::new(remote, process, scratch, shared);
+            let run = runner.run(&stop);
+            tokio::pin!(run);
+            let result = tokio::select! {
+                result = &mut run => result,
+                _ = signal => {
+                    stop.cancel();
+                    run.await
+                }
+            };
+            return match result {
+                Err(slave::Error::Cancelled) if stop.is_cancelled() => {
+                    tracing::info!(project_id = config.project, "Slave stopped");
+                    Ok(())
+                }
+                result => result.map_err(diagnostic_error),
+            };
+        }
+
+        let channel = target.channel();
+        let mut workers = JoinSet::new();
+        for idx in 0..config.concurrency {
+            let slot = (idx > 0).then_some(idx as u8);
+            let client = Client::new_with_slot(channel.clone(), limit, slot);
+            let remote = Remote::new(&config.project, client)?
+                .with_capabilities(config.capabilities.clone());
+            let runner = Runner::new(remote, process.clone(), scratch.clone(), shared.clone());
+            let stop_slot = stop.clone();
+            workers.spawn(async move { runner.run(&stop_slot).await });
+        }
+        let first_err = tokio::select! {
             _ = signal => {
                 stop.cancel();
-                run.await
+                None
+            }
+            done = workers.join_next() => {
+                stop.cancel();
+                match done {
+                    Some(Ok(Ok(()))) => None,
+                    Some(Ok(Err(e))) => Some(e),
+                    Some(Err(_)) => Some(slave::Error::Stopped),
+                    None => None,
+                }
             }
         };
+        let mut result = match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
+        while let Some(done) = workers.join_next().await {
+            if result.is_ok() {
+                match done {
+                    Ok(Err(slave::Error::Cancelled)) if stop.is_cancelled() => (),
+                    Ok(Err(e)) => result = Err(e),
+                    Err(_) => result = Err(slave::Error::Stopped),
+                    Ok(Ok(())) => (),
+                }
+            }
+        }
         match result {
-            Err(slave::Error::Cancelled) if stop.is_cancelled() => {
-                tracing::info!(project_id = config.project, "Slave stopped");
+            Ok(()) => {
+                tracing::info!(
+                    project_id = config.project,
+                    concurrency = config.concurrency,
+                    "Slave stopped"
+                );
                 Ok(())
             }
-            result => result.map_err(diagnostic_error),
+            Err(slave::Error::Cancelled) if stop.is_cancelled() => {
+                tracing::info!(
+                    project_id = config.project,
+                    concurrency = config.concurrency,
+                    "Slave stopped"
+                );
+                Ok(())
+            }
+            Err(e) => Err(diagnostic_error(e)),
         }
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
@@ -158,12 +158,21 @@ impl Store {
         if waiters.holders.is_empty() {
             return;
         }
-        // Wake one idle consumer per ready task, capped at the active waiter count.
+        // Wake idle consumers when ready work exists. If any ready task
+        // requires capability tags, notify all waiting streams so matching
+        // Slaves cannot miss a wakeup consumed by a non-matching Slave.
         let ready = self.schedule(project).map_or(0, Schedule::ready_count);
         if ready > 0 {
-            let wake = ready.min(waiters.count().max(1) as usize);
-            for _ in 0..wake {
-                waiters.ready.notify_one();
+            if self
+                .schedule(project)
+                .is_some_and(Schedule::has_tagged_ready)
+            {
+                waiters.ready.notify_waiters();
+            } else {
+                let wake = ready.min(waiters.count().max(1) as usize);
+                for _ in 0..wake {
+                    waiters.ready.notify_one();
+                }
             }
             return;
         }
@@ -220,12 +229,27 @@ impl Store {
         self.claim_with(call, None, usize::MAX, |task, _| Ok(task))
     }
 
-    /// Check, subscribe or commit the assignment in one writer operation.
-    /// Only a real claim consumes the ID. A reconnect must replay the same
-    /// receipt even if its lease has since expired or been delivered.
+    pub fn claim_task_with_capabilities(
+        &mut self,
+        call: Call<'_>,
+        capabilities: &BTreeSet<String>,
+    ) -> Result<Claim> {
+        self.claim_with_capabilities(call, None, capabilities, usize::MAX, |task, _| Ok(task))
+    }
+
+    #[cfg(test)]
     pub(crate) fn dispatch<T>(
         &mut self,
         call: Call<'_>,
+        claim: impl FnOnce(&mut Self) -> Result<Claim<T>>,
+    ) -> Result<(Claim<T>, Option<Idle>)> {
+        self.dispatch_with_capabilities(call, &BTreeSet::new(), claim)
+    }
+
+    pub(crate) fn dispatch_with_capabilities<T>(
+        &mut self,
+        call: Call<'_>,
+        capabilities: &BTreeSet<String>,
         claim: impl FnOnce(&mut Self) -> Result<Claim<T>>,
     ) -> Result<(Claim<T>, Option<Idle>)> {
         call.authorize(Role::Slave)?;
@@ -233,7 +257,7 @@ impl Store {
         let now = self.reclaim_due(call.project)?;
         if self
             .schedule(call.project)
-            .is_some_and(|s| s.next_ready().is_some())
+            .is_some_and(|s| s.next_ready_for(capabilities).is_some())
             || self
                 .db
                 .prepare_cached(
@@ -253,7 +277,16 @@ impl Store {
             let delta = u64::try_from(end.saturating_sub(now)).unwrap_or(0);
             start.checked_add(Duration::from_millis(delta))
         });
-        let claim = empty_queue(&self.db, call.project)?;
+        let has_unmatched_ready = self
+            .schedule(call.project)
+            .is_some_and(|s| s.ready_count() > 0);
+        let claim = if has_unmatched_ready {
+            Claim::Wait {
+                retry_after_ms: 1000,
+            }
+        } else {
+            empty_queue(&self.db, call.project)?
+        };
         let waiters = self
             .dispatch_changes
             .entry(call.project.into())
@@ -286,6 +319,17 @@ impl Store {
         max_bytes: usize,
         render: impl Fn(Assignment<Data>, i64) -> Result<T>,
     ) -> Result<Claim<T>> {
+        self.claim_with_capabilities(call, instance, &BTreeSet::new(), max_bytes, render)
+    }
+
+    pub(crate) fn claim_with_capabilities<Data: InlineData, T>(
+        &mut self,
+        call: Call<'_>,
+        instance: Option<&str>,
+        capabilities: &BTreeSet<String>,
+        max_bytes: usize,
+        render: impl Fn(Assignment<Data>, i64) -> Result<T>,
+    ) -> Result<Claim<T>> {
         let policy = self.policy;
         let storage_ready = self.storage.is_some();
         let mut prepared = None;
@@ -314,9 +358,9 @@ impl Store {
             let reply = if let Some(binding) = existing {
                 prepared = Some(build(db, binding.clone(), now)?);
                 Claim::Assigned(binding)
-            } else if let Some((queue, head)) =
-                schedule.and_then(|s| next_after_expiry(s, &expired).map(|head| (s, head)))
-            {
+            } else if let Some((queue, head)) = schedule.and_then(|s| {
+                next_after_expiry_for(s, &expired, capabilities).map(|head| (s, head))
+            }) {
                 let binding = start_attempt(db, call, instance, head, policy, now)?;
                 claimed = Some(binding.task_id.clone());
                 match build(db, binding.clone(), now) {
@@ -348,16 +392,25 @@ impl Store {
                     Err(error) => return Err(error),
                 }
             } else {
-                empty_queue(db, call.project)?
+                let has_unmatched_ready = schedule.is_some_and(|s| s.ready_count() > 0)
+                    || expired.iter().any(|u| u.status == Status::Pending);
+                if has_unmatched_ready {
+                    Claim::Wait {
+                        retry_after_ms: 1000,
+                    }
+                } else {
+                    empty_queue(db, call.project)?
+                }
             };
+            let caps_for_publish = capabilities.clone();
             Ok((reply, move |schedule: &mut Schedule| {
                 for update in expired {
                     update.publish(call.project, schedule);
                 }
                 if let Some(id) = claimed {
                     schedule
-                        .apply_claim(&id)
-                        .expect("committed claim is the new queue head");
+                        .apply_claim_matching(&id, &caps_for_publish)
+                        .expect("committed claim is the matching queue head");
                 }
                 if let Some(update) = failed {
                     update.publish(call.project, schedule);
@@ -635,25 +688,30 @@ fn start_attempt(
 }
 
 /// A fresh claim must see the original priority of retries in its own transaction.
-/// Compare just the old queue head and the newly eligible tasks, without publishing.
-fn next_after_expiry<'a>(
+/// Compare just the old matching queue head and the newly eligible matching tasks.
+fn next_after_expiry_for<'a>(
     schedule: &'a Schedule,
     expired: &'a [failures::Release],
+    capabilities: &BTreeSet<String>,
 ) -> Option<&'a str> {
+    use std::cmp::Reverse;
     schedule
-        .next_ready()
+        .next_ready_for(capabilities)
         .into_iter()
         .chain(
             expired
                 .iter()
                 .filter(|update| update.status == Status::Pending)
-                .map(|update| update.id.as_str()),
+                .map(|update| update.id.as_str())
+                .filter(|id| {
+                    schedule
+                        .node(id)
+                        .is_some_and(|node| node.matches(capabilities))
+                }),
         )
         .min_by_key(|id| {
-            schedule
-                .node(id)
-                .expect("active task exists")
-                .creation_order
+            let node = schedule.node(id).expect("active task exists");
+            (Reverse(node.priority), node.creation_order, *id)
         })
 }
 

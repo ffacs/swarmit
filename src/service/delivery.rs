@@ -159,6 +159,8 @@ fn outcome(body: &mut rpc::DeliverTaskRequest) -> Result<store::Outcome, Rejecti
                     },
                     options: store::TaskOptions {
                         timeout_ms: child.timeout_ms,
+                        priority: child.priority.unwrap_or(0),
+                        tags: child.tags,
                     },
                 })
                 .collect();

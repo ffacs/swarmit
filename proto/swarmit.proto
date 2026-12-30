@@ -216,6 +216,8 @@ message TaskStatus {
   map<string, string> replacements = 6;
   bool needs_answer = 7;
   optional string name = 8;
+  int32 priority = 9;
+  repeated string tags = 10;
 }
 
 message Decision {
@@ -259,6 +261,8 @@ message GetTaskResponse {
   repeated Grant scope = 6;
   optional string name = 7;
   optional uint64 timeout_ms = 8;
+  int32 priority = 9;
+  repeated string tags = 10;
 }
 
 message ExportTaskRequest {
@@ -324,6 +328,10 @@ message AddTaskRequest {
   optional string name = 6;
   // Optional per-task execution timeout in milliseconds.
   optional uint64 timeout_ms = 7;
+  // Scheduling priority (higher runs first, default 0).
+  optional int32 priority = 8;
+  // Required Slave capability tags for task routing.
+  repeated string tags = 9;
 }
 
 message AddTaskResponse {
@@ -338,6 +346,8 @@ message BatchTask {
   repeated Grant scope = 4;
   optional string name = 5;
   optional uint64 timeout_ms = 6;
+  optional int32 priority = 7;
+  repeated string tags = 8;
 }
 
 message AddTasksRequest {
@@ -432,6 +442,9 @@ message UpdateTaskRequest {
   repeated string depends_on = 11;
   optional uint64 timeout_ms = 12;
   bool clear_timeout_ms = 13;
+  optional int32 priority = 14;
+  bool replace_tags = 15;
+  repeated string tags = 16;
 }
 
 message UpdateTaskResponse {
@@ -470,6 +483,8 @@ message FailedTask {
 message WaitForTaskRequest {
   string project_id = 1;
   string request_id = 2;
+  // Optional Slave capability tags; only tasks whose tags are a subset can be claimed.
+  repeated string capabilities = 3;
 }
 
 // Idle events report changes only. Their retry_after_ms is unused.
@@ -493,6 +508,8 @@ message Dispatch {
 message ClaimTaskRequest {
   string project_id = 1;
   string request_id = 2;
+  // Optional Slave capability tags; only tasks whose tags are a subset can be claimed.
+  repeated string capabilities = 3;
 }
 
 message ClaimTaskResponse {
@@ -608,6 +625,8 @@ message ProposedTask {
   repeated Grant scope = 4;
   optional string name = 5;
   optional uint64 timeout_ms = 6;
+  optional int32 priority = 7;
+  repeated string tags = 8;
 }
 
 message ArtifactChange {

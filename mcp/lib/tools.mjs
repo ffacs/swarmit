@@ -120,6 +120,8 @@ function encodeTaskList(tasks, label = "tasks") {
     "payload_json",
     "scope",
     "timeout_ms",
+    "priority",
+    "tags",
   ]);
   return tasks.map((item, idx) => {
     const entryLabel = `${label}[${idx}]`;
@@ -150,6 +152,20 @@ function encodeTaskList(tasks, label = "tasks") {
         throw new ValidationError(`${entryLabel}.timeout_ms must be a positive safe integer`);
       }
       parts.push(`"timeout_ms":${obj.timeout_ms}`);
+    }
+    if (obj.priority !== undefined) {
+      if (
+        typeof obj.priority !== "number" ||
+        !Number.isSafeInteger(obj.priority) ||
+        obj.priority < -2147483648 ||
+        obj.priority > 2147483647
+      ) {
+        throw new ValidationError(`${entryLabel}.priority must be a 32-bit signed integer`);
+      }
+      parts.push(`"priority":${obj.priority}`);
+    }
+    if (obj.tags !== undefined) {
+      parts.push(`"tags":${JSON.stringify(optionalStringArray(obj.tags, `${entryLabel}.tags`))}`);
     }
     return `{${parts.join(",")}}`;
   });
@@ -662,6 +678,15 @@ export const TOOL_DEFINITIONS = [
           minimum: 1,
           description: "Optional per-task execution timeout in milliseconds.",
         },
+        priority: {
+          type: "integer",
+          description: "Scheduling priority (higher runs first, default 0).",
+        },
+        tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "Required Slave capability tags for routing.",
+        },
         request_id: REQUEST_ID_PROP,
       },
     },
@@ -719,6 +744,15 @@ export const TOOL_DEFINITIONS = [
                 type: "integer",
                 minimum: 1,
                 description: "Optional per-task execution timeout in milliseconds.",
+              },
+              priority: {
+                type: "integer",
+                description: "Scheduling priority (higher runs first, default 0).",
+              },
+              tags: {
+                type: "array",
+                items: { type: "string" },
+                description: "Required Slave capability tags for routing.",
               },
             },
           },
@@ -953,6 +987,15 @@ export const TOOL_DEFINITIONS = [
           type: ["integer", "null"],
           minimum: 1,
           description: "Optional per-task timeout in milliseconds, or null to clear.",
+        },
+        priority: {
+          type: "integer",
+          description: "Updated scheduling priority (higher runs first).",
+        },
+        tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "Replacement list of required capability tags (pass [] to clear).",
         },
         request_id: REQUEST_ID_PROP,
       },
@@ -1256,6 +1299,20 @@ export function buildCliInvocation(toolName, rawArgs, config) {
         }
         argv.push("--timeout-ms", String(args.timeout_ms));
       }
+      if (args.priority !== undefined) {
+        if (
+          typeof args.priority !== "number" ||
+          !Number.isSafeInteger(args.priority) ||
+          args.priority < -2147483648 ||
+          args.priority > 2147483647
+        ) {
+          throw new ValidationError("priority must be a 32-bit signed integer");
+        }
+        argv.push("--priority", String(args.priority));
+      }
+      for (const tag of optionalStringArray(args.tags, "tags")) {
+        argv.push("--tag", tag);
+      }
       argv.push(...common);
       const stdin = encodeTaskPayload(args, "arguments");
       return { argv, stdin };
@@ -1363,6 +1420,8 @@ export function buildCliInvocation(toolName, rawArgs, config) {
       const hasScope = args.scope !== undefined;
       const hasTimeout =
         Object.prototype.hasOwnProperty.call(args, "timeout_ms") && args.timeout_ms !== undefined;
+      const hasPriority = args.priority !== undefined;
+      const hasTags = args.tags !== undefined;
       if (hasPayload && hasPayloadJson) {
         throw new ValidationError("Provide at most one of payload or payload_json");
       }
@@ -1372,10 +1431,12 @@ export function buildCliInvocation(toolName, rawArgs, config) {
         !hasPayloadJson &&
         !hasDependsOn &&
         !hasScope &&
-        !hasTimeout
+        !hasTimeout &&
+        !hasPriority &&
+        !hasTags
       ) {
         throw new ValidationError(
-          "Provide at least one field to update (name, payload/payload_json, depends_on, scope, or timeout_ms)",
+          "Provide at least one field to update (name, payload/payload_json, depends_on, scope, timeout_ms, priority, or tags)",
         );
       }
       const argv = [
@@ -1428,6 +1489,27 @@ export function buildCliInvocation(toolName, rawArgs, config) {
             throw new ValidationError("timeout_ms must be a positive safe integer or null");
           }
           argv.push("--timeout-ms", String(args.timeout_ms));
+        }
+      }
+      if (hasPriority) {
+        if (
+          typeof args.priority !== "number" ||
+          !Number.isSafeInteger(args.priority) ||
+          args.priority < -2147483648 ||
+          args.priority > 2147483647
+        ) {
+          throw new ValidationError("priority must be a 32-bit signed integer");
+        }
+        argv.push("--priority", String(args.priority));
+      }
+      if (hasTags) {
+        const tags = optionalStringArray(args.tags, "tags");
+        if (tags.length === 0) {
+          argv.push("--clear-tags");
+        } else {
+          for (const tag of tags) {
+            argv.push("--tag", tag);
+          }
         }
       }
       argv.push(...common, "--", taskId);

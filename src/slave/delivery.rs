@@ -101,6 +101,8 @@ impl Remote {
                         payload: Some(p.task.payload),
                         scope: p.task.scope.into_iter().map(Into::into).collect(),
                         timeout_ms: p.options.timeout_ms,
+                        priority: (p.options.priority != 0).then_some(p.options.priority),
+                        tags: p.options.tags,
                     })
                     .collect();
             }

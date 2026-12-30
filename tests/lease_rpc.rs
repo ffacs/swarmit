@@ -18,6 +18,7 @@ fn poll(key: &str) -> ClaimTaskRequest {
     ClaimTaskRequest {
         project_id: "survey".into(),
         request_id: key.into(),
+        ..Default::default()
     }
 }
 
@@ -39,6 +40,103 @@ fn beat(a: &Assignment, key: &str) -> RenewLeaseRequest {
         lease_id: a.lease_id.clone(),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn worker_slots_allow_one_slave_key_to_hold_multiple_concurrent_leases() {
+    let (server, _, writer, thread) = setup(|| Ok(Clock::default().open(":memory:"))).await;
+    let (t1, t2, t3) = writer
+        .call(|s| {
+            let t1 = add(s, "t1", b"1", &[]);
+            let t2 = add(s, "t2", b"2", &[]);
+            let t3 = add(s, "t3", b"3", &[]);
+            Ok((t1, t2, t3))
+        })
+        .await
+        .unwrap();
+
+    let claim_slot = |key: &str, slot: Option<u8>, inst: &str| {
+        let mut req = request("worker", poll(key));
+        req.metadata_mut()
+            .insert("swarmit-instance-id", inst.parse().unwrap());
+        if let Some(s) = slot {
+            req.metadata_mut()
+                .insert("swarmit-worker-slot", u16::from(s).into());
+        }
+        req
+    };
+
+    let inst0 = uuid::Uuid::new_v4().to_string();
+    let inst1 = uuid::Uuid::new_v4().to_string();
+    let inst2 = uuid::Uuid::new_v4().to_string();
+
+    let Poll::Assigned(a0) = server
+        .claim_task(claim_slot("c0", None, &inst0))
+        .await
+        .unwrap()
+        .into_inner()
+        .result
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Poll::Assigned(a1) = server
+        .claim_task(claim_slot("c1", Some(1), &inst1))
+        .await
+        .unwrap()
+        .into_inner()
+        .result
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Poll::Assigned(a2) = server
+        .claim_task(claim_slot("c2", Some(2), &inst2))
+        .await
+        .unwrap()
+        .into_inner()
+        .result
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!([a0.task_id, a1.task_id, a2.task_id], [t1, t2, t3]);
+
+    // A rogue second process colliding on slot 1 still gets INSTANCE_CONFLICT.
+    let rogue = uuid::Uuid::new_v4().to_string();
+    let err = server
+        .claim_task(claim_slot("rogue", Some(1), &rogue))
+        .await
+        .unwrap_err();
+    assert_eq!(rejection(&err).unwrap().code, "INSTANCE_CONFLICT");
+
+    // Invalid slot numbers (0 or 65) are rejected with InvalidArgument.
+    for bad_slot in ["0", "65", "abc"] {
+        let mut req = request("worker", poll("bad"));
+        req.metadata_mut()
+            .insert("swarmit-worker-slot", bad_slot.parse().unwrap());
+        assert_eq!(
+            server.claim_task(req).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+    }
+
+    // All 3 concurrent leases show up in project_activity details.
+    let act = server
+        .get_project_activity(request(
+            "owner",
+            GetProjectActivityRequest {
+                project_id: "survey".into(),
+                request_id: "act".into(),
+                details: true,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(act.active_leases, 3);
+    assert_eq!(act.slaves.len(), 3);
+    thread.shutdown().await.unwrap();
 }
 
 #[tokio::test]

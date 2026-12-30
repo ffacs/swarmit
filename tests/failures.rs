@@ -554,6 +554,7 @@ fn progress_diagnostics_and_per_task_timeout_roundtrip_end_to_end() {
             Some("Timed work"),
             &TaskOptions {
                 timeout_ms: Some(45_000),
+                ..Default::default()
             },
         )
         .unwrap();

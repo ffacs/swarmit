@@ -668,7 +668,20 @@ fn load_schedule(db: &Connection, project: &str) -> Result<Schedule> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Schedule::rebuild(rows, links)?)
+    let mut schedule = Schedule::rebuild(rows, links)?;
+    let mut sched = db.prepare_cached(
+        "SELECT s.task_id, s.priority, s.tags FROM task_scheduling s
+         JOIN tasks t USING(project_id, task_id)
+         WHERE s.project_id=?1 AND t.status NOT IN ('DELETED','REPLACED')",
+    )?;
+    let mut srows = sched.query([project])?;
+    while let Some(r) = srows.next()? {
+        let id: String = r.get(0)?;
+        let priority: i64 = r.get(1)?;
+        let tags: Vec<String> = serde_json::from_slice(&r.get::<_, Vec<u8>>(2)?)?;
+        schedule.set_scheduling(&id, priority as i32, tags.into_iter().collect());
+    }
+    Ok(schedule)
 }
 
 impl rusqlite::types::FromSql for Status {

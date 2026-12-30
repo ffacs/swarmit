@@ -187,6 +187,7 @@ async fn crash_recovery_replays_the_committed_renewal_and_lease() {
             ClaimTaskRequest {
                 project_id: "survey".into(),
                 request_id: "claim".into(),
+                ..Default::default()
             },
         )
     };

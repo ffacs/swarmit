@@ -64,6 +64,8 @@ fn review(export: TaskExport) -> Rebuild {
                 },
                 options: TaskOptions {
                     timeout_ms: detail.timeout_ms,
+                    priority: detail.priority,
+                    tags: detail.tags,
                 },
             })
             .collect(),
