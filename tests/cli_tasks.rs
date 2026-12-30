@@ -28,7 +28,7 @@ fn needs_help() -> swarmit::store::Result<Store> {
 }
 
 #[tokio::test]
-async fn review_and_retry_use_the_exact_failed_version_and_request_identity() {
+async fn review_and_delete_use_the_exact_failed_version_and_request_identity() {
     let (master, auth, writer, thread) = support::setup(needs_help).await;
     let live = grpc::Running::start(master).await;
     let dir = tempfile::tempdir().unwrap();
@@ -54,33 +54,42 @@ async fn review_and_retry_use_the_exact_failed_version_and_request_identity() {
     assert!(!text.contains('\x1b'));
     let denied = failure(as_user("member").args(read), "PermissionDenied").await;
     assert!(!denied.contains(id) && !denied.contains("test-member"));
-    let retry = [
-        "task",
-        "retry",
-        id,
-        "--project",
-        "survey",
-        "--expected-node-version",
-        "3",
-    ];
-    failure(as_user("owner").args(retry), "INVALID_GUIDANCE").await;
-    let answer = |key: &str, reply: &str| {
+    assert!(task.get("guidance").is_none());
+    failure(
+        as_user("owner").args(["task", "retry", id]),
+        "unrecognized subcommand 'retry'",
+    )
+    .await;
+    let remove = |key: &str, version: &str| {
         let mut cmd = as_user("owner");
-        cmd.args(retry)
-            .args(["--guidance", reply, "--request-id", key]);
+        cmd.args([
+            "task",
+            "delete",
+            id,
+            "--expected-node-version",
+            version,
+            "--request-id",
+            key,
+        ]);
         cmd
     };
-    let receipt = success(&mut answer("retry", "只用 r42")).await;
-    assert_eq!(receipt, format!("{id}  version 4  PENDING\n"));
+    let blocked = failure(&mut remove("blocked", "3"), "HAS_DEPENDENTS").await;
+    assert!(blocked.contains(child));
+    success(as_user("owner").args(["task", "delete", child])).await;
+    let receipt = success(&mut remove("retire", "3")).await;
+    assert_eq!(receipt, format!("{id}  DELETED\n"));
     assert_eq!(
         json(as_user("owner").args(["task", "failures"])).await["tasks"],
         serde_json::json!([])
     );
+    let created = json(as_user("owner").args(["task", "add", "--payload", r#""只用 r42""#])).await;
+    assert_ne!(created["task_id"], id);
     let next = writer
         .call(|s| Ok(common::claim(s, "next", "again")))
         .await
         .unwrap();
-    assert_eq!(next.guidance.as_deref(), Some("只用 r42"));
+    assert_eq!(next.binding.task_id, created["task_id"]);
+    assert_eq!(next.payload, r#""只用 r42""#.as_bytes());
     writer
         .call(move |s| {
             s.deliver_task(
@@ -94,20 +103,18 @@ async fn review_and_retry_use_the_exact_failed_version_and_request_identity() {
         })
         .await
         .unwrap();
-    assert_eq!(success(&mut answer("retry", "只用 r42")).await, receipt);
-    assert_eq!(
-        json(&mut answer("retry", "只用 r42")).await["status"],
-        "PENDING"
-    );
-    let err = failure(&mut answer("retry", "other"), "REQUEST_CONFLICT").await;
-    assert!(err.contains("retry"));
-    failure(&mut answer("fresh", "只用 r42"), "STALE_FAILURE").await;
+    assert_eq!(success(&mut remove("retire", "3")).await, receipt);
+    assert_eq!(json(&mut remove("retire", "3")).await["status"], "DELETED");
+    let err = failure(&mut remove("retire", "2"), "REQUEST_CONFLICT").await;
+    assert!(err.contains("retire"));
+    failure(&mut remove("fresh", "3"), "MISSING_TASK").await;
     assert_eq!(json(as_user("owner").args(read)).await, listed);
     let current = json(as_user("owner").args(["task", "failures"])).await;
+    assert_eq!(current["tasks"][0]["task_id"], created["task_id"]);
     assert_eq!(current["tasks"][0]["failure"]["reason"], "new");
     auth.replace(&support::config("member")).unwrap();
     failure(as_user("owner").args(read), "PermissionDenied").await;
-    failure(&mut answer("retry", "只用 r42"), "PermissionDenied").await;
+    failure(&mut remove("retire", "3"), "PermissionDenied").await;
     live.close().await;
     thread.shutdown().await.unwrap();
 }

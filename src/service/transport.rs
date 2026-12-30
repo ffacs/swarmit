@@ -205,13 +205,6 @@ impl MasterService for Master {
         Master::list_failed_tasks(self, request).await
     }
 
-    async fn retry_task(
-        &self,
-        request: Request<rpc::RetryTaskRequest>,
-    ) -> Result<Response<rpc::RetryTaskResponse>, Status> {
-        Master::retry_task(self, request).await
-    }
-
     type WaitForTaskStream = BoxStream<rpc::WaitForTaskResponse>;
 
     async fn wait_for_task(

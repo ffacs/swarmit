@@ -14,15 +14,7 @@ pub struct FailedTask {
     pub attempts_allowed: u32,
     pub failed_at: i64,
     pub failure: Failure,
-    pub guidance: Option<String>,
     pub successors: Vec<String>,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskRetried {
-    pub task_id: String,
-    pub node_version: u64,
-    pub status: Status,
 }
 
 pub(super) struct Release {
@@ -104,17 +96,6 @@ pub(super) fn last_failure(db: &Connection, project: &str, task: &str) -> Result
         .optional()?)
 }
 
-pub(super) fn guidance(db: &Connection, project: &str, task: &str) -> Result<Option<String>> {
-    Ok(db
-        .query_row(
-            "SELECT guidance FROM task_retries WHERE project_id=?1 AND task_id=?2
-         AND guidance IS NOT NULL ORDER BY node_version DESC LIMIT 1",
-            [project, task],
-            |r| r.get(0),
-        )
-        .optional()?)
-}
-
 impl Store {
     pub fn list_failed_tasks(&mut self, call: Call<'_>) -> Result<Vec<FailedTask>> {
         self.write(call, Role::Admin, "ListFailedTasks", &(), |db, schedule, now| {
@@ -136,7 +117,6 @@ impl Store {
                     .flat_map(|s| s.dependents(&id)).map(str::to_owned).collect();
                 successors.sort_unstable();
                 failed.push(FailedTask {
-                    guidance: guidance(db, call.project, &id)?,
                     task_id: id,
                     node_version: row.get(1)?,
                     attempts_used: row.get(2)?,
@@ -151,44 +131,6 @@ impl Store {
                     update.publish(call.project, schedule);
                 }
             }))
-        })
-    }
-
-    pub fn retry_task(
-        &mut self,
-        call: Call<'_>,
-        task: &str,
-        expected_node_version: u64,
-        reply: Option<&str>,
-    ) -> Result<TaskRetried> {
-        let limit = self.policy.max_attempts;
-        self.write(call, Role::Admin, "RetryTask", &(task, expected_node_version, reply), |db, _, now| {
-            let version = db.query_row(
-                "SELECT node_version FROM tasks WHERE project_id=?1 AND task_id=?2 AND status='FAILED'",
-                [call.project,task], |r|r.get::<_,u64>(0),
-            ).optional()?;
-            if version != Some(expected_node_version) {
-                return Err(Rejection::StaleFailure.into());
-            }
-            let question = last_failure(db,call.project,task)?.and_then(|f| f.help_request);
-            if (question.is_some() && reply.is_none()) || reply.is_some_and(|s| s.trim().is_empty()) {
-                return Err(Rejection::InvalidGuidance.into());
-            }
-            let version = db.query_row(
-                "UPDATE tasks SET status='PENDING',node_version=node_version+1
-                 WHERE project_id=?1 AND task_id=?2 RETURNING node_version",
-                [call.project, task], |r| r.get(0),
-            )?;
-            db.execute(
-                "INSERT INTO task_retries(project_id,task_id,node_version,administrator,retried_at,
-                     attempt_limit,guidance,reviewed_node_version)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![call.project, task, version, call.caller, now, limit, reply, expected_node_version],
-            )?;
-            Ok((
-                TaskRetried { task_id:task.to_owned(), node_version:version, status:Status::Pending },
-                move |schedule: &mut Schedule| schedule.apply_release(task.to_owned(), Status::Pending),
-            ))
         })
     }
 }

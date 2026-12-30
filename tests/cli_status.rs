@@ -130,7 +130,7 @@ async fn task_history_maps_splits_and_blocked_successors() {
     let result = success(member().arg("status")).await;
     for message in [
         "0/2 tasks done",
-        "Needs a reply",
+        "FAILED  Needs help",
         r"Original\n\u{1b}[31mpart",
         "Task history",
         "DELETED",
@@ -140,6 +140,7 @@ async fn task_history_maps_splits_and_blocked_successors() {
     }
     for message in [
         format!("{parent}  version "),
+        format!("Needs help  {child}"),
         format!("Waiting for {child}"),
         format!("DELETED  Depends on {child}"),
         format!("part -> {child}"),

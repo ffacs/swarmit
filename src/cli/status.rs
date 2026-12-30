@@ -72,7 +72,7 @@ fn report(out: &mut dyn Write, view: &ProjectStatus) -> Result<()> {
     } in &view.pending_decisions
     {
         let action = if *needs_answer {
-            "Needs a reply"
+            "Needs help"
         } else {
             "Task failed"
         };
@@ -109,7 +109,7 @@ fn task(out: &mut dyn Write, t: &TaskStatus) -> Result<()> {
         }
     }
     if t.needs_answer {
-        write!(out, "  Needs a reply")?;
+        write!(out, "  Needs help")?;
     }
     let shown = t.status == State::Pending && t.depends_on == t.unfinished;
     if !t.depends_on.is_empty() && !shown {

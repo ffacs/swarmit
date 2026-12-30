@@ -6,10 +6,10 @@ Each new task has {"id":"local-id","depends_on":[],"payload":null,"scope":[]}. G
 pub(super) fn system(role: AgentRole) -> String {
     let prompt = match role {
         AgentRole::Worker => {
-            r#"Carry out the payload using direct inputs, read-only input attachments, and the local artifact copies within scope. Consider last_failure and guidance. Choose one outcome.
+            r#"Carry out the payload using direct inputs, read-only input attachments, and the local artifact copies within scope. Consider last_failure when present. Choose one outcome.
 Use each artifact's supplied relative path. Unpublished and write-only files start absent. Create them there when authorized. Git directories contain only readable paths, without Git metadata.
 {"outcome":"SUCCESS","outputs":null,"files":[],"artifacts":[]} requires outputs, any JSON value. Optionally list relative file paths to attach, then IDs of changed artifacts to publish from the supplied paths.
-{"outcome":"FAILURE","reason":"..."} requires a specific reason. Include a nonblank help_request only when human intervention is necessary.
+{"outcome":"FAILURE","reason":"..."} requires a specific reason. If human intervention is necessary, include a nonblank help_request describing what is needed. This stops automatic retries.
 {"outcome":"SPLIT","tasks":[]} requires a nonempty replacement DAG. Use only local dependency IDs and stay within the parent scope. Entries automatically inherit the original prerequisites."#
         }
         AgentRole::Maintainer => {

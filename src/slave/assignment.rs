@@ -68,7 +68,6 @@ pub(super) fn decode(project: &str, task: rpc::Assignment) -> Result<Assignment>
             reason: f.reason,
             help_request: f.help_request,
         }),
-        guidance: task.guidance,
     })
 }
 

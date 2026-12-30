@@ -2,7 +2,7 @@
 
 Swarmit is a general-purpose framework for coordinating multiple AI agents. You agree on the goal with your own agent, which adds tasks and dependencies to Swarmit. Workers tackle independent tasks in parallel and pass their results to one another.
 
-**Status** — The Rust library supports [task graphs](src/store/tasks.rs), [leases](src/store/leases.rs), [JSON results and splits](src/store/delivery.rs) and [administrator retries](src/store/failures.rs). Run `cargo test` to exercise the SQLite-backed workflow, including [task execution and crash recovery](tests/cli_master.rs). The Master service, Slave, CLI and Web UI are still in development.
+**Status** — The Rust library supports [task graphs](src/store/tasks.rs), [leases](src/store/leases.rs), [JSON results and splits](src/store/delivery.rs) and [automatic retries](src/store/failures.rs). Run `cargo test` to exercise the SQLite-backed workflow, including [task execution and crash recovery](tests/cli_master.rs). The Master service, Slave, CLI and Web UI are still in development.
 
 ## From survey responses to a research brief
 
@@ -60,12 +60,14 @@ For temporary errors, the Master retries automatically. If those attempts run ou
 
 Select the failed task to see which tasks it blocks. Project administrators can also see the failure reason and the Worker's question. Choose **复制问题信息** to copy these details, the task ID, its version and the relevant dependencies. Paste them into your conversation with your own agent. For example, you might tell it that only `r42` and `r57` from export `r1` are approved for quotation.
 
-If you agree to revise the task, your agent can use an administrator token to replace it. Only `PENDING` or `FAILED` tasks with no active successors can be deleted. Suppose you reviewed version 3 of `pick`.
+If you agree to [revise the task](DESIGN.md#42-human-intervention), your agent can use an administrator token to replace it. Only `PENDING` or `FAILED` tasks with no active successors can be deleted. Suppose you reviewed version 3 of `pick`.
 
 1. Your agent uses `swarmit task delete` to remove the waiting `writer` first. It can then delete `pick`, passing the required `--expected-node-version 3` for the failed task.
 2. It uses `swarmit task add` to create a new quote selection task that depends on `prepare` and includes the approved IDs. It then recreates `writer` with `count` and the new task ID as prerequisites.
 
-Administrators can also inspect failures with `swarmit task failures` and [retry an existing task](DESIGN.md#42-human-intervention) with `swarmit task retry`. The CLI connects to `http://127.0.0.1:7331` by default. Set `SWARMIT_MASTER` to the HTTPS URL for a remote Master.
+The Master keeps the deleted tasks in history. Each new task gets its own ID, so your agent must specify its dependencies explicitly.
+
+Administrators can also inspect failures with `swarmit task failures --project survey`. The CLI connects to `http://127.0.0.1:7331` by default. Set `SWARMIT_MASTER` to the HTTPS URL for a remote Master.
 
 ## What a task looks like
 
@@ -124,7 +126,7 @@ When the Master [replaces the original task](DESIGN.md#24-replacing-a-claimed-ta
 
 | Component | Responsibility |
 | --- | --- |
-| Your agent | Confirms the goal with you and adds task nodes and dependencies using `task add` or `AddTask` |
+| Your agent | Confirms the goal with you, adds tasks and dependencies, and revises unfinished work using `task delete` and `task add` |
 | Web UI | Lets project members track tasks and see where help is needed |
 | Master | Owns durable state, dispatches ready tasks to waiting Slaves, enforces leases and graph rules, and stores results and attachments |
 | Slave | Receives assignments, transfers attachments, prepares the assigned artifacts, starts a fresh Worker and renews its lease |

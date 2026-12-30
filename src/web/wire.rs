@@ -78,7 +78,6 @@ impl From<AccessError> for Error {
                     InvalidPayload
                     | InvalidOutputs
                     | InvalidFailure
-                    | InvalidGuidance
                     | InvalidScope
                     | InvalidArtifact
                     | InvalidRevision

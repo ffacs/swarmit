@@ -184,7 +184,6 @@ struct WorkerContext<'a> {
     scope: &'a [Grant],
     artifacts: Vec<LocalArtifact<'a>>,
     last_failure: Option<&'a Failure>,
-    guidance: Option<&'a str>,
 }
 
 impl AgentRequest {
@@ -260,7 +259,6 @@ impl AgentRequest {
                 scope: &task.scope,
                 artifacts,
                 last_failure: task.last_failure.as_ref(),
-                guidance: task.guidance.as_deref(),
             },
         )
     }

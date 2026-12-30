@@ -1,7 +1,6 @@
 use anyhow::{Result, ensure};
 use clap::Subcommand;
-use serde_json::json;
-use swarmit::rpc::{ListFailedTasksRequest, ListFailedTasksResponse, RetryTaskRequest, TaskState};
+use swarmit::rpc::{ListFailedTasksRequest, ListFailedTasksResponse};
 
 use super::connect::{Project, json, text, utc};
 
@@ -15,17 +14,6 @@ pub enum Command {
     Delete(edit::Delete),
     /// List failed tasks, their open questions and blocked successors.
     Failures(Project),
-    /// Retry the failure at the reviewed node version.
-    Retry {
-        task_id: String,
-        #[arg(long)]
-        expected_node_version: u64,
-        /// Reply or instructions for the next Worker. Required for help requests.
-        #[arg(long)]
-        guidance: Option<String>,
-        #[command(flatten)]
-        project: Project,
-    },
 }
 
 impl Command {
@@ -42,52 +30,6 @@ impl Command {
                     },
                     |mut client, request| async move { client.list_failed_tasks(request).await },
                     failures,
-                )
-                .await
-            }
-            Self::Retry {
-                project,
-                task_id,
-                expected_node_version,
-                guidance,
-            } => {
-                let s = project.open()?;
-                s.invoke(
-                    &RetryTaskRequest {
-                        project_id: s.project.clone(),
-                        request_id: s.request_id.clone(),
-                        task_id: task_id.clone(),
-                        expected_node_version,
-                        guidance,
-                    },
-                    |mut client, request| async move { client.retry_task(request).await },
-                    |out, reply, machine| {
-                        let state = TaskState::try_from(reply.status)?;
-                        ensure!(
-                            reply.task_id == task_id
-                                && state == TaskState::Pending
-                                && expected_node_version.checked_add(1) == Some(reply.node_version),
-                            "invalid retry receipt"
-                        );
-                        let status = state.as_str_name();
-                        if machine {
-                            return json(
-                                out,
-                                json!({
-                                    "task_id":reply.task_id,
-                                    "node_version":reply.node_version,
-                                    "status":status
-                                }),
-                            );
-                        }
-                        writeln!(
-                            out,
-                            "{}  version {}  {status}",
-                            text(&reply.task_id),
-                            reply.node_version
-                        )?;
-                        Ok(())
-                    },
                 )
                 .await
             }
@@ -144,9 +86,6 @@ fn failures(
             task.attempts_allowed,
             utc(task.failed_at)
         )?;
-        if let Some(guidance) = task.guidance {
-            writeln!(out, "  Previous guidance  {}", text(&guidance))?;
-        }
     }
     Ok(())
 }

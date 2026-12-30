@@ -62,9 +62,10 @@ fn refused(reason: Rejection) -> Status {
         RequestConflict => (Code::AlreadyExists, reason.to_string()),
         MissingTask | MissingEdge => (Code::NotFound, reason.to_string()),
         AttachmentTooLarge | SplitTooLarge => (Code::ResourceExhausted, reason.to_string()),
-        InvalidPayload | InvalidOutputs | InvalidFailure | InvalidGuidance | InvalidScope
-        | InvalidArtifact | InvalidRevision | InvalidDelivery | InvalidAttachment | EmptySplit
-        | Cycle => (Code::InvalidArgument, reason.to_string()),
+        InvalidPayload | InvalidOutputs | InvalidFailure | InvalidScope | InvalidArtifact
+        | InvalidRevision | InvalidDelivery | InvalidAttachment | EmptySplit | Cycle => {
+            (Code::InvalidArgument, reason.to_string())
+        }
         DuplicatePrerequisite(_) => (Code::InvalidArgument, "duplicate prerequisite".into()),
         InvalidLocalId(_) => (
             Code::InvalidArgument,

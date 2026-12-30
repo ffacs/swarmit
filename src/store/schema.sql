@@ -120,19 +120,6 @@ CREATE TABLE IF NOT EXISTS attempt_snapshots (
     FOREIGN KEY (project_id,snapshot_id) REFERENCES integration_snapshots(project_id,snapshot_id)
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS task_retries (
-    project_id TEXT NOT NULL,
-    task_id TEXT NOT NULL,
-    node_version INTEGER NOT NULL,
-    reviewed_node_version INTEGER NOT NULL CHECK (reviewed_node_version + 1 = node_version),
-    administrator TEXT NOT NULL,
-    retried_at INTEGER NOT NULL,
-    attempt_limit INTEGER NOT NULL,
-    guidance TEXT,
-    PRIMARY KEY (project_id, task_id, node_version),
-    FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, task_id)
-) STRICT;
-
 CREATE TABLE IF NOT EXISTS deliveries (
     project_id TEXT NOT NULL,
     delivery_id TEXT NOT NULL,

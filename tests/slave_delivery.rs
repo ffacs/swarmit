@@ -134,7 +134,7 @@ async fn split_and_success_replay_bind_the_original_input_bytes_and_child_mappin
 }
 
 #[tokio::test]
-async fn scoped_help_releases_the_lease_and_replay_cannot_end_a_retry() {
+async fn scoped_help_releases_the_lease_and_replay_cannot_end_a_replacement() {
     let (server, _, writer, thread) = support::setup(|| {
         let mut s = Store::open(":memory:")?;
         s.configure_project(
@@ -200,21 +200,33 @@ async fn scoped_help_releases_the_lease_and_replay_cannot_end_a_retry() {
         .unwrap();
     let failed = report.send().await.unwrap();
     assert_eq!(failed.status, Status::Failed);
-    writer
-        .call(|s| {
+    let scope = first.scope.clone();
+    let replacement = writer
+        .call(move |s| {
             let list = s.list_failed_tasks(admin("review"))?;
-            s.retry_task(
-                admin("answer"),
+            s.delete_task(
+                admin("remove"),
                 &list[0].task_id,
-                list[0].node_version,
-                Some("r57"),
+                Some(list[0].node_version),
+            )?;
+            s.add_task(
+                admin("new"),
+                &NewTask {
+                    payload: br#""r57""#.to_vec(),
+                    depends_on: vec![],
+                    scope,
+                },
             )
         })
         .await
         .unwrap();
     let second = take(&worker, "second").await.task;
     assert_eq!(report.send().await.unwrap(), failed);
-    assert_eq!(second.guidance.as_deref(), Some("r57"));
+    assert_eq!(second.binding.task_id, replacement.task_id);
+    assert_ne!(second.binding.task_id, first.binding.task_id);
+    assert_eq!(second.payload, br#""r57""#);
+    assert_eq!(second.scope, first.scope);
+    assert_eq!(second.last_failure, None);
     let transient = worker
         .delivery(
             "retry",
@@ -229,6 +241,7 @@ async fn scoped_help_releases_the_lease_and_replay_cannot_end_a_retry() {
         .unwrap();
     assert_eq!(transient.send().await.unwrap().status, Status::Pending);
     let third = take(&worker, "third").await.task;
+    assert_eq!(third.binding.task_id, second.binding.task_id);
     assert_eq!(third.last_failure.unwrap().reason, "offline");
     live.close().await;
     thread.shutdown().await.unwrap();

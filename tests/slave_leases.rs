@@ -96,12 +96,12 @@ async fn heartbeat_replay_returns_only_the_remaining_lifetime_and_expired_work_i
 }
 
 #[tokio::test]
-async fn blocked_and_complete_polls_keep_their_receipts_and_admin_guidance_survives() {
+async fn blocked_and_complete_polls_keep_their_receipts_after_task_replacement() {
     let (server, auth, writer, thread) = support::setup(|| Store::open(":memory:")).await;
     let live = grpc::Running::start(server).await;
     let worker = remote(&live, "worker").await;
     assert_eq!(worker.claim("start").await.unwrap(), Claim::Complete);
-    let task = writer
+    let (root, task) = writer
         .call(|s| {
             let root = add(s, "produce", b"null", &[]);
             let consumer = add(s, "consume", b" [true, null] ", &[&root]);
@@ -116,7 +116,7 @@ async fn blocked_and_complete_polls_keep_their_receipts_and_admin_guidance_survi
                     help_request: Some("Which IDs?".into()),
                 },
             )?;
-            Ok(consumer)
+            Ok((root, consumer))
         })
         .await
         .unwrap();
@@ -132,23 +132,23 @@ async fn blocked_and_complete_polls_keep_their_receipts_and_admin_guidance_survi
     assert_eq!(blockers[0].task_id, task);
     assert_eq!(blockers[0].reason, "missing clearance");
     assert!(*retry_after_ms > 0);
-    writer
+    let replacement = writer
         .call(move |s| {
             let list = s.list_failed_tasks(admin("review"))?;
-            s.retry_task(admin("retry"), &task, list[0].node_version, Some("Use r42"))
+            assert_eq!(list[0].failure.help_request.as_deref(), Some("Which IDs?"));
+            s.delete_task(admin("remove"), &task, Some(list[0].node_version))?;
+            Ok(add(s, "new", br#" [true, "r42"] "#, &[&root]))
         })
         .await
         .unwrap();
     assert_eq!(worker.claim("start").await.unwrap(), Claim::Complete);
     assert_eq!(worker.claim("blocked").await.unwrap(), blocked);
     let lease = take(&worker, "open").await;
-    assert_eq!(
-        lease.task.last_failure.unwrap().help_request.as_deref(),
-        Some("Which IDs?")
-    );
-    assert_eq!(lease.task.guidance.as_deref(), Some("Use r42"));
+    assert_eq!(lease.task.binding.task_id, replacement);
+    assert_ne!(replacement, blockers[0].task_id);
+    assert_eq!(lease.task.last_failure, None);
     assert_eq!(lease.task.inputs.values().next().unwrap(), b" 42 ");
-    assert_eq!(lease.task.payload, b" [true, null] ");
+    assert_eq!(lease.task.payload, br#" [true, "r42"] "#);
     auth.replace(br#"{"principals":[]}"#).unwrap();
     assert!(
         matches!(worker.claim("open").await,Err(Error::Rpc(s)) if s.code()==tonic::Code::Unauthenticated)

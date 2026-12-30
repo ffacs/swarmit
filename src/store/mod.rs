@@ -33,7 +33,7 @@ pub use attachments::{Attachment, Download, PreparedUpload, Upload, UploadHeader
 pub use delivery::{
     CheckedDelivery, Delivered, DeliveryExtras, DeliveryPreflight, Outcome, RevisionCheck,
 };
-pub use failures::{FailedTask, Failure, TaskRetried};
+pub use failures::{FailedTask, Failure};
 pub use graph::{ArtifactView, GraphView, TaskView};
 pub use integration::ArtifactChange;
 pub(crate) use leases::Idle;
@@ -88,8 +88,6 @@ pub enum Rejection {
     InvalidFailure,
     #[error("the failure has already changed")]
     StaleFailure,
-    #[error("provide nonblank guidance to answer a help request")]
-    InvalidGuidance,
     #[error("missing prerequisite {0}")]
     MissingPrerequisite(String),
     #[error("duplicate prerequisite {0}")]

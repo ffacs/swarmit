@@ -28,7 +28,6 @@ fn contract_has_every_operation_and_only_three_streams_with_no_caller_claims() {
         "AddTask",
         "DeleteTask",
         "ListFailedTasks",
-        "RetryTask",
         "WaitForTask",
         "ClaimTask",
         "DeliverTask",
@@ -37,11 +36,19 @@ fn contract_has_every_operation_and_only_three_streams_with_no_caller_claims() {
         "DownloadAttachment",
     ];
     assert_eq!(service.method.len(), names.len());
+    assert!(
+        !file
+            .message_type
+            .iter()
+            .any(|m| matches!(m.name(), "RetryTaskRequest" | "RetryTaskResponse"))
+    );
     for (name, removed) in [
         ("GetProjectStatusRequest", &[3][..]),
         ("GetProjectStatusResponse", &[6][..]),
         ("Decision", &[1, 2][..]),
         ("Blocked", &[2, 3][..]),
+        ("FailedTask", &[7][..]),
+        ("Assignment", &[12][..]),
     ] {
         let message = file.message_type.iter().find(|m| m.name() == name).unwrap();
         for number in removed {
@@ -168,7 +175,6 @@ fn distinct_producers_and_delivery_order_are_preserved_in_assignments() {
             base_revision: None,
             uri: Some("file:///repo".into()),
         }],
-        guidance: Some("go".into()),
         last_failure: Some(Failure {
             reason: "gap".into(),
             help_request: None,

@@ -92,70 +92,50 @@ fn deleting_a_non_head_ready_leaf_preserves_order_and_claims_prevent_deletion() 
 }
 
 #[test]
-fn retry_and_delete_cannot_both_win_and_unfinished_references_survive_deletion() {
-    for retry_first in [false, true] {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut store = Store::open(&file).unwrap();
-        let root = add(&mut store, "a", b"0", &[]);
-        let t = add(&mut store, "t", b"1", &[&root]);
-        let first = claim(&mut store, "s", "first");
-        success(&mut store, "s", "done", &first, b"42");
-        let child = claim(&mut store, "s", "next");
-        store
-            .deliver_task(
-                slave("s", "fail"),
-                &child.binding,
-                &Outcome::Failure {
-                    reason: "missing".into(),
-                    help_request: Some("which?".into()),
-                },
-            )
-            .unwrap();
-        assert!(matches!(
-            store.delete_task(admin("unchecked"), &t, None),
-            Err(Error::Rejected(Rejection::StaleFailure))
-        ));
-        assert!(matches!(
-            store.delete_task(admin("old"), &t, Some(1)),
-            Err(Error::Rejected(Rejection::StaleFailure))
-        ));
-        if retry_first {
-            store
-                .retry_task(admin("retry"), &t, 3, Some("first"))
-                .unwrap();
-            assert!(matches!(
-                store.delete_task(admin("delete"), &t, Some(3)),
-                Err(Error::Rejected(Rejection::StaleNode))
-            ));
-            assert_eq!(
-                store.schedule("survey").unwrap().next_ready(),
-                Some(t.as_str())
-            );
-        } else {
-            store.delete_task(admin("delete"), &t, Some(3)).unwrap();
-            assert!(matches!(
-                store.retry_task(admin("retry"), &t, 3, Some("first")),
-                Err(Error::Rejected(Rejection::StaleFailure))
-            ));
-            assert_eq!(
-                store.claim_task(slave("s", "idle")).unwrap(),
-                Claim::Complete
-            );
-        }
-        assert!(store.list_failed_tasks(admin("list")).unwrap().is_empty());
-        drop(store);
-        drop(Store::open(&file).unwrap());
-        let db = rusqlite::Connection::open(&file).unwrap();
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM input_refs WHERE consumer_id=?1",
-                [t],
-                |r| r.get::<_, u32>(0)
-            )
-            .unwrap(),
-            1
-        );
-    }
+fn deleting_a_failed_leaf_requires_review_and_preserves_unfinished_references() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut store = Store::open(&file).unwrap();
+    let root = add(&mut store, "a", b"0", &[]);
+    let t = add(&mut store, "t", b"1", &[&root]);
+    let first = claim(&mut store, "s", "first");
+    success(&mut store, "s", "done", &first, b"42");
+    let child = claim(&mut store, "s", "next");
+    store
+        .deliver_task(
+            slave("s", "fail"),
+            &child.binding,
+            &Outcome::Failure {
+                reason: "missing".into(),
+                help_request: Some("which?".into()),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        store.delete_task(admin("unchecked"), &t, None),
+        Err(Error::Rejected(Rejection::StaleFailure))
+    ));
+    assert!(matches!(
+        store.delete_task(admin("old"), &t, Some(1)),
+        Err(Error::Rejected(Rejection::StaleFailure))
+    ));
+    store.delete_task(admin("delete"), &t, Some(3)).unwrap();
+    assert_eq!(
+        store.claim_task(slave("s", "idle")).unwrap(),
+        Claim::Complete
+    );
+    assert!(store.list_failed_tasks(admin("list")).unwrap().is_empty());
+    drop(store);
+    drop(Store::open(&file).unwrap());
+    let db = rusqlite::Connection::open(&file).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM input_refs WHERE consumer_id=?1",
+            [t],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        1
+    );
 }
 
 #[test]

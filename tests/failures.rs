@@ -17,7 +17,7 @@ fn report(store: &mut Store, assignment: &Assignment, req: &str, help: Option<&s
 }
 
 #[test]
-fn help_stops_immediately_and_reply_survives_restart_and_transient_failure() {
+fn help_stops_immediately_and_rebuilt_tasks_reuse_only_their_declared_inputs() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let clock = Clock::default();
     let mut store = clock.open(&file);
@@ -28,7 +28,6 @@ fn help_stops_immediately_and_reply_survives_restart_and_transient_failure() {
     success(&mut store, "s", "p", &p, b"9007199254740993");
     let first = claim(&mut store, "s", "first");
     assert_eq!(first.last_failure, None);
-    assert_eq!(first.guidance, None);
     clock.set(20);
     let failed = report(&mut store, &first, "help", Some("Which IDs?"));
     assert_eq!(failed.status, Status::Failed);
@@ -52,20 +51,20 @@ fn help_stops_immediately_and_reply_survives_restart_and_transient_failure() {
                 reason: "Missing approvals".into(),
                 help_request: Some("Which IDs?".into())
             },
-            guidance: None,
             successors: vec![writer.clone()],
         }]
     );
-    for (req, answer) in [("absent", None), ("blank", Some("  "))] {
-        assert!(matches!(
-            store.retry_task(admin(req), &pick, 3, answer),
-            Err(Error::Rejected(Rejection::InvalidGuidance))
-        ));
-    }
-    let retried = store
-        .retry_task(admin("answer"), &pick, 3, Some("Use r42"))
+    assert_eq!(store.schedule("survey").unwrap().next_ready(), None);
+    store
+        .delete_task(admin("remove-writer"), &writer, Some(1))
         .unwrap();
-    assert_eq!(retried.node_version, 4);
+    store
+        .delete_task(admin("retire"), &pick, Some(failures[0].node_version))
+        .unwrap();
+    let replacement = add(&mut store, "new-pick", br#""Use r42""#, &[&prepare]);
+    let new_writer = add(&mut store, "new-writer", b"null", &[&replacement]);
+    assert_ne!(replacement, pick);
+    assert_ne!(new_writer, writer);
     assert_eq!(store.list_failed_tasks(admin("list")).unwrap(), failures);
     assert!(store.list_failed_tasks(admin("fresh")).unwrap().is_empty());
     let member = Call {
@@ -79,15 +78,14 @@ fn help_stops_immediately_and_reply_survives_restart_and_transient_failure() {
     drop(store);
     let mut store = clock.open(&file);
     let second = claim(&mut store, "s", "second");
-    // Old claim receipts never expose replies intended for the new attempt.
     assert!(matches!(
         store.claim_task(slave("s", "first")),
         Err(Error::Rejected(Rejection::LeaseLost))
     ));
-    assert_eq!(second.guidance.as_deref(), Some("Use r42"));
-    assert_eq!(second.last_failure.as_ref(), Some(&failures[0].failure));
+    assert_eq!(second.binding.task_id, replacement);
+    assert_eq!(second.last_failure, None);
     assert_eq!(second.inputs, first.inputs);
-    assert_eq!(second.payload, first.payload);
+    assert_eq!(second.payload, br#""Use r42""#);
     assert_ne!(second.binding.lease_id, first.binding.lease_id);
     assert_eq!(
         report(&mut store, &first, "help", Some("Which IDs?")),
@@ -98,13 +96,16 @@ fn help_stops_immediately_and_reply_survives_restart_and_transient_failure() {
         Status::Pending
     );
     let third = claim(&mut store, "s", "third");
-    assert_eq!(third.guidance, second.guidance);
-    assert_eq!(third.last_failure.unwrap().help_request, None);
+    assert_eq!(third.binding.task_id, replacement);
+    assert_eq!(third.payload, second.payload);
+    let last = third.last_failure.unwrap();
+    assert_eq!(last.reason, "Missing approvals");
+    assert_eq!(last.help_request, None);
     assert_eq!(
         store
             .schedule("survey")
             .unwrap()
-            .node(&writer)
+            .node(&new_writer)
             .unwrap()
             .remaining,
         1
@@ -119,63 +120,57 @@ fn help_stops_immediately_and_reply_survives_restart_and_transient_failure() {
         )
         .unwrap();
     let final_task = claim(&mut store, "s", "w");
-    assert_eq!(final_task.binding.task_id, writer);
-    assert_eq!(final_task.guidance, None);
-    assert_eq!(final_task.inputs[&pick], b"[42]");
+    assert_eq!(final_task.binding.task_id, new_writer);
+    assert_eq!(final_task.last_failure, None);
+    assert_eq!(final_task.inputs[&replacement], b"[42]");
+    assert!(!final_task.inputs.contains_key(&pick));
 }
 
 #[test]
-fn only_one_administrator_can_answer_each_failure_and_old_receipts_are_stable() {
+fn replaying_a_deletion_cannot_remove_a_new_failure_at_the_same_version() {
     let mut store = Store::open(":memory:").unwrap();
     let id = add(&mut store, "a", b"true", &[]);
     let a = claim(&mut store, "s", "a");
     report(&mut store, &a, "f1", Some("first?"));
-    let answer = store
-        .retry_task(admin("reply"), &id, 3, Some("first answer"))
-        .unwrap();
+    let deleted = store.delete_task(admin("remove"), &id, Some(3)).unwrap();
+    let replacement = add(&mut store, "b", b"false", &[]);
     let b = claim(&mut store, "s", "b");
     report(&mut store, &b, "f2", Some("second?"));
     assert_eq!(
-        store
-            .retry_task(admin("reply"), &id, 3, Some("first answer"))
-            .unwrap(),
-        answer
+        store.delete_task(admin("remove"), &id, Some(3)).unwrap(),
+        deleted
     );
     let late = Call {
         caller: "another admin",
         ..admin("late")
     };
     assert!(matches!(
-        store.retry_task(late, &id, 3, Some("late reply")),
-        Err(Error::Rejected(Rejection::StaleFailure))
+        store.delete_task(late, &id, Some(3)),
+        Err(Error::Rejected(Rejection::MissingTask))
     ));
     assert!(matches!(
-        store.retry_task(slave("s", "retry"), &id, 6, Some("no")),
+        store.delete_task(slave("s", "remove"), &replacement, Some(3)),
         Err(Error::Forbidden)
     ));
     let second = store.list_failed_tasks(admin("now")).unwrap();
-    assert_eq!(second[0].node_version, 6);
-    assert_eq!(second[0].guidance.as_deref(), Some("first answer"));
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].task_id, replacement);
+    assert_eq!(second[0].node_version, 3);
     assert_eq!(second[0].failure.help_request.as_deref(), Some("second?"));
     assert_eq!(second[0].attempts_used, 1);
     assert_eq!(store.schedule("survey").unwrap().next_ready(), None);
-    store
-        .retry_task(admin("reply2"), &id, 6, Some("next answer"))
-        .unwrap();
-    assert_eq!(
-        claim(&mut store, "s", "c").guidance.as_deref(),
-        Some("next answer")
-    );
 }
 
 #[test]
-fn exhausted_budget_reopens_with_three_fresh_attempts() {
+fn exhausted_tasks_stay_failed_and_new_tasks_get_their_own_budget() {
     let mut store = Store::open(":memory:").unwrap();
-    let id = add(&mut store, "a", b"true", &[]);
     for round in 0..2 {
+        let id = add(&mut store, &format!("task-{round}"), b"true", &[]);
         for i in 1..=3 {
             let request = format!("attempt-{round}-{i}");
             let a = claim(&mut store, "s", &request);
+            assert_eq!(a.binding.task_id, id);
+            assert_eq!(a.last_failure.is_some(), i > 1);
             assert_eq!(
                 report(&mut store, &a, &request, None).status,
                 if i < 3 {
@@ -188,14 +183,49 @@ fn exhausted_budget_reopens_with_three_fresh_attempts() {
         let failures = store
             .list_failed_tasks(admin(&format!("list-{round}")))
             .unwrap();
-        assert_eq!(failures[0].attempts_used, 3);
-        assert_eq!(failures[0].failure.help_request, None);
-        if round == 0 {
-            store
-                .retry_task(admin("reset"), &id, failures[0].node_version, None)
-                .unwrap();
+        assert_eq!(failures.len(), round + 1);
+        assert_eq!(failures[round].task_id, id);
+        for failure in &failures {
+            assert_eq!(failure.attempts_used, 3);
+            assert_eq!(failure.attempts_allowed, 3);
+            assert_eq!(failure.failure.help_request, None);
         }
+        let poll = store
+            .claim_task(slave("s", &format!("blocked-{round}")))
+            .unwrap();
+        assert!(matches!(poll, Claim::Blocked { blockers, .. } if blockers.len() == round + 1));
     }
+}
+
+#[test]
+fn an_already_reopened_task_from_an_older_master_starts_a_fresh_budget() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let clock = Clock::default();
+    let mut store = clock.open(&file);
+    let id = add(&mut store, "a", b"true", &[]);
+    for key in ["first", "second", "third"] {
+        let task = claim(&mut store, "s", key);
+        report(&mut store, &task, key, None);
+    }
+    drop(store);
+    // Simulate the persisted state after the old Master reopened the task
+    // but before any Slave claimed it.
+    let changed = rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status='PENDING', node_version=node_version+1
+         WHERE task_id=?1 AND status='FAILED'",
+            [&id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let mut store = clock.open(&file);
+    let task = claim(&mut store, "s", "next");
+    assert_eq!(task.binding.task_id, id);
+    report(&mut store, &task, "ask", Some("Which IDs?"));
+    let list = store.list_failed_tasks(admin("review")).unwrap();
+    assert_eq!(list[0].attempts_used, 1);
+    assert_eq!(list[0].attempts_allowed, 3);
 }
 
 #[test]
@@ -225,7 +255,7 @@ fn malformed_reports_leave_the_assignment_live() {
 }
 
 #[test]
-fn reply_and_budget_reset_roll_back_with_the_receipt() {
+fn retiring_a_failure_rolls_back_with_the_deletion_receipt() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let clock = Clock::default();
     let mut store = clock.open(&file);
@@ -236,13 +266,13 @@ fn reply_and_budget_reset_roll_back_with_the_receipt() {
     rusqlite::Connection::open(&file)
         .unwrap()
         .execute_batch(
-            "CREATE TRIGGER fail BEFORE INSERT ON receipts WHEN NEW.method='RetryTask'
-         BEGIN SELECT RAISE(ABORT, 'retry unavailable'); END;",
+            "CREATE TRIGGER fail BEFORE INSERT ON receipts WHEN NEW.method='DeleteTask'
+         BEGIN SELECT RAISE(ABORT, 'deletion unavailable'); END;",
         )
         .unwrap();
     let mut store = clock.open(&file);
     assert!(matches!(
-        store.retry_task(admin("retry"), &id, 3, Some("A")),
+        store.delete_task(admin("remove"), &id, Some(3)),
         Err(Error::Database(_))
     ));
     assert_eq!(store.schedule("survey").unwrap().next_ready(), None);
@@ -255,10 +285,13 @@ fn reply_and_budget_reset_roll_back_with_the_receipt() {
     let list = store.list_failed_tasks(admin("check")).unwrap();
     assert_eq!(list[0].attempts_used, 1);
     assert_eq!(list[0].node_version, 3);
-    assert_eq!(list[0].guidance, None);
-    store.retry_task(admin("retry"), &id, 3, Some("A")).unwrap();
-    let retry = claim(&mut store, "s", "retry");
-    assert_eq!(retry.guidance.as_deref(), Some("A"));
+    assert_eq!(list[0].failure.help_request.as_deref(), Some("which?"));
+    store.delete_task(admin("remove"), &id, Some(3)).unwrap();
+    assert!(store.list_failed_tasks(admin("after")).unwrap().is_empty());
+    assert_eq!(
+        store.claim_task(slave("s", "idle")).unwrap(),
+        Claim::Complete
+    );
 }
 
 #[test]
@@ -307,12 +340,10 @@ fn administrator_sees_expired_final_attempt_without_another_slave() {
     assert_eq!(failures[0].failed_at, 300);
     assert_eq!(failures[0].attempts_used, 3);
     assert_eq!(failures[0].failure.reason, "Lease expired");
-    store
-        .retry_task(admin("retry"), &id, failures[0].node_version, None)
-        .unwrap();
-    assert_eq!(
-        store.schedule("survey").unwrap().next_ready(),
-        Some(id.as_str())
-    );
+    assert!(matches!(
+        store.claim_task(slave("s", "idle")).unwrap(),
+        Claim::Blocked { blockers, .. } if blockers[0].task_id == id
+    ));
+    assert_eq!(store.list_failed_tasks(admin("again")).unwrap(), failures);
     assert!(store.list_failed_tasks(before).unwrap().is_empty());
 }

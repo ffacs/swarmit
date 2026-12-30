@@ -145,27 +145,26 @@ async fn live_status_authentication_and_replay_metadata_cross_http2() {
     assert_eq!(first.tasks.len(), 1);
     assert_eq!(first.tasks[0].task_id, saved.task_id);
     assert!(!first.project_complete);
-    let retry = RetryTaskRequest {
+    let stale = DeleteTaskRequest {
         project_id: project(),
-        request_id: "retry".into(),
+        request_id: "stale".into(),
         task_id: saved.task_id.clone(),
-        expected_node_version: first.tasks[0].node_version,
-        guidance: None,
+        expected_node_version: Some(first.tasks[0].node_version - 1),
     };
     assert_eq!(
         client
-            .retry_task(request("member", retry.clone()))
+            .delete_task(request("member", stale.clone()))
             .await
             .unwrap_err()
             .code(),
         Code::PermissionDenied
     );
     let refused = client
-        .retry_task(request("owner", retry))
+        .delete_task(request("owner", stale))
         .await
         .unwrap_err();
     assert_eq!(refused.code(), Code::FailedPrecondition);
-    assert_eq!(rejection(&refused).unwrap().code, "STALE_FAILURE");
+    assert_eq!(rejection(&refused).unwrap().code, "STALE_NODE");
     let task = claim(client, "worker", "take").await;
     let mut result = delivery(&task, "done", Outcome::Success);
     result.snapshot_id = Some(task.snapshot_id);
@@ -317,6 +316,23 @@ async fn add(client: &mut Client, key: &str, data: Vec<u8>, depends_on: Vec<Stri
         .task_id
 }
 
+async fn delete(client: &mut Client, key: &str, task: &str, version: Option<u64>) {
+    let body = DeleteTaskRequest {
+        project_id: project(),
+        request_id: key.into(),
+        task_id: task.into(),
+        expected_node_version: version,
+    };
+    let deleted = client
+        .delete_task(request("owner", body))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(deleted.task_id, task);
+    assert_eq!(deleted.status(), TaskState::Deleted);
+    assert!(deleted.refusal.is_none());
+}
+
 fn delivery(a: &Assignment, key: &str, kind: Outcome) -> DeliverTaskRequest {
     DeliverTaskRequest {
         project_id: project(),
@@ -454,7 +470,7 @@ async fn failed_preparation_ends_the_wait_and_a_fresh_id_gets_the_next_task() {
 }
 
 #[tokio::test]
-async fn an_idle_stream_reports_a_blocker_and_receives_the_reopened_task() {
+async fn an_idle_stream_reports_a_blocker_and_receives_new_work_after_deletion() {
     let (server, _, _, thread) = setup(|| Store::open(":memory:")).await;
     let mut live = Running::start(server).await;
     let client = &mut live.client;
@@ -481,26 +497,19 @@ async fn an_idle_stream_reports_a_blocker_and_receives_the_reopened_task() {
         .await
         .unwrap()
         .into_inner();
-    client
-        .retry_task(request(
-            "owner",
-            RetryTaskRequest {
-                project_id: project(),
-                request_id: "reply".into(),
-                task_id: id.clone(),
-                expected_node_version: status.tasks[0].node_version,
-                guidance: Some("only r1".into()),
-            },
-        ))
-        .await
-        .unwrap();
+    assert_eq!(status.tasks[0].status(), TaskState::Failed);
+    delete(client, "delete", &id, Some(status.tasks[0].node_version)).await;
+    assert!(matches!(event(&mut stream).await, Event::Complete(_)));
+    let replacement = add(client, "replace", br#""only r1""#.to_vec(), vec![]).await;
+    assert_ne!(replacement, id);
     let Event::Assigned(dispatch) = event(&mut stream).await else {
-        panic!("expected the reopened task");
+        panic!("expected the replacement task");
     };
-    assert_eq!(dispatch.task_id, id);
-    let retry = claim(client, "next", "waiting").await;
-    assert_eq!(retry.lease_id, dispatch.lease_id);
-    assert_eq!(retry.guidance.as_deref(), Some("only r1"));
+    assert_eq!(dispatch.task_id, replacement);
+    let assignment = claim(client, "next", "waiting").await;
+    assert_eq!(assignment.lease_id, dispatch.lease_id);
+    assert_eq!(assignment.payload, br#""only r1""#);
+    assert!(assignment.last_failure.is_none());
     live.close().await;
     thread.shutdown().await.unwrap();
 }
@@ -562,7 +571,7 @@ async fn idle_waits_end_on_revocation_and_master_shutdown() {
 }
 
 #[tokio::test]
-async fn task_operations_and_help_retries_use_the_same_authenticated_service() {
+async fn a_failed_task_and_its_waiting_successor_can_be_rebuilt_over_the_same_service() {
     let (server, _, _, thread) = setup(|| Store::open(":memory:")).await;
     let mut live = Running::start(server).await;
     let client = &mut live.client;
@@ -582,7 +591,7 @@ async fn task_operations_and_help_retries_use_the_same_authenticated_service() {
         .refusal
         .unwrap();
     assert_eq!(refusal.code, "HAS_DEPENDENTS");
-    assert_eq!(refusal.related_task_ids, [end]);
+    assert_eq!(refusal.related_task_ids, [end.as_str()]);
     let a = claim(client, "worker", "first").await;
     assert_eq!(a.task_id, root);
     let renewal = RenewLeaseRequest {
@@ -617,24 +626,29 @@ async fn task_operations_and_help_retries_use_the_same_authenticated_service() {
         .unwrap()
         .into_inner()
         .tasks;
-    let retry = RetryTaskRequest {
-        project_id: project(),
-        request_id: "retry".into(),
-        task_id: root,
-        expected_node_version: failed[0].node_version,
-        guidance: Some("only r1".into()),
-    };
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].task_id, root);
+    assert_eq!(failed[0].successors, [end.as_str()]);
     assert_eq!(
-        client
-            .retry_task(request("owner", retry))
-            .await
-            .unwrap()
-            .into_inner()
-            .status(),
-        TaskState::Pending
+        failed[0].failure.as_ref().unwrap().help_request,
+        failure.help_request
     );
+    delete(client, "remove-child", &end, None).await;
+    delete(client, "remove-root", &root, Some(failed[0].node_version)).await;
+    let replacement = add(client, "new-root", br#""only r1""#.to_vec(), vec![]).await;
+    assert_ne!(replacement, root);
+    let child = add(
+        client,
+        "new-child",
+        b"true".to_vec(),
+        vec![replacement.clone()],
+    )
+    .await;
+    assert_ne!(child, end);
     let next = claim(client, "next", "next").await;
-    assert_eq!(next.guidance.as_deref(), Some("only r1"));
+    assert_eq!(next.task_id, replacement);
+    assert_eq!(next.payload, br#""only r1""#);
+    assert!(next.last_failure.is_none());
     assert_eq!(
         client
             .deliver_task(request("worker", failure))
@@ -643,6 +657,13 @@ async fn task_operations_and_help_retries_use_the_same_authenticated_service() {
             .into_inner(),
         receipt
     );
+    let mut done = delivery(&next, "done", Outcome::Success);
+    done.outputs = Some(b"42".to_vec());
+    client.deliver_task(request("next", done)).await.unwrap();
+    let dependent = claim(client, "worker", "child").await;
+    assert_eq!(dependent.task_id, child);
+    assert_eq!(dependent.inputs.len(), 1);
+    assert_eq!(dependent.inputs[&replacement], b"42");
     live.close().await;
     thread.shutdown().await.unwrap();
 }
@@ -967,22 +988,23 @@ async fn master_limit_lists_one_failure_and_unblocks_independent_work_across_res
         .tasks;
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].task_id, large);
-    assert_eq!(failed[0].successors, [waiting]);
+    assert_eq!(failed[0].successors, [waiting.as_str()]);
     assert_eq!(failed[0].attempts_used, 1);
     assert!(failed[0].failure.as_ref().unwrap().help_request.is_some());
-    let retry = RetryTaskRequest {
-        project_id: project(),
-        request_id: "retry".into(),
-        task_id: large.clone(),
-        expected_node_version: failed[0].node_version,
-        guidance: Some("Limits raised".into()),
-    };
-    client.retry_task(request("owner", retry)).await.unwrap();
+    let fresh = client
+        .claim_task(poll("after-restart"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fresh.result, Some(Poll::Blocked(block)));
+    delete(client, "retire-waiting", &waiting, None).await;
+    delete(client, "retire-large", &large, Some(failed[0].node_version)).await;
+    let revised = add(client, "revised", b"null".to_vec(), vec![root.clone()]).await;
+    assert_ne!(revised, large);
     let again = claim(client, "next", "five").await;
-    assert_eq!(again.task_id, large);
+    assert_eq!(again.task_id, revised);
     assert_eq!(again.inputs[&root], data);
-    assert_eq!(again.last_failure, failed[0].failure);
-    assert_eq!(again.guidance.as_deref(), Some("Limits raised"));
+    assert!(again.last_failure.is_none());
     live.close().await;
     thread.shutdown().await.unwrap();
 }

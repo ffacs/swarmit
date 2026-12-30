@@ -35,7 +35,6 @@ pub struct Assignment {
     pub input_attachments: BTreeMap<String, Vec<Attachment>>,
     pub scope: Vec<Grant>,
     pub last_failure: Option<Failure>,
-    pub guidance: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -202,7 +201,7 @@ impl Store {
                             &binding,
                             now,
                             &format!("Master cannot send this assignment within {max_bytes} bytes"),
-                            Some("Increase the Master and Slave response limits before retrying."),
+                            Some("Increase the Master and Slave response limits before adding a replacement task."),
                         )?);
                         let requeued = expired
                             .iter()
@@ -279,7 +278,6 @@ impl Store {
             snapshot_id,
             artifacts,
             last_failure: failures::last_failure(db, call.project, &binding.task_id)?,
-            guidance: failures::guidance(db, call.project, &binding.task_id)?,
             inputs: delivery::current_inputs(db, call.project, &binding.task_id, budget)?,
             input_attachments,
             binding,
@@ -348,16 +346,15 @@ fn start_attempt(
         [call.project, task],
         |r| r.get(0),
     )?;
-    // A deployment can change defaults without changing an in-flight budget.
+    // Carry the original limit across automatic retries, even after a
+    // policy change. A legacy PENDING task may have a terminal attempt
+    // from before an administrator reopened it.
     let (used, limit) = db
         .query_row(
             "SELECT attempt_no, attempt_limit FROM (
-                SELECT node_version, attempt_no, attempt_limit FROM attempts
-                WHERE project_id=?1 AND task_id=?2
-                UNION ALL
-                SELECT node_version, 0, attempt_limit FROM task_retries
-                WHERE project_id=?1 AND task_id=?2
-             ) ORDER BY node_version DESC LIMIT 1",
+                SELECT attempt_no, attempt_limit, help_request FROM attempts
+                WHERE project_id=?1 AND task_id=?2 ORDER BY node_version DESC LIMIT 1
+             ) WHERE attempt_no < attempt_limit AND help_request IS NULL",
             [call.project, task],
             |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
         )

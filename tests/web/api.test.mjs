@@ -3,11 +3,10 @@ import assert from "node:assert/strict";
 import { ApiError, ProjectApi } from "../../web/api.mjs";
 
 const status = { method: "GetProjectStatus" };
-const retry = {
-  method: "RetryTask",
+const deletion = {
+  method: "DeleteTask",
   task_id: "t1",
   expected_node_version: "9007199254740993",
-  guidance: "初稿",
 };
 const signedIn = (caller = "user", role = "admin") => Response.json({
   caller_id: caller,
@@ -51,7 +50,7 @@ test("only the same-origin request header carries a token and the server supplie
       return signedIn("member-a", "member");
     },
   });
-  assert.throws(() => api.prepare(retry), { code: "STATUS_REQUIRED" });
+  assert.throws(() => api.prepare(deletion), { code: "STATUS_REQUIRED" });
   assert.equal(JSON.stringify(api), "{}");
   const first = api.prepare(status);
   await first.send();
@@ -64,9 +63,9 @@ test("only the same-origin request header carries a token and the server supplie
   assert.equal(bodies[1].request_id, second.id);
 });
 
-test("a lost or malformed reply preserves the request ID and the original version and text", async () => {
+test("a lost or malformed reply preserves the request ID, task and exact reviewed version", async () => {
   const sent = [];
-  const result = { task_id: "t1", node_version: "9007199254740994", status: "PENDING" };
+  const result = { task_id: "t1", status: "DELETED" };
   const api = await open((_, init) => {
     sent.push(init.body);
     if (sent.length === 1) throw new Error("connection for test-token lost");
@@ -75,9 +74,10 @@ test("a lost or malformed reply preserves the request ID and the original versio
     if (sent.length === 4) return Response.json({ role: "admin", result: {} });
     return Response.json({ role: "admin", result });
   });
-  const draft = { ...retry };
+  const draft = { ...deletion };
   const write = api.prepare(draft);
-  draft.guidance = "Changed";
+  draft.task_id = "t2";
+  draft.expected_node_version = "9007199254740994";
   await assert.rejects(write.send(), error => error.code === "NETWORK_ERROR" &&
     error.retryable && !String(error).includes("test-token"));
   await assert.rejects(write.send(), { code: "INVALID_RESPONSE", retryable: true });
@@ -85,7 +85,7 @@ test("a lost or malformed reply preserves the request ID and the original versio
   await assert.rejects(write.send(), { code: "INVALID_RESPONSE", retryable: true });
   assert.deepEqual((await write.send()).result, result);
   assert.equal(new Set(sent).size, 1);
-  assert.deepEqual(JSON.parse(sent[0]).operation, retry);
+  assert.deepEqual(JSON.parse(sent[0]).operation, deletion);
   assert.notEqual(api.prepare(draft).id, write.id);
 });
 
@@ -133,7 +133,7 @@ test("identity changes or unauthorized writes close the client even without a JS
   await assert.rejects(api.prepare(status).send(), { denied: true, status: 401 });
   assert.equal(api.closed, true);
   const other = await open(() => new Response("cut off", { status: 401 }));
-  await assert.rejects(other.prepare(retry).send(), { code: "UNAUTHENTICATED" });
+  await assert.rejects(other.prepare(deletion).send(), { code: "UNAUTHENTICATED" });
   assert.equal(other.closed, true);
   const blocked = await open(() => new Response(null, { status: 403 }));
   await assert.rejects(blocked.prepare(status).send(), { code: "PERMISSION_DENIED" });
@@ -165,7 +165,7 @@ test("signing out aborts pending fetches and drops a late reply even if transpor
     pending.push({ resolve, signal: init.signal });
   }));
   const a = api.prepare(status).send();
-  const b = api.prepare(retry).send();
+  const b = api.prepare(deletion).send();
   assert.equal(pending.length, 2);
   api.close();
   for (const call of pending) {

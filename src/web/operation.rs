@@ -15,11 +15,6 @@ pub(super) enum Operation {
         scope: Vec<store::Grant>,
     },
     ListFailedTasks {},
-    RetryTask {
-        task_id: String,
-        expected_node_version: Version,
-        guidance: Option<String>,
-    },
     DeleteTask {
         task_id: String,
         #[serde(default, deserialize_with = "optional_version")]
@@ -36,10 +31,9 @@ impl Operation {
     pub(super) fn role(&self) -> Role {
         match self {
             Self::GetProjectStatus {} => Role::Member,
-            Self::AddTask { .. }
-            | Self::ListFailedTasks {}
-            | Self::RetryTask { .. }
-            | Self::DeleteTask { .. } => Role::Admin,
+            Self::AddTask { .. } | Self::ListFailedTasks {} | Self::DeleteTask { .. } => {
+                Role::Admin
+            }
         }
     }
 
@@ -61,15 +55,6 @@ impl Operation {
             Self::ListFailedTasks {} => {
                 session
                     .execute(|s, c| s.list_failed_tasks(c).map(|tasks| FailureList { tasks }))
-                    .await
-            }
-            Self::RetryTask {
-                task_id,
-                expected_node_version: Version(version),
-                guidance,
-            } => {
-                session
-                    .execute(move |s, c| s.retry_task(c, &task_id, version, guidance.as_deref()))
                     .await
             }
             Self::DeleteTask {

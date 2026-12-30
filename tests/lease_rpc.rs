@@ -116,6 +116,13 @@ async fn only_the_holder_can_renew_and_replays_report_the_current_remaining_time
     };
     assert_ne!(replacement.lease_id, first.lease_id);
     assert_eq!(replacement.task_id, first.task_id);
+    assert_eq!(
+        replacement.last_failure,
+        Some(Failure {
+            reason: "Lease expired".into(),
+            help_request: None,
+        })
+    );
     for stale in [
         server
             .claim_task(request("worker", poll("a")))
@@ -289,12 +296,12 @@ async fn assignments_forward_only_pinned_sources_and_direct_committed_data_in_or
             paths: vec!["api".into()]
         }]
     );
-    assert!(a.last_failure.is_none() && a.guidance.is_none());
+    assert!(a.last_failure.is_none());
     thread.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn fresh_polls_reflect_intervention_while_idle_replays_keep_their_original_decision() {
+async fn fresh_polls_see_replacement_work_while_idle_replays_keep_their_original_decision() {
     let (server, _, writer, thread) = setup(|| Ok(Clock::default().open(":memory:"))).await;
     let complete = claim_rpc(&server, "next", "complete").await;
     assert!(matches!(complete, Poll::Complete(_)));
@@ -353,14 +360,12 @@ async fn fresh_polls_reflect_intervention_while_idle_replays_keep_their_original
         }]
     );
     live.close().await;
-    writer
+    let replacement = writer
         .call(move |s| {
-            s.retry_task(
-                admin("reply"),
-                &failed.task_id,
-                failed.node_version,
-                Some("r42"),
-            )
+            s.delete_task(admin("delete"), &failed.task_id, Some(failed.node_version))?;
+            let id = add(s, "new-task", br#""only r42""#, &[]);
+            assert_ne!(id, failed.task_id);
+            Ok(id)
         })
         .await
         .unwrap();
@@ -374,11 +379,9 @@ async fn fresh_polls_reflect_intervention_while_idle_replays_keep_their_original
     let Poll::Assigned(a) = claim_rpc(&server, "next", "new").await else {
         panic!()
     };
-    assert_eq!(a.guidance.as_deref(), Some("r42"));
-    assert_eq!(
-        a.last_failure.unwrap().help_request.as_deref(),
-        Some("which?")
-    );
+    assert_eq!(a.task_id, replacement);
+    assert_eq!(a.payload, br#""only r42""#);
+    assert!(a.last_failure.is_none());
     thread.shutdown().await.unwrap();
 }
 

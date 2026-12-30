@@ -31,16 +31,12 @@ fn report(s: &mut Store, key: &str, help: Option<&str>) -> store::Result<String>
 fn list() -> Value {
     json!({"method":"ListFailedTasks"})
 }
-fn answer(id: &str, version: &str) -> Value {
-    json!({"method":"RetryTask","task_id":id,"expected_node_version":version,
-        "guidance":"Only r42."})
-}
 fn delete(id: &str) -> Value {
     json!({"method":"DeleteTask","task_id":id})
 }
 
 #[tokio::test]
-async fn list_replay_and_answer_use_the_version_the_admin_reviewed() {
+async fn reviewed_failures_and_deletions_replay_after_rebuilding_the_graph() {
     let (grpc, auth, writer, thread) =
         support::setup(|| Ok(Clock::default().open(":memory:"))).await;
     let app = api(&auth, &writer);
@@ -59,91 +55,78 @@ async fn list_replay_and_answer_use_the_version_the_admin_reviewed() {
         json!([{
             "task_id":pick,"node_version":"3","failed_at":"0",
             "attempts_used":1,"attempts_allowed":3,"successors":[write],
-            "failure":{"reason":"missing approval","help_request":"Which IDs?"},
-            "guidance":null
+            "failure":{"reason":"missing approval","help_request":"Which IDs?"}
         }])
     );
-    let reply = answer(&pick, "3");
     let checked = json!({"method":"DeleteTask","task_id":pick,"expected_node_version":"2"});
     assert_eq!(
         call(&app, "owner", "stale", checked, 409).await,
         json!({"code":"STALE_FAILURE","task_state":"FAILED","related_task_ids":[write]})
     );
-    let mut no_answer = reply.clone();
-    no_answer.as_object_mut().unwrap().remove("guidance");
+    let remove = json!({"method":"DeleteTask","task_id":pick,"expected_node_version":"3"});
     assert_eq!(
-        call(&app, "owner", "no", no_answer, 422).await["code"],
-        "INVALID_GUIDANCE"
+        call(&app, "owner", "blocked", remove.clone(), 409).await,
+        json!({"code":"HAS_DEPENDENTS","related_task_ids":[write]})
     );
-    let mut blank = reply.clone();
-    blank["guidance"] = json!("\n");
-    call(&app, "owner", "blank", blank, 422).await;
-    let saved = call(&app, "owner", "reply", reply.clone(), 200).await;
-    assert_eq!(
-        saved["result"],
-        json!({"task_id":pick,"node_version":"4","status":"PENDING"})
-    );
+    call(&app, "owner", "remove-child", delete(&write), 200).await;
+    let saved = call(&app, "owner", "retire", remove.clone(), 200).await;
+    assert_eq!(saved["result"], json!({"task_id":pick,"status":"DELETED"}));
     let receipt = grpc
-        .retry_task(support::request(
+        .delete_task(support::request(
             "owner",
-            rpc::RetryTaskRequest {
+            rpc::DeleteTaskRequest {
                 project_id: "survey".into(),
-                request_id: "reply".into(),
+                request_id: "retire".into(),
                 task_id: pick.clone(),
-                expected_node_version: 3,
-                guidance: Some("Only r42.".into()),
+                expected_node_version: Some(3),
             },
         ))
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(receipt.node_version, 4);
+    assert_eq!(receipt.status(), rpc::TaskState::Deleted);
+    assert_eq!(receipt.task_id, pick);
     assert_eq!(
         call(&app, "owner", "current", list(), 200).await["result"]["tasks"],
         json!([])
     );
-    writer
+    let (replacement, successor) = writer
         .call(|s| {
-            let task = claim(s, "worker", "again");
-            assert_eq!(task.guidance.as_deref(), Some("Only r42."));
-            s.deliver_task(
-                slave("worker", "report"),
-                &task.binding,
-                &Outcome::Failure {
-                    reason: "export changed".into(),
-                    help_request: Some("Approved for r2?".into()),
-                },
-            )?;
-            Ok(())
+            let replacement = add(s, "new-pick", br#""Only r42.""#, &[]);
+            let successor = add(s, "new-write", b"2", &[&replacement]);
+            assert_eq!(report(s, "again", Some("Approved for r2?"))?, replacement);
+            Ok((replacement, successor))
         })
         .await
         .unwrap();
+    assert_ne!(replacement, pick);
     assert_eq!(
-        call(&app, "owner", "reply", reply.clone(), 200).await,
+        call(&app, "owner", "retire", remove.clone(), 200).await,
         saved
     );
     assert_eq!(call(&app, "owner", "review", list(), 200).await, view);
     assert_eq!(
-        call(&app, "owner", "late", reply.clone(), 409).await["code"],
-        "STALE_FAILURE"
+        call(&app, "owner", "late", remove.clone(), 404).await["code"],
+        "MISSING_TASK"
     );
-    let mut changed = reply.clone();
-    changed["guidance"] = json!("r57");
+    let mut changed = remove.clone();
+    changed["expected_node_version"] = json!("2");
     assert_eq!(
-        call(&app, "owner", "reply", changed, 409).await["code"],
+        call(&app, "owner", "retire", changed, 409).await["code"],
         "REQUEST_CONFLICT"
     );
     let fresh = call(&app, "owner", "fresh", list(), 200).await;
     let row = &fresh["result"]["tasks"][0];
-    assert_eq!(row["node_version"], "6");
-    assert_eq!(row["guidance"], "Only r42.");
+    assert_eq!(row["task_id"], replacement);
+    assert_eq!(row["node_version"], "3");
     assert_eq!(row["failure"]["help_request"], "Approved for r2?");
+    assert_eq!(row["successors"], json!([successor]));
     auth.replace(&support::config("member")).unwrap();
     for who in ["member", "owner", "worker"] {
         for (key, action) in [
             ("review", list()),
-            ("reply", reply.clone()),
-            ("delete", delete(&write)),
+            ("retire", remove.clone()),
+            ("delete", delete(&successor)),
         ] {
             assert_eq!(
                 call(&app, who, key, action, 403).await,
@@ -152,8 +135,11 @@ async fn list_replay_and_answer_use_the_version_the_admin_reviewed() {
         }
         if who != "worker" {
             let public = status(&app, who).await;
-            assert_eq!(public["result"]["tasks"][0]["needs_answer"], true);
-            assert_eq!(public["result"]["tasks"][1]["unfinished"], json!([pick]));
+            let tasks = &public["result"]["tasks"];
+            assert_eq!(tasks[0]["status"], "DELETED");
+            assert_eq!(tasks[1]["status"], "DELETED");
+            assert_eq!(tasks[2]["needs_answer"], true);
+            assert_eq!(tasks[3]["unfinished"], json!([replacement]));
             assert!(!public.to_string().contains("r42"));
             assert!(!public.to_string().contains("Approved"));
         }
@@ -162,7 +148,7 @@ async fn list_replay_and_answer_use_the_version_the_admin_reviewed() {
 }
 
 #[tokio::test]
-async fn racing_a_reply_and_leaf_deletion_allows_only_one_commit() {
+async fn racing_a_new_dependency_and_failed_leaf_deletion_allows_only_one_commit() {
     let (_, auth, writer, thread) = support::setup(|| Store::open(":memory:")).await;
     let app = api(&auth, &writer);
     let id = writer
@@ -177,35 +163,40 @@ async fn racing_a_reply_and_leaf_deletion_allows_only_one_commit() {
         "STALE_FAILURE"
     );
     let remove = json!({"method":"DeleteTask","task_id":id,"expected_node_version":"3"});
-    let reply = answer(&id, "3");
-    let (retry, deleted) = tokio::join!(
-        app.clone()
-            .oneshot(request("owner", "retry", reply.clone())),
+    let add = json!({"method":"AddTask","depends_on":[id],"payload_json":"true"});
+    let (added, deleted) = tokio::join!(
+        app.clone().oneshot(request("owner", "add", add.clone())),
         app.clone()
             .oneshot(request("owner", "delete", remove.clone())),
     );
     let outcome = (
-        retry.unwrap().status().as_u16(),
+        added.unwrap().status().as_u16(),
         deleted.unwrap().status().as_u16(),
     );
     assert!(matches!(outcome, (200, 409) | (409, 200)));
-    let reply = call(&app, "owner", "retry", reply, outcome.0).await;
+    let creation = call(&app, "owner", "add", add, outcome.0).await;
     let deletion = call(&app, "owner", "delete", remove, outcome.1).await;
     let view = status(&app, "member").await;
-    let state = &view["result"]["tasks"][0]["status"];
+    let tasks = &view["result"]["tasks"];
+    let failures = call(&app, "owner", "after", list(), 200).await;
     if outcome.0 == 200 {
-        assert_eq!(reply["result"]["status"], "PENDING");
-        assert_eq!(deletion["code"], "STALE_NODE");
-        assert_eq!(state, "PENDING");
+        let child = &creation["result"]["task_id"];
+        assert_eq!(creation["result"]["status"], "PENDING");
+        assert_eq!(
+            deletion,
+            json!({"code":"HAS_DEPENDENTS","related_task_ids":[child]})
+        );
+        assert_eq!(tasks[0]["status"], "FAILED");
+        assert_eq!(tasks[1]["task_id"], *child);
+        assert_eq!(tasks[1]["unfinished"], json!([id]));
+        assert_eq!(failures["result"]["tasks"][0]["successors"], json!([child]));
     } else {
-        assert_eq!(reply["code"], "STALE_FAILURE");
+        assert_eq!(creation["code"], "MISSING_PREREQUISITE");
         assert_eq!(deletion["result"], json!({"task_id":id,"status":"DELETED"}));
-        assert_eq!(state, "DELETED");
+        assert_eq!(tasks.as_array().unwrap().len(), 1);
+        assert_eq!(tasks[0]["status"], "DELETED");
+        assert_eq!(failures["result"]["tasks"], json!([]));
     }
-    assert_eq!(
-        call(&app, "owner", "after", list(), 200).await["result"]["tasks"],
-        json!([])
-    );
     thread.shutdown().await.unwrap();
 }
 
@@ -334,7 +325,7 @@ async fn cancelled_lists_and_refusals_release_their_response_slots() {
 }
 
 #[tokio::test]
-async fn retry_without_guidance_requires_budget_exhaustion_and_only_reopens_the_task() {
+async fn an_exhausted_task_stays_failed_when_the_removed_retry_operation_is_requested() {
     let (_, auth, writer, thread) = support::setup(|| Store::open(":memory:")).await;
     let app = api(&auth, &writer);
     let id = writer
@@ -347,18 +338,28 @@ async fn retry_without_guidance_requires_budget_exhaustion_and_only_reopens_the_
         })
         .await
         .unwrap();
-    let mut op = json!({"method":"RetryTask","task_id":id,"expected_node_version":"7"});
-    op["status"] = json!("DONE");
-    call(&app, "owner", "retry", op.clone(), 400).await;
-    op.as_object_mut().unwrap().remove("status");
-    let receipt = call(&app, "owner", "retry", op, 200).await;
-    assert_eq!(
-        receipt["result"],
-        json!({"task_id":id,"node_version":"8","status":"PENDING"})
-    );
-    assert_eq!(
-        status(&app, "member").await["result"]["project_complete"],
-        false
-    );
+    for op in [
+        json!({"method":"RetryTask","task_id":id,"expected_node_version":"7"}),
+        json!({"method":"RetryTask","task_id":id,"expected_node_version":"7","guidance":"Use r42."}),
+        json!({"method":"DeleteTask","task_id":id,"expected_node_version":"7","guidance":"Use r42."}),
+        json!({"method":"DeleteTask","task_id":id,"expected_node_version":"7","status":"DONE"}),
+    ] {
+        assert_eq!(
+            call(&app, "owner", "removed", op, 400).await,
+            json!({"code":"INVALID_REQUEST"})
+        );
+    }
+    let current = status(&app, "member").await;
+    let task = &current["result"]["tasks"][0];
+    assert_eq!(task["status"], "FAILED");
+    assert_eq!(task["node_version"], "7");
+    assert_eq!(task["needs_answer"], false);
+    assert_eq!(current["result"]["project_complete"], false);
+    let failures = call(&app, "owner", "review", list(), 200).await;
+    let record = &failures["result"]["tasks"][0];
+    assert_eq!(record["task_id"], id);
+    assert_eq!(record["attempts_used"], 3);
+    assert_eq!(record["attempts_allowed"], 3);
+    assert!(record["failure"]["help_request"].is_null());
     thread.shutdown().await.unwrap();
 }

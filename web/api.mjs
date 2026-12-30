@@ -28,14 +28,11 @@ function isRecord(value) {
 function validResult(method, result) {
   if (!isRecord(result)) return false;
   const id = value => typeof value === "string" && value.length > 0;
-  const version = value => id(value) && /^[1-9][0-9]*$/.test(value);
   switch (method) {
     case "GetProjectStatus":
       return Array.isArray(result.tasks) && Array.isArray(result.pending_decisions);
     case "ListFailedTasks":
       return Array.isArray(result.tasks);
-    case "RetryTask":
-      return id(result.task_id) && version(result.node_version) && result.status === "PENDING";
     case "AddTask":
       return id(result.task_id) && result.status === "PENDING";
     case "DeleteTask":

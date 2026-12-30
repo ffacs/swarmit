@@ -385,7 +385,7 @@ async fn an_empty_project_accepts_successive_batches_without_restarting_the_slav
 }
 
 #[tokio::test]
-async fn a_lost_dispatch_replays_the_lease_and_a_blocked_stream_resumes_with_admin_guidance() {
+async fn a_lost_dispatch_replays_the_lease_and_a_blocked_stream_resumes_with_new_work() {
     let (master, _, writer, thread) = support::setup(|| {
         let mut s = Store::open(":memory:")?;
         let input = common::add(&mut s, "input", b"null", &[]);
@@ -412,6 +412,7 @@ async fn a_lost_dispatch_replays_the_lease_and_a_blocked_stream_resumes_with_adm
     let wait = claims.next().await;
     assert!(matches!(wait.outcome, Outcome::Wait(_)));
     claims.quiet().await;
+    let input = first.binding.task_id.clone();
     writer
         .call(move |s| Ok(common::success(s, "next", "finish", &first, b"42")))
         .await
@@ -450,28 +451,36 @@ async fn a_lost_dispatch_replays_the_lease_and_a_blocked_stream_resumes_with_adm
     claims.quiet().await;
     assert!(calls.none());
 
-    writer
-        .call(|s| {
+    let dependency = input.clone();
+    let replacement = writer
+        .call(move |s| {
             let failed = s.list_failed_tasks(common::admin("list"))?.remove(0);
-            s.retry_task(
-                common::admin("answer"),
+            assert_eq!(
+                failed.failure.help_request.as_deref(),
+                Some("Approved IDs?")
+            );
+            s.delete_task(
+                common::admin("remove"),
                 &failed.task_id,
-                failed.node_version,
-                Some("Use r42"),
-            )
+                Some(failed.node_version),
+            )?;
+            Ok(common::add(s, "new", br#""Use r42""#, &[&dependency]))
         })
         .await
         .unwrap();
     let Outcome::Assigned(resumed) = claims.update(&blocked.key).await.outcome else {
-        panic!("expected a new dispatch after retry")
+        panic!("expected a dispatch for the new task")
     };
-    assert_eq!(resumed.task_id, task.task_id);
+    assert_eq!(resumed.task_id, replacement);
+    assert_ne!(resumed.task_id, task.task_id);
     assert_ne!(resumed.lease_id, task.lease_id);
     let second = calls.next().await;
     let ctx: serde_json::Value = serde_json::from_str(&second.request.context).unwrap();
-    assert_eq!(ctx["guidance"], "Use r42");
-    assert_eq!(ctx["last_failure"]["help_request"], "Approved IDs?");
-    assert_eq!(ctx["task_id"], task.task_id);
+    assert_eq!(ctx["payload"], "Use r42");
+    assert_eq!(ctx["inputs"][&input], 42);
+    assert!(ctx.get("guidance").is_none());
+    assert!(ctx["last_failure"].is_null());
+    assert_eq!(ctx["task_id"], replacement);
     second.send(reply(br#"{"outcome":"SUCCESS","outputs":null}"#));
     assert!(matches!(claims.next().await.outcome, Outcome::Complete(_)));
     cancel_idle(stop, job).await;

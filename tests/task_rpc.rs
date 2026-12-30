@@ -37,16 +37,6 @@ fn failures(key: &str) -> ListFailedTasksRequest {
     }
 }
 
-fn retry(id: &str, key: &str, version: u64, answer: Option<&str>) -> RetryTaskRequest {
-    RetryTaskRequest {
-        project_id: "survey".into(),
-        request_id: key.into(),
-        task_id: id.into(),
-        expected_node_version: version,
-        guidance: answer.map(str::to_owned),
-    }
-}
-
 #[tokio::test]
 async fn all_task_administration_checks_the_current_role_before_validation_or_replay() {
     let (server, auth, _, owner) = setup(|| Store::open(":memory:")).await;
@@ -57,6 +47,10 @@ async fn all_task_administration_checks_the_current_role_before_validation_or_re
         .into_inner();
     server
         .list_failed_tasks(request("owner", failures("read")))
+        .await
+        .unwrap();
+    server
+        .delete_task(request("owner", remove(&saved.task_id, "d", None)))
         .await
         .unwrap();
     auth.replace(&config("member")).unwrap();
@@ -80,14 +74,6 @@ async fn all_task_administration_checks_the_current_role_before_validation_or_re
         assert_eq!(
             server
                 .list_failed_tasks(request(caller, failures("read")))
-                .await
-                .unwrap_err()
-                .code(),
-            Code::PermissionDenied
-        );
-        assert_eq!(
-            server
-                .retry_task(request(caller, retry(&saved.task_id, "r", 0, None)))
                 .await
                 .unwrap_err()
                 .code(),
@@ -310,7 +296,7 @@ async fn blocked_deletion_keeps_a_large_successor_list_and_replays_the_original_
 }
 
 #[tokio::test]
-async fn failed_list_and_reply_are_receipted_and_old_versions_cannot_end_the_reopened_task() {
+async fn failure_review_and_versioned_deletion_replay_without_affecting_new_work() {
     let (server, _, writer, owner) = setup(|| Store::open(":memory:")).await;
     let task = writer
         .call(|s| {
@@ -337,29 +323,29 @@ async fn failed_list_and_reply_are_receipted_and_old_versions_cannot_end_the_reo
     assert_eq!(failed.task_id, task);
     assert_eq!(failed.attempts_used, 1);
     assert_eq!(failed.attempts_allowed, 3);
+    assert_eq!(failed.failure.as_ref().unwrap().reason, "missing consent");
     assert_eq!(
         failed.failure.as_ref().unwrap().help_request.as_deref(),
         Some("which rows?")
     );
     let version = failed.node_version;
-    let missing = server
-        .retry_task(request("owner", retry(&task, "no-answer", version, None)))
-        .await
-        .unwrap_err();
-    assert_eq!(rejection(&missing).unwrap().code, "INVALID_GUIDANCE");
-    let answered = retry(&task, "answer", version, Some("only r1"));
+    for (key, expected) in [("missing", None), ("stale", Some(version - 1))] {
+        let error = server
+            .delete_task(request("owner", remove(&task, key, expected)))
+            .await
+            .unwrap_err();
+        assert_eq!(rejection(&error).unwrap().code, "STALE_FAILURE");
+    }
+    let deletion = remove(&task, "delete", Some(version));
     let saved = server
-        .retry_task(request("owner", answered.clone()))
+        .delete_task(request("owner", deletion.clone()))
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(saved.status(), TaskState::Pending);
-    assert_eq!(saved.node_version, version + 1);
+    assert_eq!(saved.status(), TaskState::Deleted);
+    assert_eq!(saved.task_id, task);
     let conflict = server
-        .retry_task(request(
-            "owner",
-            retry(&task, "answer", version, Some("only r2")),
-        ))
+        .delete_task(request("owner", remove(&task, "delete", None)))
         .await
         .unwrap_err();
     assert_eq!(rejection(&conflict).unwrap().code, "REQUEST_CONFLICT");
@@ -375,24 +361,32 @@ async fn failed_list_and_reply_are_receipted_and_old_versions_cannot_end_the_reo
         .unwrap()
         .into_inner();
     assert!(current.tasks.is_empty());
-    let deletion = server
-        .delete_task(request("owner", remove(&task, "stale", Some(version))))
+    let replacement = server
+        .add_task(request("owner", add_request("new", Some(br#""only r1""#))))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(replacement.task_id, task);
+    let retired = server
+        .delete_task(request("owner", remove(&task, "late", Some(version))))
         .await
         .unwrap_err();
-    assert_eq!(rejection(&deletion).unwrap().code, "STALE_NODE");
-    let next = writer
-        .call(|s| Ok(claim(s, "next", "fresh")))
-        .await
-        .unwrap();
-    assert_eq!(next.guidance.as_deref(), Some("only r1"));
+    assert_eq!(rejection(&retired).unwrap().code, "MISSING_TASK");
     assert_eq!(
         server
-            .retry_task(request("owner", answered))
+            .delete_task(request("owner", deletion))
             .await
             .unwrap()
             .into_inner(),
         saved
     );
+    let next = writer
+        .call(|s| Ok(claim(s, "next", "fresh")))
+        .await
+        .unwrap();
+    assert_eq!(next.binding.task_id, replacement.task_id);
+    assert_eq!(next.payload, br#""only r1""#);
+    assert!(next.last_failure.is_none());
     owner.shutdown().await.unwrap();
 }
 

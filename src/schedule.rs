@@ -322,7 +322,7 @@ impl Schedule {
     /// relative to the other tasks by retaining its original creation order.
     pub(crate) fn apply_release(&mut self, id: String, status: Status) {
         let node = self.nodes.get_mut(&id).expect("released task exists");
-        debug_assert!(matches!(node.status, Status::Running | Status::Failed));
+        debug_assert_eq!(node.status, Status::Running);
         debug_assert!(matches!(status, Status::Pending | Status::Failed));
         node.status = status;
         if node.is_ready() {

@@ -9,7 +9,6 @@ impl Rejection {
             Self::InvalidOutputs => "INVALID_OUTPUTS",
             Self::InvalidFailure => "INVALID_FAILURE",
             Self::StaleFailure => "STALE_FAILURE",
-            Self::InvalidGuidance => "INVALID_GUIDANCE",
             Self::MissingPrerequisite(..) => "MISSING_PREREQUISITE",
             Self::DuplicatePrerequisite(..) => "DUPLICATE_PREREQUISITE",
             Self::InvalidScope => "INVALID_SCOPE",

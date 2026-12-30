@@ -97,7 +97,6 @@ fn workers_see_named_local_copies_and_retry_context_without_transport_secrets() 
         reason: "gap".into(),
         help_request: Some("which export?".into()),
     });
-    task.guidance = Some("2026".into());
     let mut local = LocalInputs::default();
     for i in 0..2 {
         task.input_attachments.insert(
@@ -132,7 +131,7 @@ fn workers_see_named_local_copies_and_retry_context_without_transport_secrets() 
     assert_eq!(parsed["role"], "worker");
     let context = &parsed["context"];
     assert_eq!(context["last_failure"]["help_request"], "which export?");
-    assert_eq!(context["guidance"], "2026");
+    assert!(context.get("guidance").is_none());
     assert_eq!(
         context["input_attachments"]["p0"][0]["path"],
         "inputs/0/same.csv"

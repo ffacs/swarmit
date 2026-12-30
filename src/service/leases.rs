@@ -222,7 +222,6 @@ fn assignment(project_id: String, task: store::Assignment, observed_at: i64) -> 
         scope: task.scope.into_iter().map(Into::into).collect(),
         artifacts: task.artifacts.into_iter().map(Into::into).collect(),
         last_failure: task.last_failure.map(Into::into),
-        guidance: task.guidance,
     }
 }
 

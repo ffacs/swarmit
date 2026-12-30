@@ -10,7 +10,6 @@ service MasterService {
   rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
-  rpc RetryTask(RetryTaskRequest) returns (RetryTaskResponse);
   // Advertise the per-message receive limit as a decimal byte count in
   // swarmit-response-bytes (defaults to 4 MiB). Each enrolled Slave must
   // accept the Master ceiling, which defaults to 256 MiB. Configuration
@@ -149,22 +148,8 @@ message FailedTask {
   uint32 attempts_allowed = 4;
   int64 failed_at = 5;
   Failure failure = 6;
-  optional string guidance = 7;
+  reserved 7;
   repeated string successors = 8;
-}
-
-message RetryTaskRequest {
-  string project_id = 1;
-  string request_id = 2;
-  string task_id = 3;
-  uint64 expected_node_version = 4;
-  optional string guidance = 5;
-}
-
-message RetryTaskResponse {
-  string task_id = 1;
-  uint64 node_version = 2;
-  TaskState status = 3;
 }
 
 message WaitForTaskRequest {
@@ -216,7 +201,7 @@ message Assignment {
   repeated Grant scope = 9;
   repeated PinnedArtifact artifacts = 10;
   Failure last_failure = 11;
-  optional string guidance = 12;
+  reserved 12;
   // Master clock at the lease check, refreshed on replay. The Slave can
   // bound its local deadline without assuming synchronized wall clocks.
   int64 observed_at = 13;

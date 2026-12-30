@@ -92,29 +92,6 @@ impl Master {
         auth.check()?;
         Ok(Response::new(rpc::ListFailedTasksResponse { tasks }))
     }
-
-    pub async fn retry_task(
-        &self,
-        request: Request<rpc::RetryTaskRequest>,
-    ) -> Result<Response<rpc::RetryTaskResponse>, Status> {
-        let (auth, body) =
-            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
-        let saved = auth
-            .execute(move |s, c| {
-                s.retry_task(
-                    c,
-                    &body.task_id,
-                    body.expected_node_version,
-                    body.guidance.as_deref(),
-                )
-            })
-            .await?;
-        Ok(Response::new(rpc::RetryTaskResponse {
-            task_id: saved.task_id,
-            node_version: saved.node_version,
-            status: rpc::TaskState::from(saved.status).into(),
-        }))
-    }
 }
 
 impl From<store::Failure> for rpc::Failure {
@@ -134,7 +111,6 @@ impl From<store::FailedTask> for rpc::FailedTask {
             attempts_allowed: failed.attempts_allowed,
             failed_at: failed.failed_at,
             failure: Some(failed.failure.into()),
-            guidance: failed.guidance,
             successors: failed.successors,
         }
     }
