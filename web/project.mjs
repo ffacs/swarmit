@@ -52,9 +52,16 @@ function indexTasks(result, previous) {
 }
 
 export async function readProject(api, previous) {
-  const { result, role, caller_id } = await api.prepare({
-    method: "GetProjectStatus", updates: true, current_only: true, since: previous?.status.cursor,
+  const status = since => api.prepare({
+    method: "GetProjectStatus", updates: true, current_only: true, since,
   }).send();
+  const cursor = previous?.status.cursor;
+  const { result, role, caller_id } = await status(cursor).catch(error => {
+    // Retirements since the last poll can exceed the entire live graph.
+    // A fresh baseline drops those rows and gives the next poll a new cursor.
+    if (!cursor || error.code !== "RESPONSE_TOO_LARGE") throw error;
+    return status();
+  });
   const view = {
     status: result, role, caller: caller_id, failures: new Map(), ...indexTasks(result, previous),
   };

@@ -226,6 +226,26 @@ test("cursor polls merge changed rows and preserve indices on idle ticks", async
   assert.equal(fresh.changes, null);
 });
 
+test("a large retirement delta resets the cursor once and resumes from the current tasks", async () => {
+  const snapshot = (cursor, tasks) => Response.json({
+    role: "member", caller_id: "owner",
+    result: { project_id: "survey", graph_version: "7", current_only: true,
+      tasks, pending_decisions: [], cursor, delta: false },
+  });
+  const large = () => Response.json({ code: "RESPONSE_TOO_LARGE" }, { status: 422 });
+  const { api, requests } = session(
+    snapshot("old", [waiting]), large(), snapshot("fresh", []), large(), large(),
+  );
+  const before = await readProject(api);
+  const after = await readProject(api, before);
+  assert.equal(after.changes, null);
+  assert.equal(after.byId.size, 0);
+  assert.equal(after.status.cursor, "fresh");
+  await assert.rejects(readProject(api, after), { code: "RESPONSE_TOO_LARGE" });
+  assert.deepEqual(requests.map(body => JSON.parse(body).operation.since),
+    [undefined, "old", undefined, "fresh", undefined]);
+});
+
 test("retired tasks leave the current index and search wraps across history pages", async () => {
   const update = (cursor, delta, tasks) => Response.json({
     role: "member", caller_id: "owner",
