@@ -24,12 +24,9 @@ impl Shared {
                 .iter()
                 .any(|g| g.id == pin.id && g.access == Access::Read)
         {
-            let files = manifest(&repo, base, cancel)?;
+            let files = manifest_scoped(&repo, base, scope, &pin.id, cancel)?;
             for (path, entry) in files {
                 active(cancel)?;
-                if !allows(scope, &pin.id, Access::Read, Some(&path)) {
-                    continue;
-                }
                 // A second spelling that aliases an existing file or
                 // directory on this filesystem must never merge with it.
                 for (position, _) in path.match_indices('/') {

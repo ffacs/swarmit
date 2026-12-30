@@ -58,7 +58,9 @@ impl Shared {
                 Err(e) => return Err(e.into()),
             }
         }
-        sync_dir(&self.root)?;
+        if installed {
+            sync_dir(&self.root)?;
+        }
         let revision = seed.map(|(_, revision)| revision.to_owned());
         let repo = self.repository(project, id, &location)?;
         // A repo seeded empty may now have any number of staged commits.
@@ -313,12 +315,90 @@ fn manifest(repo: &Repository, commit: Oid, cancel: &CancellationToken) -> Resul
     Ok(files)
 }
 
+/// Check whether a directory `dir` can contain any path granted `Access::Read`.
+fn dir_may_contain_read(scope: &[Grant], id: &str, dir: &str) -> bool {
+    scope.iter().any(|grant| {
+        grant.id == id
+            && grant.access == Access::Read
+            && (grant.paths.is_empty()
+                || grant.paths.iter().any(|prefix| {
+                    dir == prefix
+                        || dir.starts_with(&format!("{prefix}/"))
+                        || prefix.starts_with(&format!("{dir}/"))
+                }))
+    })
+}
+
+fn manifest_scoped(
+    repo: &Repository,
+    commit: Oid,
+    scope: &[Grant],
+    artifact_id: &str,
+    cancel: &CancellationToken,
+) -> Result<Manifest> {
+    let mut files = Manifest::new();
+    let root = repo.find_commit(commit)?.tree_id();
+    let mut pending = vec![(String::new(), root)];
+    while let Some((prefix, id)) = pending.pop() {
+        active(cancel)?;
+        let tree = repo.find_tree(id)?;
+        if !prefix.is_empty() && tree.is_empty() {
+            return Err(Error::InvalidTree);
+        }
+        let mut names = HashSet::new();
+        for item in tree.iter() {
+            active(cancel)?;
+            let name = item.name().map_err(|_| Error::InvalidTree)?;
+            if !valid_component(name) || !names.insert(name.to_owned()) {
+                return Err(Error::InvalidTree);
+            }
+            let path = format!("{prefix}{name}");
+            match item.filemode_raw() {
+                0o040000 => {
+                    if dir_may_contain_read(scope, artifact_id, &path) {
+                        pending.push((format!("{path}/"), item.id()));
+                    }
+                }
+                mode @ (0o100644 | 0o100755) => {
+                    if allows(scope, artifact_id, Access::Read, Some(&path))
+                        && files
+                            .insert(
+                                path,
+                                Entry {
+                                    oid: item.id(),
+                                    mode,
+                                },
+                            )
+                            .is_some()
+                    {
+                        return Err(Error::InvalidTree);
+                    }
+                }
+                _ => return Err(Error::InvalidTree),
+            }
+        }
+    }
+    Ok(files)
+}
+
 fn verify_contents(repo: &Repository, id: Oid, cancel: &CancellationToken) -> Result<()> {
     // The selected tree must be exportable. Older trees need only be
     // complete Git history. Read shared objects once across all ancestors.
-    manifest(repo, id, cancel)?;
+    let head = manifest(repo, id, cancel)?;
+    let commit = repo.find_commit(id)?;
     let mut seen = std::collections::HashMap::new();
-    let mut pending = vec![(id, git2::ObjectType::Commit)];
+    seen.insert(id, git2::ObjectType::Commit);
+    seen.insert(commit.tree_id(), git2::ObjectType::Tree);
+    for entry in head.values() {
+        active(cancel)?;
+        if seen.insert(entry.oid, git2::ObjectType::Blob).is_none() {
+            repo.find_blob(entry.oid)?;
+        }
+    }
+    let mut pending: Vec<_> = commit
+        .parent_ids()
+        .map(|parent| (parent, git2::ObjectType::Commit))
+        .collect();
     while let Some((id, kind)) = pending.pop() {
         active(cancel)?;
         if let Some(other) = seen.insert(id, kind) {

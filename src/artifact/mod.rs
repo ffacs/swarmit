@@ -174,7 +174,8 @@ fn directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn regular(path: &Path) -> Result<File> {
+fn regular_with_meta(path: &Path) -> Result<(File, fs::Metadata)> {
+    #[cfg(not(unix))]
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(Error::InvalidFile);
     }
@@ -185,24 +186,37 @@ pub(crate) fn regular(path: &Path) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let file = options.open(path).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return Error::InvalidFile;
+        }
+        Error::Io(error)
+    })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(Error::InvalidFile);
     }
-    Ok(file)
+    Ok((file, meta))
+}
+
+pub(crate) fn regular(path: &Path) -> Result<File> {
+    regular_with_meta(path).map(|(file, _)| file)
 }
 
 /// Worker-selected outputs must belong to the attempt. In particular a
 /// hard link to a file outside the attempt is still a regular file.
 pub(crate) fn output_file(path: &Path) -> Result<File> {
-    let file = regular(path)?;
+    let (file, meta) = regular_with_meta(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if file.metadata()?.nlink() != 1 {
+        if meta.nlink() != 1 {
             return Err(Error::InvalidFile);
         }
     }
+    #[cfg(not(unix))]
+    let _ = meta;
     Ok(file)
 }
 
@@ -229,12 +243,13 @@ pub(crate) fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result
 }
 
 fn copy_hash(from: &File, mut to: impl Write, cancel: &CancellationToken) -> Result<String> {
-    if !from.metadata()?.is_file() {
+    let meta = from.metadata()?;
+    if !meta.is_file() {
         return Err(Error::InvalidFile);
     }
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
-    let length = from.metadata()?.len();
+    let length = meta.len();
     let mut offset = 0;
     while offset < length {
         active(cancel)?;

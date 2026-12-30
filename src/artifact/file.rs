@@ -39,13 +39,25 @@ impl Shared {
         // missing base is a storage failure, never an implicit restoration.
         let expected = match (&pin.base_revision, &pin.uri) {
             (Some(base), Some(location)) => {
-                self.file_path(project, &pin.id, base, location)?;
-                let digest = copy_hash(&source, io::sink(), cancel)?;
-                if digest == *base {
-                    self.verify_file(project, &pin.id, base, location, cancel)?;
-                    return Ok(None);
+                let base_path = self.file_path(project, &pin.id, base, location)?;
+                let source_meta = source.metadata()?;
+                if !source_meta.is_file() {
+                    return Err(Error::InvalidFile);
                 }
-                Some(digest)
+                let size_differs = fs::symlink_metadata(&base_path)
+                    .ok()
+                    .is_some_and(|meta| meta.is_file() && meta.len() != source_meta.len());
+                if size_differs {
+                    // Size mismatch proves content changed; skip the extra sink pass.
+                    None
+                } else {
+                    let digest = copy_hash(&source, io::sink(), cancel)?;
+                    if digest == *base {
+                        self.verify_file(project, &pin.id, base, location, cancel)?;
+                        return Ok(None);
+                    }
+                    Some(digest)
+                }
             }
             (None, None) => None,
             _ => return Err(Error::InvalidRevision),
@@ -73,12 +85,17 @@ impl Shared {
             return Err(Error::InvalidFile);
         }
         let dir = self.namespace(project, id, "files")?;
-        match fs::create_dir(&dir) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => directory(&dir)?,
+        let created = match fs::create_dir(&dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                directory(&dir)?;
+                false
+            }
             Err(e) => return Err(e.into()),
+        };
+        if created {
+            sync_dir(&self.root)?;
         }
-        sync_dir(&self.root)?;
         let mut tmp = NamedTempFile::new_in(&dir)?;
         let rev = copy_hash(&source, &mut tmp, cancel)?;
         if expected.is_some_and(|digest| digest != rev) {
@@ -86,9 +103,16 @@ impl Shared {
         }
         let path = dir.join(&rev);
         let location = uri(&path)?;
-        tmp.as_file().sync_all()?;
-        readonly(tmp.as_file())?;
-        tmp.as_file().sync_all()?;
+        #[cfg(unix)]
+        {
+            readonly(tmp.as_file())?;
+            tmp.as_file().sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            tmp.as_file().sync_all()?;
+            readonly(tmp.as_file())?;
+        }
         active(cancel)?;
         match tmp.persist_noclobber(&path) {
             Ok(_) => (),

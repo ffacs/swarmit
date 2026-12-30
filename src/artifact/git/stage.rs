@@ -33,6 +33,7 @@ impl Shared {
         // Hash locally and validate the entire diff before writing to the
         // shared store. Reused objects still undergo a full content check.
         let mut directories = BTreeSet::new();
+        let mut written = HashSet::new();
         let db = repo.odb()?;
         for path in &paths {
             active(cancel)?;
@@ -41,14 +42,23 @@ impl Shared {
             };
             if !db.exists(entry.oid) {
                 let source = output_file(&checkout.join(path))?;
-                if write_blob(&repo, source, cancel)? != entry.oid {
+                if write_blob(&db, source, cancel)? != entry.oid {
                     return Err(Error::InvalidFile);
                 }
+                written.insert(entry.oid);
                 directories.insert(entry.oid.as_bytes()[0]);
             }
         }
-        verify_blobs(&repo, &next, &paths, cancel)?;
-        let tree = write_tree(&repo, &next, &mut directories, cancel)?;
+        verify_reused_blobs(&repo, &next, &paths, &written, cancel)?;
+        let base_tree = base
+            .map(|id| repo.find_commit(id).and_then(|c| c.tree()))
+            .transpose()?;
+        let tree = match base_tree.as_ref() {
+            Some(old) => {
+                write_tree_incremental(&repo, old, &next, &paths, &mut directories, cancel)?
+            }
+            None => write_tree(&repo, &next, &mut directories, cancel)?,
+        };
         let parents = base.map(|id| repo.find_commit(id)).transpose()?;
         let author = git2::Signature::now("Swarmit", "worker@swarmit.invalid")?;
         let message = format!("Swarmit staged revision {}", uuid::Uuid::new_v4());
@@ -61,9 +71,14 @@ impl Shared {
             &repo.find_tree(tree)?,
             &parents.iter().collect::<Vec<_>>(),
         )?;
-        // Ensure the serialized Git tree matches the exact intended files,
-        // including every hidden path, before retaining a reachable commit.
-        if manifest(&repo, id, cancel)? != next {
+        // Ensure the serialized Git tree matches the exact intended diff,
+        // including preserving every hidden path, before retaining the commit.
+        let diff = verify::diff_trees(&repo, base, id, scope, &pin.id, cancel)?;
+        if diff.len() != paths.len()
+            || !paths
+                .iter()
+                .all(|p| diff.get(p).copied() == Some(next.get(p).copied()))
+        {
             return Err(Error::InvalidTree);
         }
         // libgit2 syncs files and their parents with the private
@@ -97,18 +112,20 @@ impl Shared {
     }
 }
 
-// A successful ODB write can reuse an existing loose object. Read the
+// A successful ODB write can reuse an existing loose object. Read reused
 // changed blobs back through libgit2's hash verification before retention.
-pub(super) fn verify_blobs(
+fn verify_reused_blobs(
     repo: &Repository,
     files: &Manifest,
     paths: &[String],
+    written: &HashSet<Oid>,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let mut seen = HashSet::new();
     for path in paths {
         active(cancel)?;
         if let Some(entry) = files.get(path)
+            && !written.contains(&entry.oid)
             && seen.insert(entry.oid)
         {
             repo.find_blob(entry.oid)?;
@@ -117,7 +134,7 @@ pub(super) fn verify_blobs(
     Ok(())
 }
 
-pub(super) fn changes(
+fn changes(
     original: &Manifest,
     next: &Manifest,
     scope: &[Grant],
@@ -218,8 +235,7 @@ fn mode(_file: &File, old: Option<Entry>) -> Result<i32> {
     Ok(old.map_or(0o100644, |entry| entry.mode))
 }
 
-fn write_blob(repo: &Repository, mut file: File, cancel: &CancellationToken) -> Result<Oid> {
-    let db = repo.odb()?;
+fn write_blob(db: &git2::Odb<'_>, mut file: File, cancel: &CancellationToken) -> Result<Oid> {
     let mut left = usize::try_from(file.metadata()?.len()).map_err(|_| Error::InvalidFile)?;
     let mut writer = db.writer(left, git2::ObjectType::Blob)?;
     let mut buf = [0u8; 64 * 1024];
@@ -239,6 +255,122 @@ fn write_blob(repo: &Repository, mut file: File, cancel: &CancellationToken) -> 
 
 fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// Update only trees along ancestor paths of `paths`, reusing unchanged
+/// subtrees directly from `base` and recording only newly written tree
+/// object prefixes for `sync_dir`.
+fn write_tree_incremental(
+    repo: &Repository,
+    base: &git2::Tree<'_>,
+    files: &Manifest,
+    paths: &[String],
+    directories: &mut BTreeSet<u8>,
+    cancel: &CancellationToken,
+) -> Result<Oid> {
+    // Group changed files by parent directory and collect all dirty ancestors.
+    let mut file_changes: BTreeMap<String, Vec<(&str, Option<Entry>)>> = BTreeMap::new();
+    let mut dirty_dirs: BTreeSet<(usize, String)> = BTreeSet::new();
+    dirty_dirs.insert((0, String::new()));
+    for path in paths {
+        active(cancel)?;
+        let (parent, name) = split(path);
+        file_changes
+            .entry(parent.to_owned())
+            .or_default()
+            .push((name, files.get(path).copied()));
+        let mut cur = parent;
+        while !cur.is_empty() {
+            let depth = cur.matches('/').count() + 1;
+            if !dirty_dirs.insert((depth, cur.to_owned())) {
+                break;
+            }
+            cur = split(cur).0;
+        }
+    }
+
+    let mut subdir_updates: BTreeMap<String, Vec<(String, Option<Oid>)>> = BTreeMap::new();
+    while let Some((_, dir)) = dirty_dirs.pop_last() {
+        active(cancel)?;
+        let old_tree = if dir.is_empty() {
+            Some(base.clone())
+        } else {
+            match base.get_path(Path::new(&dir)) {
+                Ok(entry) if entry.kind() == Some(git2::ObjectType::Tree) => {
+                    Some(repo.find_tree(entry.id())?)
+                }
+                _ => None,
+            }
+        };
+        let mut builder = repo.treebuilder(old_tree.as_ref())?;
+        if let Some(children) = subdir_updates.remove(&dir) {
+            for (name, child_oid) in children {
+                active(cancel)?;
+                match child_oid {
+                    Some(oid) => {
+                        builder.insert(&name, oid, 0o040000)?;
+                    }
+                    None => {
+                        if builder
+                            .get(&name)?
+                            .is_some_and(|e| e.filemode_raw() == 0o040000)
+                        {
+                            builder.remove(&name)?;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(changes) = file_changes.remove(&dir) {
+            for (name, entry) in changes {
+                active(cancel)?;
+                match entry {
+                    Some(entry) => {
+                        // A file replacing a non-empty directory must never
+                        // silently drop an unobserved descendant.
+                        if builder
+                            .get(name)?
+                            .is_some_and(|e| e.filemode_raw() == 0o040000)
+                        {
+                            return Err(Error::InvalidTree);
+                        }
+                        builder.insert(name, entry.oid, entry.mode)?;
+                    }
+                    None => {
+                        if builder
+                            .get(name)?
+                            .is_some_and(|e| e.filemode_raw() != 0o040000)
+                        {
+                            builder.remove(name)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        if dir.is_empty() {
+            let oid = builder.write()?;
+            if old_tree.as_ref().map(git2::Tree::id) != Some(oid) {
+                directories.insert(oid.as_bytes()[0]);
+            }
+            return Ok(oid);
+        }
+        let next = if builder.is_empty() {
+            None
+        } else {
+            let oid = builder.write()?;
+            if old_tree.as_ref().map(git2::Tree::id) != Some(oid) {
+                directories.insert(oid.as_bytes()[0]);
+            }
+            Some(oid)
+        };
+        let (parent, name) = split(&dir);
+        subdir_updates
+            .entry(parent.to_owned())
+            .or_default()
+            .push((name.to_owned(), next));
+    }
+    Err(Error::InvalidTree)
 }
 
 // Build from the leaves up, without a shared index. A file replacing a
