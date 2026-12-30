@@ -221,7 +221,7 @@ async fn process_implements_the_same_typed_protocol() {
     let agent=Process{
         program:"/bin/sh".into(),
         args:vec!["-c".into(),r#"cat >request.json; printf '%s' '{"outcome":"SUCCESS","outputs":null,"files":["a.txt"],"artifacts":["report"]}'"#.into()],
-        env:vec![],timeout_ms:5000,max_output_bytes:2048,
+        env:vec![],timeout_ms:Some(5000),max_output_bytes:2048,
     };
     let AgentResult::Worker(result) = agent
         .invoke(request, dir.path(), &CancellationToken::new())
@@ -262,7 +262,7 @@ fn encoding_waits_only_until_cancellation_or_the_invocation_deadline() {
             program: "never-start".into(),
             args: vec![],
             env: vec![],
-            timeout_ms: 20,
+            timeout_ms: Some(20),
             max_output_bytes: 1024,
         };
         let mut store = Clock::default().open(":memory:");
@@ -294,6 +294,63 @@ fn encoding_waits_only_until_cancellation_or_the_invocation_deadline() {
         }
         release.send(()).unwrap();
         hold.await.unwrap();
+    });
+}
+
+#[test]
+fn only_maintainers_have_a_default_invocation_timeout() {
+    use futures_util::FutureExt;
+    use std::{path::Path, time::Duration};
+    use swarmit::{
+        agent::Agent,
+        process::{Process, ProcessError},
+    };
+    use tokio::time;
+    use tokio_util::sync::CancellationToken;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // Keep both encoders queued so no child process or real sleep is needed.
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let hold = tokio::task::spawn_blocking(move || blocked.recv());
+        let process: Process = serde_json::from_str(r#"{"program":"never-start"}"#).unwrap();
+        let cancel = CancellationToken::new();
+        let invoke = |role| {
+            let request = AgentRequest {
+                role,
+                system_prompt: String::new(),
+                context: "{}".into(),
+                tools: vec![],
+            };
+            process.invoke(request, Path::new("."), &cancel)
+        };
+        let limit = Duration::from_secs(30 * 60);
+        let tick = Duration::from_millis(1);
+        let worker = invoke(AgentRole::Worker);
+        let maintainer = time::timeout(limit + tick, invoke(AgentRole::Maintainer));
+        tokio::pin!(worker, maintainer);
+        assert!(worker.as_mut().now_or_never().is_none());
+        assert!(maintainer.as_mut().now_or_never().is_none());
+        time::advance(limit - tick).await;
+        assert!(maintainer.as_mut().now_or_never().is_none());
+        time::advance(3 * tick).await;
+        assert!(matches!(
+            maintainer.await,
+            Ok(Err(AgentError::Process(ProcessError::Timeout)))
+        ));
+        assert!(worker.as_mut().now_or_never().is_none());
+        cancel.cancel();
+        assert!(matches!(
+            worker.now_or_never(),
+            Some(Err(AgentError::Process(ProcessError::Cancelled)))
+        ));
+        release.send(()).unwrap();
+        hold.await.unwrap().unwrap();
     });
 }
 

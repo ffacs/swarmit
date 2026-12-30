@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    process::{Process, ProcessError},
+    process::{self, Process, ProcessError},
     store::{
         ArtifactKind, Assignment, Attachment, Failure, Grant, MaintenanceInput,
         MaintenanceProposal, Outcome,
@@ -106,8 +106,11 @@ impl Agent for Process {
         workspace: &Path,
         cancel: &CancellationToken,
     ) -> Result<AgentResult> {
-        let deadline = self.deadline()?;
         let role = request.role;
+        let deadline = self.deadline(match role {
+            AgentRole::Worker => None,
+            AgentRole::Maintainer => Some(process::DEFAULT_TIMEOUT),
+        })?;
         let input = codec(cancel, deadline, move || request.encode()).await?;
         check_active(cancel, deadline)?;
         // Process cancellation has its own reaping guarantee. Never drop
@@ -117,11 +120,11 @@ impl Agent for Process {
     }
 }
 
-fn check_active(cancel: &CancellationToken, deadline: Instant) -> Result<()> {
+fn check_active(cancel: &CancellationToken, deadline: Option<Instant>) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(ProcessError::Cancelled.into());
     }
-    if Instant::now() >= deadline {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
         return Err(ProcessError::Timeout.into());
     }
     Ok(())
@@ -129,7 +132,7 @@ fn check_active(cancel: &CancellationToken, deadline: Instant) -> Result<()> {
 
 async fn codec<T: Send + 'static>(
     cancel: &CancellationToken,
-    deadline: Instant,
+    deadline: Option<Instant>,
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     check_active(cancel, deadline)?;
@@ -137,8 +140,7 @@ async fn codec<T: Send + 'static>(
     let error = tokio::select! {
         biased;
         _ = cancel.cancelled() => ProcessError::Cancelled,
-        _ = std::future::ready(()), if Instant::now() >= deadline => ProcessError::Timeout,
-        _ = tokio::time::sleep_until(deadline) => ProcessError::Timeout,
+        _ = process::wait_for_timeout(deadline) => ProcessError::Timeout,
         result = &mut task => {
             check_active(cancel, deadline)?;
             return result.map_err(|_| AgentError::Stopped)?;

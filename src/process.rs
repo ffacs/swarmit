@@ -17,6 +17,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Process {
@@ -26,15 +28,24 @@ pub struct Process {
     /// Variable names to pass through from the launcher. PATH is included.
     #[serde(default)]
     pub env: Vec<String>,
-    #[serde(default = "default_timeout")]
-    pub timeout_ms: u64,
+    /// An omitted timeout uses the invoking role's policy.
+    #[serde(
+        default,
+        deserialize_with = "configured_timeout",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeout_ms: Option<u64>,
     #[serde(default = "default_limit")]
     pub max_output_bytes: u64,
 }
 
-fn default_timeout() -> u64 {
-    30 * 60 * 1000
+// Only omission selects the default. An explicit null is still invalid.
+fn configured_timeout<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    u64::deserialize(value).map(Some)
 }
+
 fn default_limit() -> u64 {
     16 * 1024 * 1024
 }
@@ -59,6 +70,14 @@ pub enum ProcessError {
 
 type Result<T> = std::result::Result<T, ProcessError>;
 
+pub(crate) async fn wait_for_timeout(deadline: Option<Instant>) {
+    match deadline {
+        Some(end) if Instant::now() >= end => (),
+        Some(end) => tokio::time::sleep_until(end).await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Process {
     pub fn validate(&self) -> Result<()> {
         if self.program.trim().is_empty()
@@ -68,11 +87,13 @@ impl Process {
                 .env
                 .iter()
                 .any(|s| s.is_empty() || s.contains(['\0', '=']))
-            || self.timeout_ms == 0
-            || self.timeout_ms > i64::MAX as u64
-            || Instant::now()
-                .checked_add(Duration::from_millis(self.timeout_ms))
-                .is_none()
+            || self.timeout_ms.is_some_and(|ms| {
+                ms == 0
+                    || ms > i64::MAX as u64
+                    || Instant::now()
+                        .checked_add(Duration::from_millis(ms))
+                        .is_none()
+            })
             || self.max_output_bytes == 0
             || self.max_output_bytes >= isize::MAX as u64
         {
@@ -90,14 +111,21 @@ impl Process {
         cwd: &Path,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>> {
-        self.run_until(request, cwd, cancel, self.deadline()?).await
+        self.run_until(request, cwd, cancel, self.deadline(Some(DEFAULT_TIMEOUT))?)
+            .await
     }
 
-    pub(crate) fn deadline(&self) -> Result<Instant> {
+    pub(crate) fn deadline(&self, default: Option<Duration>) -> Result<Option<Instant>> {
         self.validate()?;
-        Instant::now()
-            .checked_add(Duration::from_millis(self.timeout_ms))
-            .ok_or(ProcessError::Configuration)
+        self.timeout_ms
+            .map(Duration::from_millis)
+            .or(default)
+            .map(|timeout| {
+                Instant::now()
+                    .checked_add(timeout)
+                    .ok_or(ProcessError::Configuration)
+            })
+            .transpose()
     }
 
     pub(crate) async fn run_until(
@@ -105,7 +133,7 @@ impl Process {
         request: Vec<u8>,
         cwd: &Path,
         cancel: &CancellationToken,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Vec<u8>> {
         let mut command = Command::new(&self.program);
         command
@@ -133,8 +161,7 @@ impl Process {
             let result = tokio::select! {
                 biased;
                 _ = token.cancelled() => Err(ProcessError::Cancelled),
-                _ = std::future::ready(()), if Instant::now() >= deadline => Err(ProcessError::Timeout),
-                _ = tokio::time::sleep_until(deadline) => Err(ProcessError::Timeout),
+                _ = wait_for_timeout(deadline) => Err(ProcessError::Timeout),
                 done = exchange(&mut child, request, limit) => done,
             };
             if result.is_err() && child.id().is_some() {
@@ -150,7 +177,7 @@ impl Process {
 async fn start(
     mut command: Command,
     token: &CancellationToken,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Child> {
     // Executable / directory lookup may block. While waiting for a blocking
     // thread we can still cancel by dropping permission to start the child.
@@ -166,10 +193,10 @@ async fn start(
     tokio::select! {
         biased;
         _ = token.cancelled() => return Err(ProcessError::Cancelled),
-        _ = tokio::time::sleep_until(deadline) => return Err(ProcessError::Timeout),
+        _ = wait_for_timeout(deadline) => return Err(ProcessError::Timeout),
         result = queued => result.map_err(|_| ProcessError::Supervisor)?,
     }
-    if Instant::now() >= deadline {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
         return Err(ProcessError::Timeout);
     }
     // Once authorized, always supervise the result even if cancelled.

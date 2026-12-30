@@ -95,6 +95,8 @@ Use `outputs` for inline results such as translations. A Worker can also attach 
 
 The Master runs the Maintainer and each Slave runs a Worker through the same Rust trait, `Agent`. Each `AgentRequest` carries the role, system prompt, context and list of available tools. The runner starts a fresh process and returns the role-specific `AgentResult` or an execution error. If the caller cancels the invocation or its deadline expires, the runner terminates the child process and waits for it to exit.
 
+Workers have no time limit by default. Set `worker.timeout_ms` to a positive number of milliseconds to limit each invocation. Maintainers default to 30 minutes unless `maintainer.timeout_ms` is set. A Slave still stops its Worker on shutdown or lease loss. A stalled Worker can keep its lease indefinitely while the Slave continues to renew it.
+
 | Role | Inputs | Output for the Master |
 | --- | --- | --- |
 | Worker | Task payload, upstream inputs and attachments, permitted artifact revisions, latest failure and any administrator guidance | JSON outputs with optional files and artifact changes, a failure reason with an optional request for help, or a complete replacement subgraph |

@@ -10,9 +10,25 @@ fn sh(script: &str) -> Process {
         program: "/bin/sh".into(),
         args: vec!["-c".into(), script.into(), "agent".into()],
         env: vec![],
-        timeout_ms: 5_000,
+        timeout_ms: Some(5_000),
         max_output_bytes: 1024 * 1024,
     }
+}
+
+#[test]
+fn an_omitted_timeout_stays_distinct_from_an_explicit_limit() {
+    let default: Process = serde_json::from_str(r#"{"program":"worker"}"#).unwrap();
+    assert_eq!(default.timeout_ms, None);
+    assert!(
+        serde_json::to_value(default)
+            .unwrap()
+            .get("timeout_ms")
+            .is_none()
+    );
+    let configured: Process =
+        serde_json::from_str(r#"{"program":"worker","timeout_ms":1800000}"#).unwrap();
+    assert_eq!(configured.timeout_ms, Some(1_800_000));
+    assert!(serde_json::from_str::<Process>(r#"{"program":"worker","timeout_ms":null}"#).is_err());
 }
 
 async fn pid(path: &Path) -> i32 {
@@ -136,7 +152,7 @@ async fn timeout_and_output_overflow_terminate_before_returning() {
         let dir = tempfile::tempdir().unwrap();
         let mut process = sh("echo $$ > pid; printf 12345; exec sleep 10");
         process.max_output_bytes = if overflow { 4 } else { 5 };
-        process.timeout_ms = 500;
+        process.timeout_ms = Some(500);
         let result = process.run(vec![], dir.path(), &cancel).await;
         if overflow {
             assert!(matches!(result, Err(ProcessError::TooLarge)));
@@ -214,7 +230,7 @@ async fn configuration_is_checked_and_named_environment_is_forwarded() {
             b"ok"
         );
     }
-    command.timeout_ms = u64::MAX;
+    command.timeout_ms = Some(u64::MAX);
     assert!(matches!(
         command.validate(),
         Err(ProcessError::Configuration)
@@ -240,7 +256,7 @@ fn cancellation_and_deadline_can_remove_a_queued_launch() {
             if cancel {
                 token.cancel();
             } else {
-                process.timeout_ms = 20;
+                process.timeout_ms = Some(20);
             }
             let result = timeout(
                 Duration::from_secs(1),
