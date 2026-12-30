@@ -1,6 +1,6 @@
 import { ProjectApi } from "./api.mjs";
 import { drawGraph, neighborhood } from "./graph.mjs";
-import { blockedTasks, downloadFile, elapsed, issueText, readAttempts, readDashboard, readHistoryPage, readResult, searchPosition, state } from "./project.mjs";
+import { blockedTasks, downloadFile, elapsed, issueText, metricRows, readAttempts, readDashboard, readHistoryPage, readResult, searchPosition, state } from "./project.mjs";
 
 const byId = id => document.getElementById(id);
 const labels = {
@@ -19,6 +19,7 @@ const message = error => errors[error.code] || "无法同步项目，请检查�
 let api, view, selected, timer;
 let mode = "current", zoom = 100, nearby = false;
 let historyPage, historyTimer, historyRequest, diagram;
+let metricsCursor, metricsRequest;
 const taskRows = new Map();
 
 function element(tag, text, className) {
@@ -40,6 +41,7 @@ function disconnect(error) {
   clearTimeout(timer);
   clearTimeout(historyTimer);
   historyPage = historyRequest = undefined;
+  metricsCursor = metricsRequest = undefined;
   api?.close();
   api = view = selected = diagram = undefined;
   taskRows.clear();
@@ -73,6 +75,7 @@ function openDashboard() {
   byId("workspace").append(byId("dashboard").content.cloneNode(true));
   byId("disconnect").onclick = () => disconnect();
   byId("reload").onclick = refresh;
+  byId("metrics-details").ontoggle = loadMetrics;
   byId("slave-details").ontoggle = event => {
     if (view && event.target.open && !byId("reload").disabled) refresh();
   };
@@ -143,6 +146,7 @@ async function refresh() {
     byId("updated").classList.remove("offline");
     byId("updated").textContent = "上次同步 " + new Date().toLocaleTimeString("zh-CN");
     renderSummary();
+    loadMetrics();
     if (reset || roleChanged || !patchTasks(previous)) showTasks(mode, selected, pageNumber);
     if (byId("attempts")?.dataset.refresh === "true") {
       const task = view.byId.get(selected) ?? historyPage?.tasks.find(t => t.task_id === selected);
@@ -171,6 +175,35 @@ function renderSummary() {
     counts.READY && view.activity.waiting_connections === "0" && view.activity.active_leases === "0" ?
       "有任务已就绪，暂无 Slave 等待领取" : "";
   renderSlaves();
+}
+
+// Disconnected tabs and older responses must never replace a newer sample.
+async function loadMetrics() {
+  if (!view || !byId("metrics-details").open) return;
+  const client = api, cursor = view.status.cursor;
+  if (cursor && (cursor === metricsCursor || cursor === metricsRequest?.cursor)) return;
+  const token = metricsRequest = { cursor };
+  const panel = byId("metrics");
+  panel.textContent = "正在读取指标…";
+  try {
+    const { result, role } = await client.prepare({ method: "GetProjectMetrics" }).send();
+    if (client !== api || metricsRequest !== token) return;
+    if (role === "member" && view.role === "admin") demote();
+    if (result.project_id !== view.status.project_id) throw new Error("Unexpected project");
+    metricsCursor = cursor;
+    panel.replaceChildren();
+    for (const [label, value, sample] of metricRows(result)) {
+      const cell = element("div", "");
+      cell.append(element("span", label), element("strong", value), element("p", sample, "note"));
+      panel.append(cell);
+    }
+  } catch (error) {
+    if (client !== api || metricsRequest !== token) return;
+    if (client.closed || error.denied) return disconnect(error);
+    panel.textContent = "暂未获取运行指标，等待下次同步。";
+  } finally {
+    if (metricsRequest === token) metricsRequest = undefined;
+  }
 }
 
 function renderSlaves() {

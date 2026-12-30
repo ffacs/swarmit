@@ -26,6 +26,7 @@ mod graph;
 mod integration;
 mod leases;
 mod maintenance;
+mod metrics;
 mod rejection;
 mod results;
 mod split;
@@ -47,6 +48,7 @@ pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Renewal};
 pub use maintenance::{
     Execution, MaintenanceInput, MaintenanceJob, MaintenanceProposal, MaintenanceResult, Operation,
 };
+pub use metrics::ProjectMetrics;
 pub use results::{PublishedArtifact, TaskResult};
 pub use status::{Decision, ProjectStatus, TaskDetails, TaskStatus};
 pub use tasks::{Access, Grant, NewTask, ProposedTask, TaskCreated, TaskDeleted};

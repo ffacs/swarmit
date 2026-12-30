@@ -145,6 +145,19 @@ CREATE TABLE IF NOT EXISTS lease_heartbeats (
     FOREIGN KEY (project_id,lease_id) REFERENCES attempts(project_id,lease_id)
 ) STRICT;
 
+-- Only time spent ready for dispatch counts as queue wait. A claim binds
+-- the open entry to one attempt. Legacy attempts have no fabricated entry.
+CREATE TABLE IF NOT EXISTS queue_entries (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    queued_at INTEGER NOT NULL,
+    lease_id TEXT,
+    UNIQUE (project_id, lease_id),
+    FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, task_id),
+    FOREIGN KEY (project_id, task_id, lease_id) REFERENCES attempts(project_id, task_id, lease_id)
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS ready_since ON queue_entries(project_id,task_id) WHERE lease_id IS NULL;
+
 CREATE TABLE IF NOT EXISTS attempt_snapshots (
     project_id TEXT NOT NULL,
     lease_id TEXT NOT NULL,

@@ -348,6 +348,7 @@ The Master exposes project, administration and Slave operations. Task dispatch a
 ```protobuf
 service MasterService {
   rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
+  rpc GetProjectMetrics(GetProjectMetricsRequest) returns (GetProjectMetricsResponse);
   rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
   rpc ExportTask(ExportTaskRequest) returns (ExportTaskResponse);
   rpc GetTaskResult(GetTaskResultRequest) returns (GetTaskResultResponse);
@@ -368,13 +369,14 @@ service MasterService {
 
 Every call carries `project_id` and `request_id`. The Master derives the caller from the authenticated connection and checks access within that project.
 
-- Members can read project status.
+- Members can read project status and aggregate metrics.
 - Administrators have member access and can call `GetTask`, `ExportTask`, `GetTaskResult`, `DownloadTaskAttachment`, `AddTask`, `AddTasks`, `RebuildTasks`, `DeleteTask` and `ListFailedTasks`. The user's agent needs this role to inspect task contents and revise nodes.
 - Enrolled Slaves receive assignments, renew their own leases, transfer files for their assignments and deliver results. The Master handles Maintainer proposals internally.
 
 | Method | Additional request fields | Successful response |
 | --- | --- | --- |
 | `GetProjectStatus` | None | [Project status](#project-status) with task progress and pending decisions |
+| `GetProjectMetrics` | None | [Project metrics](#project-metrics) including counts, rates and mean times |
 | `GetTask` | `task_id` | [Task details](#task-details) with the original payload, grants and current direct prerequisites |
 | `ExportTask` | Failed `task_id` | [Rebuild snapshot](#rebuild-snapshot) of the failed node and its current downstream tasks |
 | `GetTaskResult` | `task_id` | [Published results](#published-results) of a completed task |
@@ -421,6 +423,15 @@ Follow split mappings from historical tasks to their replacements. Count each cu
 
 A status read never calls `ClaimTask`, reserves work or starts an agent. Refresh even when `graph_version` is unchanged. A Worker can finish without changing any edge.
 
+### Project metrics
+
+Members and administrators can read project lifetime aggregates with `GetProjectMetrics` on gRPC or Web, or `swarmit status --metrics`. No task ID, holder or failure text is included. The dashboard loads the aggregate only while the panel is open and reuses it until task state changes.
+
+- Queue wait runs from the latest transition into the ready queue until a fresh claim. Waiting for dependencies is excluded. A retry enters the queue when the Master releases the prior attempt. The entry and its binding to a claim survive restart.
+- Execution time spans the recorded start and end of a finished attempt, including split and expired attempts. A lease expiry ends at its deadline.
+- `failure_rate` divides `FAILURE` and `EXPIRED` attempts by all finished attempts. `expired_attempts` is a subset of `failed_attempts`.
+- `retry_rate` divides starts with `attempt_no > 1` by all starts, including active attempts. Rates are fractions. Missing timestamps are excluded from the corresponding sample count. A mean or rate with a zero denominator is absent in Protobuf and null in JSON.
+
 ### Task details
 
 `GetTask` reads one task in the requested project, including a `DELETED` or `REPLACED` task in history. Only project administrators can use this gRPC call or its CLI command, `swarmit task show <ID> --project <project>`. A missing ID in that project returns `MISSING_TASK`. The Web dashboard and member status response expose neither payloads nor grants.
@@ -449,7 +460,7 @@ For downloads, set `attachment_offset` on `GetTaskResult` to zero. The Master re
 
 ### Request identity and replay
 
-`GetProjectStatus` and `GetTask` are live reads. Each call, including a retry, checks the caller's current permissions and processes expired leases before reading the latest state. The request ID is for tracing. Neither call stores a replay receipt.
+`GetProjectStatus`, `GetProjectMetrics` and `GetTask` are live reads. Each call, including a retry, checks the caller's current permissions and processes expired leases before reading the latest state. The request ID is for tracing. These reads store no replay receipt.
 
 `WaitForTask` and its follow-up `ClaimTask` share one `request_id`. Idle stream updates create no receipt. The Master commits the binding under the `ClaimTask` key before sending `ASSIGNED`. On a transport error, reconnect with the same ID to recover a committed binding or resume waiting. A clean end without `ASSIGNED` means assignment preparation failed. Start each new wait with a fresh ID.
 

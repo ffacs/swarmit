@@ -108,6 +108,8 @@ survey / Tasks                         1 of 4 done
   writer     Waiting                   Needs count and pick
 ```
 
+Expand **项目累计运行指标** or run `swarmit status --project survey --metrics --json` for project-wide statistics. Queue time starts when prerequisites are satisfied. Execution time covers a claimed attempt through its outcome. The failure rate includes expired attempts among finished attempts. The retry rate counts second and later attempts among all starts. Each mean includes a sample count, and missing timings are excluded.
+
 You can start a Slave before your agent adds the first task. It opens a [stream to the Master](DESIGN.md#32-claiming-work-and-renewing-a-lease) and waits for an assignment. Even when the project is `COMPLETE`, the Slave stays connected so the Master can dispatch new work as soon as it is ready. Use Ctrl+C to stop the Slave.
 
 Give each concurrent Slave its own identity. A running Slave keeps its instance ID across reconnects. If another instance uses that identity in the same project while a lease is active, it exits with `INSTANCE_CONFLICT`. After a crash, wait for the abandoned lease to expire before restarting that identity. Upgrade both the Master and Slaves for this check.

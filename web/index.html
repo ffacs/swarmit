@@ -104,6 +104,11 @@
           <p class="note">等待连接表示 Slave 正在等候派发。租约有效期间，执行者仍可能已断线。心跳时间以 Master 成功续租为准。</p>
           <div id="slaves"></div>
         </details>
+        <details id="metrics-details" class="metrics-details">
+          <summary>项目累计运行指标</summary>
+          <div id="metrics" role="status"></div>
+          <p class="note">仅统计有完整时间记录的时长。没有样本时显示「—」。</p>
+        </details>
       </section>
       <div class="columns">
         <section class="panel tasks" id="tasks" aria-label="项目任务">

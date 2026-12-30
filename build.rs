@@ -7,6 +7,10 @@ fn main() -> io::Result<()> {
     tonic_prost_build::configure()
         .btree_map(".")
         .message_attribute(
+            ".swarmit.v1.GetProjectMetricsResponse",
+            "#[derive(serde::Serialize)]",
+        )
+        .message_attribute(
             ".swarmit.v1.ListFailedTasksResponse",
             "#[derive(serde::Serialize)]",
         )

@@ -7,6 +7,7 @@ package swarmit.v1;
 // operation with its original request_id. New waits and heartbeats need new IDs.
 service MasterService {
   rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
+  rpc GetProjectMetrics(GetProjectMetricsRequest) returns (GetProjectMetricsResponse);
   // Administrator-only live read, including tasks retained in history.
   rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
   // Administrator-only snapshot of a failed task and all active descendants.
@@ -73,6 +74,28 @@ message GetProjectStatusResponse {
   repeated Decision pending_decisions = 5;
   reserved 6;
   repeated TaskStatus tasks = 7;
+}
+
+message GetProjectMetricsRequest {
+  string project_id = 1;
+  string request_id = 2;
+}
+
+// Project lifetime aggregates. Unknown means and rates are absent.
+message GetProjectMetricsResponse {
+  string project_id = 1;
+  int64 observed_at = 2;
+  uint64 attempts = 3;
+  uint64 finished_attempts = 4;
+  uint64 failed_attempts = 5; // Includes expirations.
+  uint64 expired_attempts = 6;
+  uint64 retry_attempts = 7;
+  uint64 queue_samples = 8;
+  optional double mean_queue_ms = 9;
+  uint64 execution_samples = 10;
+  optional double mean_execution_ms = 11;
+  optional double failure_rate = 12; // Failed / finished.
+  optional double retry_rate = 13; // Repeated / started.
 }
 
 message TaskStatus {

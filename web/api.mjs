@@ -33,6 +33,12 @@ function validResult(method, result) {
       return Array.isArray(result.tasks) && Array.isArray(result.pending_decisions)
         && (result.cursor === undefined && result.delta === undefined ||
           id(result.cursor) && typeof result.delta === "boolean");
+    case "GetProjectMetrics":
+      return id(result.project_id) && id(result.observed_at) &&
+        ["attempts", "finished_attempts", "failed_attempts", "expired_attempts", "retry_attempts",
+          "queue_samples", "execution_samples"].every(key => /^\d+$/.test(result[key])) &&
+        [result.mean_queue_ms, result.mean_execution_ms].every(n => n === null || Number.isFinite(n) && n >= 0) &&
+        [result.failure_rate, result.retry_rate].every(n => n === null || Number.isFinite(n) && n >= 0 && n <= 1);
     case "GetProjectActivity":
       return [result.waiting_connections, result.active_leases].every(n => id(n) && /^\d+$/.test(n)) &&
         (result.slaves === undefined || Array.isArray(result.slaves) && result.slaves.every(s =>

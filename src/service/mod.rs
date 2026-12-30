@@ -90,6 +90,29 @@ impl Master {
         Ok((binding, request.into_inner()))
     }
 
+    pub async fn get_project_metrics(
+        &self,
+        request: Request<rpc::GetProjectMetricsRequest>,
+    ) -> Result<Response<rpc::GetProjectMetricsResponse>, Status> {
+        let (auth, _) = self.request(request, Role::Member, |r| (&r.project_id, &r.request_id))?;
+        let m = auth.execute(|s, c| s.project_metrics(c)).await?;
+        Ok(Response::new(rpc::GetProjectMetricsResponse {
+            project_id: m.project_id,
+            observed_at: m.observed_at,
+            attempts: m.attempts,
+            finished_attempts: m.finished_attempts,
+            failed_attempts: m.failed_attempts,
+            expired_attempts: m.expired_attempts,
+            retry_attempts: m.retry_attempts,
+            queue_samples: m.queue_samples,
+            mean_queue_ms: m.mean_queue_ms,
+            execution_samples: m.execution_samples,
+            mean_execution_ms: m.mean_execution_ms,
+            failure_rate: m.failure_rate,
+            retry_rate: m.retry_rate,
+        }))
+    }
+
     pub async fn get_project_status(
         &self,
         request: Request<rpc::GetProjectStatusRequest>,

@@ -206,6 +206,7 @@ impl Store {
                 bump_graph(db, call.project)?;
                 let (id, order) = insert_node(db, call.project, task)?;
                 insert_name(db, call.project, &id, name)?;
+                metrics::added(db, call.project, schedule, &id, &task.depends_on)?;
                 for dep in &task.depends_on {
                     connect(db, call.project, dep, &id)?;
                 }
@@ -278,6 +279,7 @@ impl Store {
                      WHERE project_id=?1 AND task_id=?2",
                     [call.project, task],
                 )?;
+                metrics::dequeue(db, call.project, task)?;
                 bump_graph(db, call.project)?;
                 Ok((
                     TaskDeleted {

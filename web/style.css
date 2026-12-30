@@ -162,8 +162,10 @@ header { background: white; border-bottom: 1px solid var(--line); }
 .activity b { margin-left: 4px; color: #172c35; }
 #activity-note { color: #885412; }
 #activity-note:empty { display: none; }
-.slave-details { border-top: 1px solid var(--line); padding: 10px 2.5%; }
-.slave-details summary { cursor: pointer; color: var(--teal); font-size: 13px; }
+.overview details { border-top: 1px solid var(--line); padding: 10px 2.5%; }
+.overview summary { cursor: pointer; color: var(--teal); font-size: 13px; }
+#metrics { margin: 14px 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 12px; }
+#metrics strong { display: block; font-size: 19px; }
 .slave-details > p { margin: 10px 0; }
 .slave {
   display: grid;

@@ -489,6 +489,10 @@ fn start_attempt(
          VALUES (?1,?2,?3,?4)",
         params![call.project, lease_id, instance, now],
     )?;
+    db.execute(
+        "UPDATE queue_entries SET lease_id=?3 WHERE project_id=?1 AND task_id=?2 AND lease_id IS NULL",
+        [call.project, task, &lease_id],
+    )?;
     delivery::bind_inputs(db, call.project, task)?;
     artifacts::pin(db, call.project, task, &lease_id)?;
     Ok(Binding {

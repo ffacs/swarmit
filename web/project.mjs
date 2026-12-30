@@ -136,6 +136,17 @@ export async function readAttempts(api, task) {
   return result;
 }
 
+export function metricRows(m) {
+  const duration = ms => ms === null ? "—" : ms < 1000 ? ms.toFixed(1) + " 毫秒" : (ms / 1000).toFixed(2) + " 秒";
+  const rate = value => value === null ? "—" : (100 * value).toFixed(1) + "%";
+  return [
+    ["平均排队", duration(m.mean_queue_ms), `${m.queue_samples} 次 · 从就绪到领取`],
+    ["平均执行", duration(m.mean_execution_ms), `${m.execution_samples} 次 · 从领取到结束`],
+    ["失败率", rate(m.failure_rate), `${m.failed_attempts} / ${m.finished_attempts} 次结束，含 ${m.expired_attempts} 次过期`],
+    ["重试率", rate(m.retry_rate), `${m.retry_attempts} / ${m.attempts} 次领取`],
+  ];
+}
+
 export async function readResult(api, task, offset) {
   const method = offset === undefined ? "GetTaskResult" : "ListTaskAttachments";
   const { role, result } = await api.prepare({ method, task_id: task.task_id, offset }).send();

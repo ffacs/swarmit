@@ -141,7 +141,7 @@ impl Store {
         let mut publication = None;
         let result = if let Some(proposal) = proposal {
             let mut sp = tx.savepoint()?;
-            let result = match stage(&sp, &job.input, proposal) {
+            let result = match stage(&sp, &job.input, proposal, &self.schedules[project]) {
                 Ok((mapping, next)) => {
                     publication = next;
                     MaintenanceResult::Applied { mapping }
@@ -304,6 +304,7 @@ fn stage(
     db: &Connection,
     input: &MaintenanceInput,
     proposal: &MaintenanceProposal,
+    previous: &Schedule,
 ) -> Result<(BTreeMap<String, String>, Option<Schedule>)> {
     preconditions(db, input, proposal)?;
     let project = &input.project_id;
@@ -399,11 +400,26 @@ fn stage(
         result => result?,
     };
     let mut changed = !mapping.is_empty();
+    let ready = |graph: &Schedule, id: &str| {
+        graph
+            .node(id)
+            .is_some_and(|n| n.status == Status::Pending && n.remaining == 0)
+    };
+    for id in mapping.values() {
+        if ready(&next, id) {
+            metrics::enqueue(db, project, id)?;
+        }
+    }
     for id in touched {
         if next
             .node(id)
             .is_none_or(|n| n.dependencies.iter().ne(&input.graph.tasks[id].depends_on))
         {
+            match (ready(previous, id), ready(&next, id)) {
+                (false, true) => metrics::enqueue(db, project, id)?,
+                (true, false) => metrics::dequeue(db, project, id)?,
+                _ => (),
+            }
             db.execute(
                 "UPDATE tasks SET node_version=node_version+1 WHERE project_id=?1 AND task_id=?2",
                 [project, id],

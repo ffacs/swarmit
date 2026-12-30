@@ -79,6 +79,7 @@ pub(super) fn replace(
     for child in children {
         let id = &mapping[&child.id];
         if child.task.depends_on.is_empty() {
+            metrics::enqueue(db, project, id)?;
             for dep in &original.dependencies {
                 tasks::connect(db, project, dep, id)?;
             }

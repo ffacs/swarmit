@@ -1,17 +1,22 @@
 mod snapshot;
 
 use super::connect::{Project, json, text, utc};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::Args;
 use std::io::Write;
 use swarmit::{
-    rpc::{GetProjectStatusRequest, TaskState},
+    rpc::{
+        GetProjectMetricsRequest, GetProjectMetricsResponse, GetProjectStatusRequest, TaskState,
+    },
     schedule::Status as State,
     store::{Decision, ProjectStatus, TaskStatus},
 };
 
 #[derive(Args)]
 pub struct Status {
+    /// Show lifetime queue, execution, failure and retry statistics.
+    #[arg(long)]
+    metrics: bool,
     #[command(flatten)]
     project: Project,
 }
@@ -19,6 +24,29 @@ pub struct Status {
 impl Status {
     pub async fn run(self) -> Result<()> {
         let s = self.project.open()?;
+        if self.metrics {
+            let body = GetProjectMetricsRequest {
+                project_id: s.project.clone(),
+                request_id: s.request_id.clone(),
+            };
+            return s
+                .invoke(
+                    &body,
+                    |mut c, r| async move { c.get_project_metrics(r).await },
+                    |out, reply, machine| {
+                        ensure!(
+                            reply.project_id == body.project_id,
+                            "unexpected project in metrics"
+                        );
+                        if machine {
+                            json(out, reply)
+                        } else {
+                            metrics(out, &reply)
+                        }
+                    },
+                )
+                .await;
+        }
         let body = GetProjectStatusRequest {
             project_id: s.project.clone(),
             request_id: s.request_id.clone(),
@@ -37,6 +65,46 @@ impl Status {
         )
         .await
     }
+}
+
+fn metrics(out: &mut dyn Write, m: &GetProjectMetricsResponse) -> Result<()> {
+    let mean = |n: Option<f64>| n.map_or_else(|| "n/a".to_owned(), |n| format!("{n:.1} ms"));
+    let rate =
+        |r: Option<f64>| r.map_or_else(|| "n/a".to_owned(), |r| format!("{:.1}%", 100.0 * r));
+    writeln!(
+        out,
+        "{}  observed at {}",
+        text(&m.project_id),
+        utc(m.observed_at)
+    )?;
+    writeln!(
+        out,
+        "Mean queue wait  {}  ({} samples)",
+        mean(m.mean_queue_ms),
+        m.queue_samples
+    )?;
+    writeln!(
+        out,
+        "Mean execution   {}  ({} samples)",
+        mean(m.mean_execution_ms),
+        m.execution_samples
+    )?;
+    writeln!(
+        out,
+        "Failure rate     {}  ({}/{} finished, {} expired)",
+        rate(m.failure_rate),
+        m.failed_attempts,
+        m.finished_attempts,
+        m.expired_attempts
+    )?;
+    writeln!(
+        out,
+        "Retry rate       {}  ({}/{} started)",
+        rate(m.retry_rate),
+        m.retry_attempts,
+        m.attempts
+    )?;
+    Ok(())
 }
 
 fn report(out: &mut dyn Write, view: &ProjectStatus) -> Result<()> {

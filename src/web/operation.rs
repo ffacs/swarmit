@@ -18,6 +18,7 @@ pub(super) enum Operation {
         #[serde(default)]
         query: String,
     },
+    GetProjectMetrics {},
     GetProjectActivity {
         #[serde(default)]
         details: bool,
@@ -63,6 +64,7 @@ impl Operation {
     pub(super) fn role(&self) -> Role {
         match self {
             Self::GetProjectStatus { .. }
+            | Self::GetProjectMetrics {}
             | Self::GetProjectHistory { .. }
             | Self::GetProjectActivity { details: false } => Role::Member,
             Self::GetProjectActivity { details: true }
@@ -93,6 +95,7 @@ impl Operation {
                 current_only: false,
             } => session.execute(|s, c| s.project_status(c)).await,
             Self::GetProjectStatus { .. } => Err(Error::BAD_INPUT),
+            Self::GetProjectMetrics {} => session.execute(|s, c| s.project_metrics(c)).await,
             Self::GetProjectHistory { page, query } => {
                 session
                     .execute(move |s, c| s.project_history(c, page, query.trim()))

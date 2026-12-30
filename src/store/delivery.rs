@@ -287,6 +287,15 @@ fn stage(
                          WHERE project_id=?1 AND task_id=?2",
                         [project, &binding.task_id],
                     )?;
+                    let graph = schedule.ok_or(Rejection::MissingTask)?;
+                    for child in graph.dependents(&binding.task_id) {
+                        if graph
+                            .node(child)
+                            .is_some_and(|n| n.status == Status::Pending && n.remaining == 1)
+                        {
+                            metrics::enqueue(db, project, child)?;
+                        }
+                    }
                     split::finish_branch(db, project, &binding.task_id)?;
                     integrated_revision = Some(snapshot);
                     (Some(outputs), Publication::Success)

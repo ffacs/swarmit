@@ -198,6 +198,7 @@ fn stage(
             tasks::connect(db, project, source, &id)?;
             depends_on.push(source.clone());
         }
+        metrics::added(db, project, graph, &id, &depends_on)?;
         nodes.push(Pending {
             id,
             creation_order: orders[index],

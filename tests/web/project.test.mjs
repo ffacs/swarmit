@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ProjectApi } from "../../web/api.mjs";
-import { blockedTasks, elapsed, issueText, readAttempts, readDashboard, readHistoryPage, readProject, searchPosition, state } from "../../web/project.mjs";
+import { blockedTasks, elapsed, issueText, metricRows, readAttempts, readDashboard, readHistoryPage, readProject, searchPosition, state } from "../../web/project.mjs";
 
 const failed = {
   task_id: "pick", status: "FAILED", node_version: "9007199254740993", depends_on: ["prepare"],
@@ -277,4 +277,14 @@ test("only expanded administrator views request Slave details and demotions disc
   assert.equal(JSON.parse(requests[6]).operation.details, false);
   await readDashboard(api, demoted, true);
   assert.equal(JSON.parse(requests.at(-1)).operation.details, false);
+});
+
+test("metric summaries distinguish unknown means and rates from measured zero", () => {
+  const rows = metricRows({
+    queue_samples: "1", mean_queue_ms: 0, execution_samples: "0", mean_execution_ms: null,
+    failed_attempts: "0", expired_attempts: "0", finished_attempts: "0", failure_rate: null,
+    retry_attempts: "1", attempts: "4", retry_rate: 0.25,
+  });
+  assert.deepEqual(rows.map(r => r[1]), ["0.0 毫秒", "—", "—", "25.0%"]);
+  assert.match(rows[3][2], /1 \/ 4/);
 });

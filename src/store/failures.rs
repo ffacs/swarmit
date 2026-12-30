@@ -48,6 +48,9 @@ pub(super) fn release(db: &Connection, project: &str, id: String, retry: bool) -
         [project, &id, if retry { "PENDING" } else { "FAILED" }],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    if retry {
+        metrics::enqueue(db, project, &id)?;
+    }
     Ok(Release {
         id,
         status,
