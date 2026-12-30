@@ -89,12 +89,7 @@ fn a_lease_pins_only_granted_inputs_and_replay_never_follows_a_new_head() {
     assert_eq!(b.snapshot_id, s2);
     assert_ne!(b.binding.lease_id, a.binding.lease_id);
     assert_eq!(b.artifacts, a.artifacts);
-    assert_eq!(
-        s.project_status(admin("current"), None)
-            .unwrap()
-            .graph_version,
-        1
-    );
+    assert_eq!(s.project_status(admin("current")).unwrap().graph_version, 1);
 }
 
 #[test]

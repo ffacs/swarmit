@@ -25,7 +25,6 @@ pub fn config(home: &Home) -> Value {
     let mut cfg = home.settings();
     cfg["grpc"] = json!("127.0.0.1:0");
     cfg["web"] = json!("127.0.0.1:0");
-    cfg["projects"][0]["planner"] = process(r#"cat >/dev/null; echo '{"tasks":[]}'"#);
     cfg["projects"][0]["maintainer"] = process(r#"cat >/dev/null; echo '{"operations":[]}'"#);
     cfg
 }
@@ -112,7 +111,6 @@ impl Running {
                 GetProjectStatusRequest {
                     project_id: project.into(),
                     request_id: uuid::Uuid::new_v4().to_string(),
-                    requirement_id: None,
                 },
             ))
             .await

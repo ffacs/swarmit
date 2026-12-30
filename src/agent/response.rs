@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::de::{DeserializeOwned, IgnoredAny};
 
 use super::{AgentError, AgentResult, AgentRole, Result, WorkerResult};
-use crate::store::{Grant, MaintenanceProposal, NewTask, Operation, Outcome, Plan, ProposedTask};
+use crate::store::{Grant, MaintenanceProposal, NewTask, Operation, Outcome, ProposedTask};
 
 fn decode<T: DeserializeOwned>(part: &'static str, text: &str) -> Result<T> {
     serde_json::from_str(text).map_err(|error| AgentError::Json {
@@ -164,23 +164,10 @@ impl AgentResult {
         serde_json::from_str::<IgnoredAny>(text)?;
         let mut fields = Fields::read(text.trim())?;
         match role {
-            AgentRole::Planner => {
-                let plan = Plan {
-                    tasks: array(fields.take("tasks")?, proposed)?,
-                    reuse: fields.ids("reuse")?,
-                    relied_on: fields.ids("relied_on")?,
-                    artifacts: fields.ids("artifacts")?,
-                };
-                fields.finish(Self::Planner(plan))
-            }
             AgentRole::Maintainer => {
                 let review = MaintenanceProposal {
                     operations: array(fields.take("operations")?, operation)?,
-                    conflicts: array(fields.0.remove("conflicts").unwrap_or("[]"), |s| {
-                        decode("conflict", s)
-                    })?,
                     relied_on: fields.ids("relied_on")?,
-                    requirements: fields.ids("requirements")?,
                     artifacts: fields.ids("artifacts")?,
                 };
                 fields.finish(Self::Maintainer(review))

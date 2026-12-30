@@ -10,27 +10,26 @@ use swarmit::{
 const BIG: &str = r#"{ "n":123456789012345678901234567890, "f":1.00e+999, "x":"\u0030" }"#;
 
 #[test]
-fn json_values_survive_planning_delivery_maintenance_and_direct_inputs() {
+fn json_values_survive_delivery_maintenance_and_direct_inputs() {
     let mut store = Clock::default().open(":memory:");
     let source = add(&mut store, "initial", BIG.as_bytes(), &[]);
     let root = claim(&mut store, "slave", "c1");
     success(&mut store, "slave", "d1", &root, b"null");
-    store
-        .submit_requirement(admin("submit"), "Interpret results")
-        .unwrap();
-    let job = store.start_planning("survey").unwrap().unwrap();
-    let request = AgentRequest::planner(job.input()).unwrap();
+    let job = store.start_maintenance("survey").unwrap().unwrap();
+    let request = AgentRequest::maintainer(job.input()).unwrap();
     assert!(request.context.as_str().contains(BIG));
     assert!(request.context.as_str().contains(r#""outputs":null"#));
-    let reply =
-        format!(r#"{{"tasks":[{{"id":"copy","depends_on":["{source}"],"payload":{BIG}}}]}}"#);
-    let AgentResult::Planner(plan) = AgentResult::parse(request.role, reply.as_bytes()).unwrap()
+    let reply = format!(
+        r#"{{"operations":[{{"op":"ADD_NODE","node":{{"id":"copy","depends_on":["{source}"],"payload":{BIG}}}}}]}}"#
+    );
+    let AgentResult::Maintainer(changes) =
+        AgentResult::parse(request.role, reply.as_bytes()).unwrap()
     else {
         panic!()
     };
     assert!(matches!(
-        store.adopt_plan(&job, &plan).unwrap(),
-        PlanningResult::Planned { .. }
+        store.finish_maintenance(&job, Some(&changes)).unwrap(),
+        MaintenanceResult::Applied { .. }
     ));
     let assigned = claim(&mut store, "slave", "c2");
     assert_eq!(assigned.payload, BIG.as_bytes());
@@ -160,22 +159,15 @@ fn role_envelopes_reject_missing_values_foreign_fields_and_invalid_authority() {
         r#"{"outcome":"SUCCESS","outputs":0,"outcome":"SPLIT"}"#,
         r#"{"outcome":{"SUCCESS":null},"outputs":null}"#,
         r#"["SUCCESS",42,[],[]]"#,
+        r#"{}"#,
+        r#"{"outcome":"SPLIT","tasks":[["id",[],5,[]]]}"#,
+        r#"{"outcome":"SPLIT","tasks":[{"id":"x","depends_on":[],"payload":null,"status":"DONE"}]}"#,
+        r#"{"outcome":"SPLIT","tasks":[{"id":"x","depends_on":[],"payload":null,"scope":[{"id":"repo","access":"write","path":["a"]}]}]}"#,
+        r#"{"outcome":"SPLIT","tasks":[],"operations":[]}"#,
+        r#"{"outcome":"SPLIT","tasks":[{"id":"x","depends_on":[],"payload":null,"scope":[{"id":"repo","access":{"write":null}}]}]}"#,
     ] {
         assert!(
             AgentResult::parse(AgentRole::Worker, bad.as_bytes()).is_err(),
-            "{bad}"
-        );
-    }
-    for bad in [
-        r#"{}"#,
-        r#"{"tasks":[["id",[],5,[]]]}"#,
-        r#"{"tasks":[{"id":"x","depends_on":[],"payload":null,"status":"DONE"}]}"#,
-        r#"{"tasks":[{"id":"x","depends_on":[],"payload":null,"scope":[{"id":"repo","access":"write","path":["a"]}]}]}"#,
-        r#"{"tasks":[],"operations":[]}"#,
-        r#"{"tasks":[{"id":"x","depends_on":[],"payload":null,"scope":[{"id":"repo","access":{"write":null}}]}]}"#,
-    ] {
-        assert!(
-            AgentResult::parse(AgentRole::Planner, bad.as_bytes()).is_err(),
             "{bad}"
         );
     }
@@ -205,7 +197,7 @@ fn splits_help_requests_and_maintenance_references_decode_independently() {
         panic!()
     };
     assert!(matches!(result.outcome,Outcome::Failure{help_request:Some(s),..} if s=="which?"));
-    let review=br#"{"operations":[{"op":"REMOVE_EDGE","task_id":"X","depends_on":"Y"},{"op":"REMOVE_NODE","task_id":"Y"}],"relied_on":["Z"],"requirements":["R"],"artifacts":["A"],"conflicts":[{"question":"which?","requirement_ids":["A","B"]}]}"#;
+    let review=br#"{"operations":[{"op":"REMOVE_EDGE","task_id":"X","depends_on":"Y"},{"op":"REMOVE_NODE","task_id":"Y"}],"relied_on":["Z"],"artifacts":["A"]}"#;
     let AgentResult::Maintainer(review) =
         AgentResult::parse(AgentRole::Maintainer, review).unwrap()
     else {
@@ -213,9 +205,7 @@ fn splits_help_requests_and_maintenance_references_decode_independently() {
     };
     assert_eq!(review.operations.len(), 2);
     assert_eq!(review.relied_on, ["Z"]);
-    assert_eq!(review.requirements, ["R"]);
     assert_eq!(review.artifacts, ["A"]);
-    assert_eq!(review.conflicts[0].requirement_ids, ["A", "B"]);
 }
 
 #[cfg(unix)]
@@ -355,11 +345,12 @@ fn serializer_keys_are_ordinary_data_and_envelope_keys_remain_unique() {
 }
 
 #[test]
-fn nested_errors_do_not_echo_data_or_accept_unknown_conflict_fields() {
-    let raw=br#"{"operations":[],"conflicts":[{"question":"private contents","requirement_ids":["a","b"],"unexpected":true}]}"#;
+fn nested_errors_do_not_echo_data_or_accept_unknown_operation_fields() {
+    let raw =
+        br#"{"operations":[{"op":"REMOVE_NODE","task_id":"private contents","unexpected":true}]}"#;
     let error = AgentResult::parse(AgentRole::Maintainer, raw).unwrap_err();
     assert!(!error.to_string().contains("private contents"));
-    assert!(error.to_string().contains("conflict"));
+    assert!(error.to_string().contains("operation"));
 }
 
 #[test]
@@ -372,12 +363,9 @@ fn agent_envelopes_do_not_reduce_the_supported_json_nesting_depth() {
         success(&mut store, "s", "done", &task, nested.as_bytes());
         add(&mut store, "next", nested.as_bytes(), &[&root]);
         let next = claim(&mut store, "s", "claim2");
-        store.submit_requirement(admin("r"), "goal").unwrap();
-        let planner = store.start_planning("survey").unwrap().unwrap();
         let review = store.start_maintenance("survey").unwrap().unwrap();
         for request in [
             AgentRequest::worker("survey", &next, &LocalInputs::default()),
-            AgentRequest::planner(planner.input()),
             AgentRequest::maintainer(review.input()),
         ] {
             let bytes = request.unwrap().encode().unwrap();

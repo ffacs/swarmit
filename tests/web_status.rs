@@ -9,11 +9,11 @@ use axum::{
     http::header,
 };
 use common::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use swarmit::{
     access::Gateway,
     service::ResponseLimit,
-    store::{PlanFailure, Store},
+    store::{Outcome, Store},
 };
 use web::*;
 
@@ -22,12 +22,8 @@ async fn polls_share_the_live_writer_without_ever_consuming_an_assignment() {
     let clock = Clock::default();
     let (_, auth, writer, thread) = support::setup(move || Ok(clock.open(":memory:"))).await;
     let app = api(&auth, &writer);
-    let (id, task) = writer
-        .call(|s| {
-            let r = s.submit_requirement(admin("one"), "First")?;
-            s.revise_requirement(admin("two"), &r.requirement_id, 1, "修订")?;
-            Ok((r.requirement_id, add(s, "work", b"null", &[])))
-        })
+    let task = writer
+        .call(|s| Ok(add(s, "work", b"null", &[])))
         .await
         .unwrap();
     let first = status(&app, "member").await;
@@ -38,19 +34,8 @@ async fn polls_share_the_live_writer_without_ever_consuming_an_assignment() {
     assert_eq!(view["observed_at"], "0");
     assert_eq!(view["tasks"][0]["task_id"], task);
     assert_eq!(view["tasks"][0]["status"], "PENDING");
-    assert_eq!(view["requirements"][0]["history"], json!([]));
-    let history = call(
-        &app,
-        "member",
-        "view",
-        json!({"method":"GetProjectStatus","requirement_id":id}),
-        200,
-    )
-    .await;
-    let revisions = &history["result"]["requirements"][0]["history"];
-    assert_eq!(revisions[0]["goal"], "First");
-    assert_eq!(revisions[1]["goal"], "修订");
-    assert_eq!(revisions[1]["version"], "2");
+    assert!(view.get("requirements").is_none());
+    assert_eq!(view["project_complete"], false);
     let live = writer
         .call(|s| Ok(claim(s, "worker", "take")))
         .await
@@ -67,51 +52,65 @@ async fn polls_share_the_live_writer_without_ever_consuming_an_assignment() {
     let latest = status(&app, "member").await;
     assert_eq!(latest["result"]["tasks"][0]["status"], "DONE");
     assert_eq!(latest["result"]["graph_version"], view["graph_version"]);
-    assert_eq!(latest["result"]["project_complete"], false);
-    let missing = call(
-        &app,
-        "member",
-        "view",
-        json!({"method":"GetProjectStatus","requirement_id":"gone"}),
-        404,
-    )
-    .await;
-    assert_eq!(missing, json!({"code":"MISSING_REQUIREMENT"}));
+    assert_eq!(latest["result"]["project_complete"], true);
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn removed_requirement_operations_and_filters_are_rejected() {
+    let (_, auth, writer, thread) = support::setup(|| Store::open(":memory:")).await;
+    let app = api(&auth, &writer);
+    for who in ["member", "owner"] {
+        for op in [
+            json!({"method":"SubmitRequirement","goal":"New goal"}),
+            json!({"method":"ReviseRequirement","requirement_id":"r","expected_requirement_version":"1","goal":"Edit"}),
+            json!({"method":"RetryPlanning","requirement_id":"r","expected_requirement_version":"1","failure_id":"f"}),
+            json!({"method":"GetProjectStatus","requirement_id":"r"}),
+        ] {
+            assert_eq!(
+                call(&app, who, "removed", op, 400).await,
+                json!({"code":"INVALID_REQUEST"})
+            );
+        }
+    }
+    assert_eq!(status(&app, "owner").await["result"]["tasks"], json!([]));
     thread.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn reusing_a_status_request_after_demotion_clears_admin_only_information() {
-    let clock = Clock::default();
-    let start = clock.clone();
-    let (_, auth, writer, thread) = support::setup(move || Ok(start.open(":memory:"))).await;
+    let (_, auth, writer, thread) = support::setup(|| Store::open(":memory:")).await;
     writer
-        .call(move |s| {
-            s.submit_requirement(admin("new"), "goal")?;
-            for time in [0, 1000, 3000] {
-                clock.set(time);
-                let job = s.start_planning("survey")?.unwrap();
-                s.planning_failed(&job, PlanFailure::Execution("admin detail".into()))?;
-            }
-            Ok(())
+        .call(|s| {
+            add(s, "task", b"true", &[]);
+            let task = claim(s, "worker", "take");
+            s.deliver_task(
+                slave("worker", "fail"),
+                &task.binding,
+                &Outcome::Failure {
+                    reason: "admin detail".into(),
+                    help_request: Some("private question".into()),
+                },
+            )
         })
         .await
         .unwrap();
     let app = api(&auth, &writer);
-    let private = status(&app, "owner").await;
-    assert_eq!(private["role"], "admin");
-    let revision = &private["result"]["requirements"][0]["current"];
-    let failure = revision["failure_id"].as_str().unwrap();
-    assert_eq!(revision["last_error"], "admin detail");
+    let admin_view = status(&app, "owner").await;
+    assert_eq!(admin_view["role"], "admin");
+    let list = json!({"method":"ListFailedTasks"});
+    let private = call(&app, "owner", "list", list.clone(), 200).await;
+    let failure = &private["result"]["tasks"][0]["failure"];
+    assert_eq!(failure["reason"], "admin detail");
+    assert_eq!(failure["help_request"], "private question");
     auth.replace(&support::config("member")).unwrap();
     let public = status(&app, "owner").await;
     assert_eq!(public["role"], "member");
-    assert_eq!(
-        public["result"]["requirements"][0]["current"]["state"],
-        "PLAN_FAILED"
-    );
+    assert_eq!(public["result"]["tasks"][0]["status"], "FAILED");
+    assert_eq!(public["result"]["tasks"][0]["needs_answer"], true);
     assert!(!public.to_string().contains("admin detail"));
-    assert!(!public.to_string().contains(failure));
+    assert!(!public.to_string().contains("private question"));
+    call(&app, "owner", "list", list, 403).await;
     auth.replace(br#"{"principals":[]}"#).unwrap();
     let denied = call(
         &app,
@@ -196,7 +195,12 @@ async fn body_timeout_and_response_limit_are_explicit_and_do_not_change_state() 
         json!({"code":"REQUEST_TIMEOUT"})
     );
     writer
-        .call(|s| s.submit_requirement(admin("big"), &"x".repeat(2000)))
+        .call(|s| {
+            for i in 0..10 {
+                add(s, &format!("task-{i}"), b"null", &[]);
+            }
+            Ok(())
+        })
         .await
         .unwrap();
     let op = json!({"method":"GetProjectStatus"});
@@ -205,11 +209,11 @@ async fn body_timeout_and_response_limit_are_explicit_and_do_not_change_state() 
         json!({"code":"RESPONSE_TOO_LARGE"})
     );
     assert_eq!(
-        status(&api(&auth, &writer), "owner").await["result"]["requirements"][0]["current"]["goal"]
-            .as_str()
+        status(&api(&auth, &writer), "owner").await["result"]["tasks"]
+            .as_array()
             .unwrap()
             .len(),
-        2000
+        10
     );
     thread.shutdown().await.unwrap();
 }
@@ -291,38 +295,37 @@ async fn shutdown_stops_new_calls_and_aborts_incomplete_bodies_before_the_writer
         .unwrap();
     assert_eq!(reply.status(), 503);
     run(&app, raw("unknown", ""), 503).await;
-    let op = json!({"method":"SubmitRequirement","goal":"late"});
+    let op = json!({"method":"AddTask","depends_on":[],"payload_json":"null"});
     assert_eq!(
-        call(&app, "member", "request", op, 503).await,
+        call(&app, "owner", "request", op, 503).await,
         json!({"code":"UNAVAILABLE"})
     );
-    assert_eq!(
-        status(&api(&auth, &writer), "owner").await["result"]["requirements"],
-        json!([])
-    );
+    let view = status(&api(&auth, &writer), "owner").await;
+    assert_eq!(view["result"]["tasks"], json!([]));
     thread.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn reassigning_a_token_cannot_replay_a_browser_action_as_another_member() {
+async fn reassigning_a_token_cannot_replay_a_browser_action_as_another_caller() {
     let (_, auth, writer, thread) = support::setup(|| Store::open(":memory:")).await;
     let app = api(&auth, &writer);
-    let who = status(&app, "member").await["caller_id"].clone();
+    let who = status(&app, "owner").await["caller_id"].clone();
     let request = |op: serde_json::Value| {
         raw(
-            "member",
+            "owner",
             json!({
                 "project_id":"survey","request_id":"new","expected_caller_id":who,"operation":op
             })
             .to_string(),
         )
     };
-    let op = json!({"method":"SubmitRequirement","goal":"First"});
+    let op = json!({"method":"AddTask","depends_on":[],"payload_json":"null"});
     let saved = run(&app, request(op.clone()), 200).await;
+    assert_eq!(saved["result"]["status"], "PENDING");
     let mut acl: serde_json::Value = serde_json::from_slice(&support::config("admin")).unwrap();
-    acl["principals"][1]["id"] = json!("replacement");
+    acl["principals"][0]["id"] = json!("replacement");
     auth.replace(&serde_json::to_vec(&acl).unwrap()).unwrap();
-    assert_eq!(status(&app, "member").await["caller_id"], "replacement");
+    assert_eq!(status(&app, "owner").await["caller_id"], "replacement");
     for action in [
         op.clone(),
         json!({"method":"GetProjectStatus"}),
@@ -333,21 +336,20 @@ async fn reassigning_a_token_cannot_replay_a_browser_action_as_another_member() 
             json!({"code":"UNAUTHENTICATED"})
         );
     }
-    assert_eq!(
-        status(&app, "owner").await["result"]["requirements"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let snapshot = status(&app, "owner").await;
+    let tasks = &snapshot["result"]["tasks"];
+    assert_eq!(tasks.as_array().unwrap().len(), 1);
+    assert_eq!(tasks[0]["task_id"], saved["result"]["task_id"]);
     auth.replace(&support::config("admin")).unwrap();
     assert_eq!(run(&app, request(op), 200).await, saved);
     let reload = auth.clone();
     let slow = Body::from_stream(futures_util::stream::once(async move {
         auth.replace(&serde_json::to_vec(&acl).unwrap()).unwrap();
-        Ok::<_,std::io::Error>(Bytes::from_static(br#"{"project_id":"survey","request_id":"slow","operation":{"method":"SubmitRequirement","goal":"late"}}"#))
+        let body = json!({"project_id":"survey","request_id":"slow",
+            "operation":{"method":"AddTask","depends_on":[],"payload_json":"true"}});
+        Ok::<_, std::io::Error>(Bytes::from(body.to_string()))
     }));
-    run(&app, raw("member", slow), 401).await;
+    run(&app, raw("owner", slow), 401).await;
     let demoted = Body::from_stream(futures_util::stream::once(async move {
         let mut acl: serde_json::Value =
             serde_json::from_slice(&support::config("member")).unwrap();
@@ -356,12 +358,76 @@ async fn reassigning_a_token_cannot_replay_a_browser_action_as_another_member() 
         Ok::<_, std::io::Error>(Bytes::from_static(br#"{"project_id":"survey","request_id":"slow","operation":{"method":"ListFailedTasks"}}"#))
     }));
     run(&app, raw("owner", demoted), 401).await;
-    assert_eq!(
-        status(&app, "owner").await["result"]["requirements"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+    assert_eq!(&status(&app, "owner").await["result"]["tasks"], tasks);
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn version_checks_never_round_or_coerce_the_reviewed_number() {
+    let (_, auth, writer, thread) = support::setup(|| Store::open(":memory:")).await;
+    let app = api(&auth, &writer);
+    let id = writer
+        .call(|s| Ok(add(s, "work", b"true", &[])))
+        .await
+        .unwrap();
+    let delete = |version: Value| json!({"method":"DeleteTask","task_id":id,"expected_node_version":version});
+    for input in [
+        json!(null),
+        json!(true),
+        json!(1.0),
+        json!(1.2),
+        json!(-1),
+        json!("01"),
+        json!(" 1"),
+        json!("+1"),
+        json!("1e0"),
+        json!(1_u64 << 53),
+        json!("18446744073709551616"),
+    ] {
+        call(&app, "owner", "delete", delete(input), 400).await;
+    }
+    for (i, input) in [
+        json!((1_u64 << 53) - 1),
+        json!("9007199254740993"),
+        json!(u64::MAX.to_string()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            call(&app, "owner", &format!("large-{i}"), delete(input), 409).await["code"],
+            "STALE_NODE"
+        );
+    }
+    call(&app, "owner", "delete", delete(json!("1")), 200).await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn minimum_response_capacity_always_fits_a_committed_receipt() {
+    let (_, auth, writer, thread) = support::setup(|| Store::open(":memory:")).await;
+    let mut access: Value = serde_json::from_slice(&support::config("admin")).unwrap();
+    let long_id = "\n".repeat(1024) + "user";
+    access["principals"][0]["id"] = json!(long_id);
+    auth.replace(&serde_json::to_vec(&access).unwrap()).unwrap();
+    let app = swarmit::web::router(
+        Gateway::new(writer.clone(), auth.clone()),
+        ResponseLimit::new(1024).unwrap(),
     );
+    let add = json!({"method":"AddTask","depends_on":[],"payload_json":"null"});
+    let receipt = call(&app, "owner", "long", add.clone(), 200).await;
+    assert_eq!(receipt["role"], "admin");
+    assert!(receipt.get("caller_id").is_none());
+    assert_eq!(call(&app, "owner", "long", add, 200).await, receipt);
+    let id = &receipt["result"]["task_id"];
+    let view = status(&api(&auth, &writer), "owner").await;
+    assert_eq!(view["caller_id"], long_id);
+    let task = &view["result"]["tasks"][0];
+    assert_eq!(&task["task_id"], id);
+    assert_eq!(task["node_version"], "1");
+    let op =
+        json!({"method":"DeleteTask","task_id":id,"expected_node_version":task["node_version"]});
+    let deleted = call(&app, "owner", "delete", op.clone(), 200).await;
+    assert_eq!(call(&app, "owner", "delete", op, 200).await, deleted);
     thread.shutdown().await.unwrap();
 }

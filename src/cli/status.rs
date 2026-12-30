@@ -5,16 +5,13 @@ use anyhow::Result;
 use clap::Args;
 use std::io::Write;
 use swarmit::{
-    rpc::{GetProjectStatusRequest, PlanningState, TaskState},
+    rpc::{GetProjectStatusRequest, TaskState},
     schedule::Status as State,
-    store::{Decision, ProjectStatus, Revision, TaskStatus},
+    store::{Decision, ProjectStatus, TaskStatus},
 };
 
 #[derive(Args)]
 pub struct Status {
-    /// Include the full history of this requirement alongside current project progress.
-    #[arg(long, value_name = "ID")]
-    requirement: Option<String>,
     #[command(flatten)]
     project: Project,
 }
@@ -25,7 +22,6 @@ impl Status {
         let body = GetProjectStatusRequest {
             project_id: s.project.clone(),
             request_id: s.request_id.clone(),
-            requirement_id: self.requirement,
         };
         s.invoke(
             &body,
@@ -70,54 +66,17 @@ fn report(out: &mut dyn Write, view: &ProjectStatus) -> Result<()> {
     if !view.pending_decisions.is_empty() {
         writeln!(out, "\nNeeds attention")?;
     }
-    for item in &view.pending_decisions {
-        match item {
-            Decision::Planning {
-                requirement_id,
-                version,
-            } => writeln!(
-                out,
-                "  Planning failed  {} v{}",
-                text(requirement_id),
-                version
-            )?,
-            Decision::Task {
-                task_id,
-                needs_answer,
-            } => {
-                let action = if *needs_answer {
-                    "Needs a reply"
-                } else {
-                    "Task failed"
-                };
-                writeln!(out, "  {action}  {}", text(task_id))?;
-            }
-            Decision::Conflict(conflict) => {
-                write!(out, "  Conflict")?;
-                for (id, v) in &conflict.versions {
-                    write!(out, "  {} v{v}", text(id))?;
-                }
-                writeln!(out, "  {}", text(&conflict.question))?;
-            }
-        }
-    }
-    if !view.requirements.is_empty() {
-        writeln!(out, "\nRequirements")?;
-    }
-    for r in &view.requirements {
-        writeln!(
-            out,
-            "  {}  submitted by {}",
-            text(&r.requirement_id),
-            text(&r.submitter)
-        )?;
-        revision(out, &r.current)?;
-        if r.history.len() > 1 {
-            writeln!(out, "    Earlier versions")?;
-            for old in r.history.iter().rev().skip(1) {
-                revision(out, old)?;
-            }
-        }
+    for Decision::Task {
+        task_id,
+        needs_answer,
+    } in &view.pending_decisions
+    {
+        let action = if *needs_answer {
+            "Needs a reply"
+        } else {
+            "Task failed"
+        };
+        writeln!(out, "  {action}  {}", text(task_id))?;
     }
     if total > 0 {
         writeln!(out, "\nTasks")?;
@@ -130,34 +89,6 @@ fn report(out: &mut dyn Write, view: &ProjectStatus) -> Result<()> {
     }
     for t in view.tasks.iter().filter(|t| !current(t)) {
         task(out, t)?;
-    }
-    Ok(())
-}
-
-fn revision(out: &mut dyn Write, r: &Revision) -> Result<()> {
-    writeln!(
-        out,
-        "    v{}  {}  {}  {}",
-        r.version,
-        PlanningState::from(r.state).as_str_name(),
-        text(&r.author),
-        utc(r.created_at)
-    )?;
-    writeln!(out, "      {}", text(&r.goal))?;
-    if let Some(at) = r.next_retry_at {
-        writeln!(out, "      Retry at {}", utc(at))?;
-    }
-    if let Some(message) = &r.last_error {
-        writeln!(out, "      Planning error  {}", text(message))?;
-    }
-    if let Some(id) = &r.failure_id {
-        writeln!(out, "      Failure ID  {}", text(id))?;
-    }
-    if !r.task_ids.is_empty() {
-        writeln!(out, "      Plan  {}", ids(&r.task_ids))?;
-        if r.task_ids != r.active_task_ids {
-            writeln!(out, "      Current tasks  {}", ids(&r.active_task_ids))?;
-        }
     }
     Ok(())
 }
@@ -192,8 +123,5 @@ fn task(out: &mut dyn Write, t: &TaskStatus) -> Result<()> {
 }
 
 fn ids(list: &[String]) -> String {
-    if list.is_empty() {
-        return "none".into();
-    }
     list.iter().map(|s| text(s)).collect::<Vec<_>>().join(", ")
 }

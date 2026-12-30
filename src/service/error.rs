@@ -60,13 +60,11 @@ fn refused(reason: Rejection) -> Status {
     // Keep status messages bounded. Never reflect arbitrary input strings.
     let (code, message) = match &reason {
         RequestConflict => (Code::AlreadyExists, reason.to_string()),
-        MissingTask | MissingRequirement | MissingEdge => (Code::NotFound, reason.to_string()),
+        MissingTask | MissingEdge => (Code::NotFound, reason.to_string()),
         AttachmentTooLarge | SplitTooLarge => (Code::ResourceExhausted, reason.to_string()),
-        BlankGoal | InvalidPayload | InvalidOutputs | InvalidFailure | InvalidGuidance
-        | InvalidScope | InvalidArtifact | InvalidRevision | InvalidDelivery
-        | InvalidAttachment | InvalidConflict | EmptySplit | Cycle => {
-            (Code::InvalidArgument, reason.to_string())
-        }
+        InvalidPayload | InvalidOutputs | InvalidFailure | InvalidGuidance | InvalidScope
+        | InvalidArtifact | InvalidRevision | InvalidDelivery | InvalidAttachment | EmptySplit
+        | Cycle => (Code::InvalidArgument, reason.to_string()),
         DuplicatePrerequisite(_) => (Code::InvalidArgument, "duplicate prerequisite".into()),
         InvalidLocalId(_) => (
             Code::InvalidArgument,
@@ -81,8 +79,7 @@ fn refused(reason: Rejection) -> Status {
             Code::FailedPrecondition,
             "task is not an eligible leaf".into(),
         ),
-        StaleRequirement
-        | StaleFailure
+        StaleFailure
         | WrongSnapshot
         | UnavailableAttachment
         | StaleNode

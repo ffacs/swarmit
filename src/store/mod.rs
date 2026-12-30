@@ -14,40 +14,32 @@ use tokio_util::sync::CancellationToken;
 use crate::artifact::Shared;
 use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 
-mod adoption;
 mod artifacts;
 mod attachments;
-mod conflicts;
 mod delivery;
 mod failures;
+mod graph;
 mod integration;
 mod leases;
 mod maintenance;
-mod planning;
 mod rejection;
-mod requirements;
 mod split;
 mod status;
 mod tasks;
-pub use adoption::{ArtifactView, GraphView, Plan, TaskView};
 pub use artifacts::{Artifact, ArtifactKind, PinnedArtifact};
 pub(crate) use attachments::valid_name as valid_attachment_name;
 pub use attachments::{Attachment, Download, PreparedUpload, Upload, UploadHeader};
-pub use conflicts::{Conflict, ConflictReport};
 pub use delivery::{
     CheckedDelivery, Delivered, DeliveryExtras, DeliveryPreflight, Outcome, RevisionCheck,
 };
 pub use failures::{FailedTask, Failure, TaskRetried};
+pub use graph::{ArtifactView, GraphView, TaskView};
 pub use integration::ArtifactChange;
-pub use leases::{
-    Assignment, Binding, Blocker, Claim, LeasePolicy, PlanningBlockReason, PlanningBlocker, Renewal,
-};
+pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Renewal};
 pub use maintenance::{
     Execution, MaintenanceInput, MaintenanceJob, MaintenanceProposal, MaintenanceResult, Operation,
 };
-pub use planning::{PlanFailure, PlanningInput, PlanningJob, PlanningResult};
-pub use requirements::{AcceptedRequirement, PlanningState};
-pub use status::{Decision, ProjectStatus, RequirementStatus, Revision, TaskStatus};
+pub use status::{Decision, ProjectStatus, TaskStatus};
 pub use tasks::{Access, Grant, NewTask, ProposedTask, TaskCreated, TaskDeleted};
 pub(crate) use tasks::{allows, valid_component, valid_path};
 
@@ -84,14 +76,6 @@ impl Call<'_> {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Rejection {
-    #[error("goal must be nonblank")]
-    BlankGoal,
-    #[error("unknown requirement")]
-    MissingRequirement,
-    #[error("the requirement has changed")]
-    StaleRequirement,
-    #[error("a conflict needs a question and at least two distinct requirements")]
-    InvalidConflict,
     #[error("request ID reused with different content")]
     RequestConflict,
     #[error("expected one UTF-8 JSON payload")]
@@ -164,8 +148,6 @@ pub enum Rejection {
 pub enum Error {
     #[error("invalid lease duration, attempt limit or clock")]
     InvalidPolicy,
-    #[error("a Planner is already running for this project")]
-    PlannerActive,
     #[error("a maintenance timer is already running for this project")]
     TimerActive,
     #[error("the project has not been configured")]
@@ -215,7 +197,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Store {
     db: Connection,
     schedules: HashMap<String, Schedule>,
-    planning_events: HashMap<String, tokio::sync::watch::Sender<()>>,
     maintenance_timers: HashMap<String, std::sync::Weak<()>>,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
     observed_at: i64,
@@ -379,13 +360,6 @@ impl Store {
         // A backwards clock adjustment cannot resurrect an assignment
         // whose expired pins were intentionally skipped during validation.
         let observed_at = observe_time(&tx, clock().max(verified_at))?;
-        // PLANNED and its adoption record commit together. Any invocation
-        // still marked PLANNING was interrupted and has no adopted result.
-        tx.execute(
-            "UPDATE requirement_versions SET state='PENDING_PLAN', invocation_id=NULL
-             WHERE state='PLANNING'",
-            [],
-        )?;
         // An interrupted review must wait for the next timer tick.
         tx.execute("DELETE FROM maintenance_runs WHERE result IS NULL", [])?;
         let persisted = tx
@@ -433,7 +407,6 @@ impl Store {
             storage: files.map(attachments::Recovery::finish),
             shared: startup.and_then(|s| s.shared).map(Into::into),
             schedules,
-            planning_events: HashMap::new(),
             maintenance_timers: HashMap::new(),
             policy,
             clock: Box::new(clock),

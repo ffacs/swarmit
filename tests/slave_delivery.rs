@@ -337,7 +337,7 @@ async fn oversized_receipt_rejects_only_the_split_and_preserves_the_original_lea
     let split = worker
         .delivery("large", &original, proposal(30), vec![], vec![])
         .unwrap();
-    let view = || writer.call(|s| s.project_status(admin("check"), None));
+    let view = || writer.call(|s| s.project_status(admin("check")));
     let before = view().await.unwrap();
     assert_eq!(code(split.send().await.unwrap_err()), "SPLIT_TOO_LARGE");
     let after = view().await.unwrap();

@@ -31,8 +31,6 @@ impl Master {
             store::Claim::Complete => Poll::Complete(rpc::Complete {}),
             store::Claim::Blocked {
                 blockers,
-                failed_requirements,
-                conflicting_requirements,
                 retry_after_ms,
             } => Poll::Blocked(rpc::Blocked {
                 blockers: blockers
@@ -41,11 +39,6 @@ impl Master {
                         task_id: b.task_id,
                         reason: b.reason,
                     })
-                    .collect(),
-                failed_requirements: failed_requirements.into_iter().map(Into::into).collect(),
-                conflicting_requirements: conflicting_requirements
-                    .into_iter()
-                    .map(|versions| rpc::ConflictVersions { versions })
                     .collect(),
                 retry_after_ms,
             }),
@@ -128,24 +121,6 @@ fn assignment(project_id: String, task: store::Assignment, observed_at: i64) -> 
         artifacts: task.artifacts.into_iter().map(Into::into).collect(),
         last_failure: task.last_failure.map(Into::into),
         guidance: task.guidance,
-    }
-}
-
-impl From<store::PlanningBlocker> for rpc::PlanningBlocker {
-    fn from(failed: store::PlanningBlocker) -> Self {
-        let reason = match failed.reason {
-            store::PlanningBlockReason::AttemptsExhausted => {
-                rpc::PlanningBlockReason::AttemptsExhausted
-            }
-            store::PlanningBlockReason::ConsecutiveConflicts => {
-                rpc::PlanningBlockReason::ConsecutiveConflicts
-            }
-        };
-        Self {
-            requirement_id: failed.requirement_id,
-            version: failed.version,
-            reason: reason.into(),
-        }
     }
 }
 

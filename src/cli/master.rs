@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use swarmit::{
     ConfigObject,
     access::Gateway,
-    runtime::{RuntimeError, start_maintainer, start_planner},
+    runtime::{RuntimeError, start_maintainer},
     service::{Master, ResponseLimit},
 };
 use tokio::{
@@ -100,9 +100,6 @@ impl MasterFile {
         let count = config.projects.len();
         for ConfigObject(project) in config.projects {
             let id = project.id;
-            let planner =
-                start_planner(writer.clone(), id.clone(), project.planner.0, stop.clone());
-            supervise(&mut jobs, "Planner", &id, planner, &stop);
             let period = Duration::from_millis(project.maintenance_ms);
             let maintainer = start_maintainer(
                 writer.clone(),

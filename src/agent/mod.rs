@@ -12,7 +12,7 @@ use crate::{
     process::{Process, ProcessError},
     store::{
         ArtifactKind, Assignment, Attachment, Failure, Grant, MaintenanceInput,
-        MaintenanceProposal, Outcome, Plan, PlanningInput,
+        MaintenanceProposal, Outcome,
     },
 };
 
@@ -22,7 +22,6 @@ mod response;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentRole {
-    Planner,
     Worker,
     Maintainer,
 }
@@ -37,7 +36,6 @@ pub struct AgentRequest {
 
 #[derive(Debug)]
 pub enum AgentResult {
-    Planner(Plan),
     Worker(WorkerResult),
     Maintainer(MaintenanceProposal),
 }
@@ -81,8 +79,7 @@ pub enum AgentError {
 
 impl From<serde_json::Error> for AgentError {
     fn from(value: serde_json::Error) -> Self {
-        // A protocol error can enter durable planning history. Avoid
-        // including arbitrary fragments of private agent output.
+        // Keep arbitrary fragments of private agent output out of diagnostics.
         Self::Json {
             part: "message",
             line: value.line(),
@@ -213,10 +210,6 @@ impl AgentRequest {
             context: Inline(self.context.as_bytes()),
             tools: &self.tools,
         })?)
-    }
-
-    pub fn planner(input: &PlanningInput) -> Result<Self> {
-        Self::new(AgentRole::Planner, input)
     }
 
     pub fn maintainer(input: &MaintenanceInput) -> Result<Self> {

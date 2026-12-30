@@ -4,29 +4,30 @@
 
 Swarmit is a general-purpose framework for coordinating AI agents around a shared goal. The Master manages scheduling and durable state. Each Worker decides how to carry out its task and when the work is complete.
 
-One **Master** owns each project's requirements, task graph and recorded results. It runs three kinds of stateless agents, directly or through a Slave.
+One **Master** owns each project's task graph and recorded results. Swarmit runs two kinds of stateless agents.
 
-- The **Planner** turns a new requirement or a new version of one into an initial set of tasks.
 - A **Worker** executes a claimed task or replaces it with a subgraph of smaller tasks.
 - The **Maintainer** reviews the whole graph on a schedule and proposes corrections.
 
 ## 1. How work moves through the system
 
 ```text
-Project member (Web UI) ── submit or revise a goal ──▶ Master ──▶ Planner
-                        ⇄ view project status ──────⇄ Master
+User ⇄ confirm goal ⇄ User's agent ── AddTask ──────▶ Master
+Project member (Web UI) ⇄ GetProjectStatus ─────────⇄ Master
 Maintenance timer       ── review the graph ─────────▶ Master ──▶ Maintainer
 
-Project administrator ── RetryPlanning / AddTask / DeleteTask ─▶ Master
+Project administrator ── AddTask / DeleteTask ─────────────────▶ Master
 Project administrator ⇄ ListFailedTasks / RetryTask ───────────⇄ Master
 Slave 1..N            ⇄ ClaimTask / RenewLease / DeliverTask ⇄ Master
                       ⇄ UploadAttachment / DownloadAttachment ⇄ Master
     └── starts a fresh Worker for each assignment
 ```
 
+The user agrees on the goal with their own agent outside Swarmit. That agent uses a project administrator credential to add one task at a time with `swarmit task add` or `AddTask`. The Master checks the caller's project role and has no access to the conversation.
+
 Each project has one writer. The Master supplies the agents' inputs and checks that the facts behind each proposal still hold at commit time. A batch of graph changes takes effect in full or leaves the graph unchanged. Other tasks can be claimed and delivered while agents prepare their proposals.
 
-An idle Slave requests work without choosing a task. It holds at most one active lease per project. It prepares the assigned artifacts, starts a Worker, renews the lease and delivers the result. The Master records the result and makes newly ready tasks available.
+Each Slave keeps [polling for work](#32-claiming-work-and-renewing-a-lease) until shutdown or an unrecoverable error. The Master chooses the task. The Slave holds at most one active lease per project. It prepares the assigned artifacts, starts a Worker, renews the lease and delivers the result. The Master records the result and makes newly ready tasks available.
 
 **The Worker owns task completion.** It returns `SUCCESS` with its outputs, reports `FAILURE` with a reason, or proposes a `SPLIT`. The Master validates the request format, caller, lease, permissions and versions. Committing a valid `SUCCESS` stores the outputs and moves the task directly from `RUNNING` to `DONE`.
 
@@ -51,13 +52,12 @@ The Master, Slave and CLI share one native `swarmit` binary written in [Rust](ht
 | Agent execution | `tokio::process` and `tokio::time` | Start local agent processes and manage their lifetimes and timeouts |
 | Logging | `tracing` and `tracing-subscriber` | Associate structured logs with a project, task and attempt |
 
-### 1.2 Projects, requirements and tasks
+### 1.2 Projects and tasks
 
 The Master scopes all state by `project_id`.
 
 | Object | Meaning |
 | --- | --- |
-| Requirement | A user goal with a stable ID, revision history and a planning state for each version. |
 | Task | A graph node with a unique ID, direct prerequisites and a project-defined JSON payload. It can be claimed and executed independently. |
 | Artifact | A named, versioned input or output shared across tasks, such as a survey dataset, a report or a Git repository. |
 | Delivery | A record of an attempt's outcome, including any JSON outputs, attached files, artifact revisions or failure reason. |
@@ -66,7 +66,7 @@ An integration snapshot maps artifact IDs to published revisions. A project can 
 
 #### Task envelope and payload
 
-The **envelope** contains the fields Swarmit uses to coordinate work. The **payload** describes the work itself. A Planner, a splitting Worker or an administrator supplies the following fields when creating a task.
+The **envelope** contains the fields Swarmit uses to coordinate work. The **payload** describes the work itself. The user's agent supplies these fields when adding a task. The same fields describe tasks proposed by a splitting Worker or the Maintainer.
 
 | Field | Meaning |
 | --- | --- |
@@ -90,50 +90,30 @@ In `A → C ← B`, the Master sets `C.inputs["A"] = A.outputs` and `C.inputs["B
 
 Use `outputs` for inline results such as translations. A Worker can also attach files, such as a chart for the next Worker to include in a report. Each file belongs to one delivery and travels with it to direct successors. For a file or repository that multiple tasks update over time, use `artifacts`. The consumer's `scope` controls artifact access and the Master pins the permitted revisions at claim time.
 
-#### Requirement versions and planning
-
-The Master assigns a stable `requirement_id` and records the submitter. The first version is 1. Each revision preserves the previous text and records the new goal, author and time under the next `requirement_version`. The Master links each accepted plan to its version and the task IDs it created or reused.
-
-| Planning state | Meaning |
-| --- | --- |
-| `PENDING_PLAN` | The Master has scheduled planning, including a retry after backoff |
-| `PLANNING` | A Planner invocation is in progress |
-| `PLAN_FAILED` | Automatic planning has stopped. The administrator can explicitly retry this version. |
-| `PLANNED` | The Master committed the plan for this version |
-
-For example, a user first requests a count of respondents per signup step and later asks for a brief with quotes. The Planner can reuse the counting task, add quote selection and make the writer depend on both. A running task keeps its lease and original payload. Its outputs become available to the writer when it reaches `DONE`.
-
-
 ### 1.3 Stateless agent calls
 
-The Master and Slave use the same Rust trait, `Agent`, to run all three roles. Each `AgentRequest` carries the role, system prompt, context and list of available tools. The runner starts a fresh process and returns the role-specific `AgentResult` or an execution error. If the caller cancels the invocation or its deadline expires, the runner terminates the child process and waits for it to exit.
+The Master runs the Maintainer and each Slave runs a Worker through the same Rust trait, `Agent`. Each `AgentRequest` carries the role, system prompt, context and list of available tools. The runner starts a fresh process and returns the role-specific `AgentResult` or an execution error. If the caller cancels the invocation or its deadline expires, the runner terminates the child process and waits for it to exit.
 
 | Role | Inputs | Output for the Master |
 | --- | --- | --- |
-| Planner | Current requirement version, changes since the preceding version, existing tasks, dependencies, outputs and relevant artifact revisions | A plan with task payloads, dependencies and any artifact permissions needed |
 | Worker | Task payload, upstream inputs and attachments, permitted artifact revisions, latest failure and any administrator guidance | JSON outputs with optional files and artifact changes, a failure reason with an optional request for help, or a complete replacement subgraph |
-| Maintainer | The project's full graph, requirement history, relevant artifacts, execution state and deliveries | Proposed task and dependency changes and the records each decision relies on |
+| Maintainer | The project's active graph, task history, relevant artifacts, execution state and deliveries | Proposed task and dependency changes and the records each decision relies on |
 
-A process may keep temporary context while it runs. The Master must be able to reconstruct the next invocation from durable records and pinned artifact revisions. All roles can use the same implementation.
+A process may keep temporary context while it runs. The Master must be able to reconstruct the next invocation from durable records and pinned artifact revisions. Both roles can use the same implementation.
 
-### 1.4 Planning and execution
+### 1.4 Adding and executing tasks
 
-1. On submission, the Master persists the requirement and its history. It schedules the new version for planning as soon as the goal is clear. An empty project can be planned before any Slave connects.
-2. The Planner returns all tasks and dependencies in one proposal. For a revised requirement, it plans only the remaining work. It can depend on existing tasks but cannot split them. The Master applies the `AddTask` validation rules and commits the batch and `PLANNED` state together. Each requirement version can have at most one committed plan. Only then can newly ready tasks be claimed. Administrators may also add tasks manually.
-3. The Slave starts a Worker after claiming a task. The Worker reads the payload, inputs and any permitted artifacts, then executes or splits the task. Any idle Slave can claim a ready subtask. Its Worker can split it again.
+**New work.** The user's agent adds prerequisites first and uses the returned task IDs in each dependent task's `depends_on`. Each call commits independently. A ready task can be claimed immediately, even while the agent is adding other nodes.
 
-**Planning failures.** The Master persists the planning state, failure counts, last error and next retry time per requirement version. Process errors, timeouts and invalid plans such as cyclic graphs share one budget of three attempts, including the first. A failed attempt records the reason for the next invocation without publishing any part of the plan.
+For the [survey brief](#survey-brief), the agent adds `prepare`, then uses its ID to add `count` and `pick`. It adds `writer` with both of their IDs as prerequisites. These four `AddTask` calls each advance `graph_version` once. If a reply is lost, the agent [replays the same call](#request-identity-and-replay) to recover the task ID.
 
-Optimistic concurrency conflicts use a separate counter. The Master refreshes the input and retries after backoff. Three consecutive conflicts or exhaustion of the execution and validation budget move that version to `PLAN_FAILED`. A non-conflict result resets only the consecutive conflict count. If a newer requirement version supersedes the input, discard the old proposal and schedule only the current version. Already accepted plans are reused.
-
-Each transition to `PLAN_FAILED` records a distinct `failure_id`. An administrator can use [`RetryPlanning`](#3-rpc-contracts) to reopen that failure on the current version. This resets both counters and returns the version to `PENDING_PLAN` while preserving its failure history. Restarting the Master alone never resets a budget.
+**Execution.** The Slave starts a Worker after claiming a task. The Worker reads the payload, inputs and any permitted artifacts, then executes or splits the task. Any idle Slave can claim a ready subtask. Its Worker can split it again.
 
 ### 1.5 Periodic maintenance
 
-**Only the maintenance timer starts the Maintainer.** Project creation, requirement edits, claims, deliveries and an empty queue do not trigger it. Each run examines the whole project.
+**Only the maintenance timer starts the Maintainer.** Project creation, task additions, claims, deliveries and an empty queue do not trigger it. Each run examines the whole project.
 
-The Maintainer looks for missing, duplicate or obsolete tasks, unnecessary or missing dependencies and successors blocked by failures. It may propose removing a dependency if the input is obsolete. A prerequisite's failure alone never justifies removing its edge. Initial planning belongs to the Planner and decomposition to the Worker holding the lease. The Master refers incompatible requirements to the user for a decision.
-
+The Maintainer looks for missing, duplicate or obsolete tasks, unnecessary or missing dependencies and successors blocked by failures. It may propose removing a dependency if the input is obsolete. A prerequisite's failure alone never justifies removing its edge. Only the Worker holding the lease can split a task.
 
 The Master submits each maintenance proposal as one batch. If the graph version or a decision prerequisite has changed, it discards the whole proposal and waits for the next maintenance period. Ready work remains claimable throughout the review.
 
@@ -141,13 +121,11 @@ The Master submits each maintenance proposal as one batch. If the graph version 
 
 The Web UI opens on a single project. The Master serves the page and handles same-origin HTTP requests through the same [operations](#3-rpc-contracts) as the gRPC service. It checks the authenticated user's project permissions on every request, including replays.
 
-**Requirements.** A member selects **New requirement**, describes the desired outcome in plain text and submits it. The UI shows the ID, version and planning state as soon as the Master accepts the goal. The member can open the version history, compare revisions and choose **Revise** to change the goal. The Planner can reuse earlier work. Editing leaves running assignments intact.
+**Tasks.** View all project tasks, including those added directly by your agent. Filter by state and follow dependencies to see what is holding up a task. For example, in the [survey](#survey-brief) project, `count` can run while `pick` needs help and `writer` waits for both.
 
-**Tasks.** Open a planned version to see the tasks it created or reused, or view all project tasks, including manual additions. Filter by state and follow dependencies to see what is holding up a task. For example, the [survey](#survey-brief) plan can be `PLANNED` while `count` runs, `pick` needs help and `writer` waits for both.
+**Needs attention.** Keep blockers visible while independent work continues. Administrators can [review a failed task](#42-human-intervention), see which successors it blocks and reply. A retry returns the task to `PENDING`. Only a successful Worker delivery can mark it `DONE`. Offer deletion to administrators only for an [eligible leaf](#21-adding-tasks-changing-dependencies-and-deleting-tasks), with confirmation.
 
-**Needs attention.** Keep blockers visible while independent work continues. Link each conflict to the requirement versions that need a decision. Administrators can inspect a planning error and retry the current failed version, or [review a failed task](#42-human-intervention), see which successors it blocks and reply. A retry returns the task to `PENDING`. Only a successful Worker delivery can mark it `DONE`. Offer deletion to administrators only for an [eligible leaf](#21-adding-tasks-changing-dependencies-and-deleting-tasks), with confirmation.
-
-**Refresh.** Poll `GetProjectStatus` while the workspace is open and refresh after each action. On a network error, show the last successful update time and mark the view as stale. Clear restricted information when access is revoked. Keep unsent edits and replies tied to the version the user reviewed. If it changes, show the current record alongside the draft for review before resubmission.
+**Refresh.** Poll `GetProjectStatus` while the workspace is open and refresh after each action. On a network error, show the last successful update time and mark the view as stale. Clear restricted information when access is revoked. Keep unsent replies tied to the task version the administrator reviewed. If it changes, show the current record alongside the draft for review before resubmission.
 
 ## 2. The task graph
 
@@ -191,7 +169,7 @@ The graph determines **when** D can start. The snapshot determines **which revis
 
 ### 2.1 Adding tasks, changing dependencies and deleting tasks
 
-- **Add a task.** Supply `depends_on` and `payload`, plus `scope` if the task needs shared artifacts. The Master checks that referenced artifacts and prerequisites belong to the same project. A deleted or replaced node cannot be used as a prerequisite. `AddTask` refers to existing nodes. A planning batch may also refer to nodes created in that batch.
+- **Add a task.** Supply `depends_on` and `payload`, plus `scope` if the task needs shared artifacts. The Master checks that referenced artifacts and prerequisites belong to the same project. A deleted or replaced node cannot be used as a prerequisite. `AddTask` refers to existing nodes. A maintenance proposal may also refer to nodes created in the same batch.
 - **Change dependencies.** The Maintainer may propose adding or removing incoming edges only for a `PENDING` target, even if it has successors. Preserve the target's ID, payload, scope and unrelated edges. Section 2.4 defines the separate rewiring rules for splits.
 - **Delete a task.** Only a `PENDING` or `FAILED` leaf can be deleted. Only a project administrator can delete a failed leaf. Keep the record for history and remove it from scheduling. If active successors exist, reject the deletion and return their IDs. Never silently drop their prerequisites or count deletion as successful execution.
 - **Resolve races.** Adding a successor to A and deleting A are serialized. If addition wins, deletion reports the dependency conflict. If deletion wins, addition reports a missing prerequisite. Claims and deletions use the same serialization rule.
@@ -289,31 +267,29 @@ D's `Remaining` changes from 2 to 3. Only after Y, Z and C reach `DONE` can D en
 
 ### 2.5 Atomic graph mutations
 
-The Master represents a plan, a maintenance proposal or a Worker split as one internal `GraphMutation`. Individual administrator additions and deletions follow the same commit path.
+The Master applies each maintenance proposal or Worker split as one atomic graph mutation. Each `AddTask` or `DeleteTask` call commits separately. The following fields describe the checks and operations for one mutation.
 
 | Field | Value | Meaning |
 | --- | --- | --- |
 | `project_id` | String | The single project affected by the batch |
 | `base_version` | `u64` | Graph version when the Master prepared the context. Only maintenance requires a global match. |
 | `expected_nodes` | Task ID → `u64` | Node versions for the targets and the other tasks the decision depends on |
-| `expected_requirements` | Requirement ID → `u64` | Requirement versions used to make the decision |
 | `expected_artifacts` | Artifact ID → optional revision string | A listed ID with no revision requires that the artifact still have no published revision. Omitted IDs are unconstrained. |
 | `operations` | Ordered list | `AddNode`, `RemoveNode`, `AddEdge`, `RemoveEdge` or `ReplaceNode` operations |
 
-The Master takes a consistent view of the graph, requirements and integration snapshot when preparing an invocation. It retains those original versions and binds execution preconditions to the invocation or lease. Agent execution and artifact transfers run outside write transactions and do not hold the project write lock.
+The Master takes a consistent view of the graph and integration snapshot when preparing an invocation. It retains those original versions and binds execution preconditions to the invocation or lease. Agent execution and artifact transfers run outside write transactions and do not hold the project write lock.
 
-1. **Check for a replay first.** In the serialized project writer, open a short SQLite transaction. Check the request receipt from Section 3 or the adoption record for an internal proposal. Resolve a replay before testing current versions.
+1. **Check for a replay first.** In the serialized project writer, open a short SQLite transaction. Check the request receipt from Section 3 or the recorded result for a maintenance run. Resolve a replay before testing current versions.
 2. **Validate the whole batch.** Check versions, permissions, task states and any required lease. Simulate the operations against the current graph, resolving within-batch references. Check that every dependency resolves and the final graph is acyclic. A business rejection can commit only its receipt. No partial graph becomes visible.
-3. **Commit once.** Persist nodes, edges, plan history, versions and the adoption record or receipt together. For a split, also end the lease and store the replacement mapping. On a transaction failure roll everything back. After commit, publish the complete in-memory update from Section 2.3 before acknowledging success.
+3. **Commit once.** Persist nodes, edges, versions and the maintenance result or request receipt together. For a split, also end the lease and store the replacement mapping. On a transaction failure roll everything back. After commit, publish the complete in-memory update from Section 2.3 before acknowledging success.
 
 ### 2.6 Hybrid optimistic concurrency control
 
-The Master stores three kinds of version counters in SQLite. The integration snapshot separately records the published revision of each artifact.
+The Master stores two kinds of version counters in SQLite. The integration snapshot separately records the published revision of each artifact.
 
 | Version | Increment rule |
 | --- | --- |
 | `graph_version` | Increment the current value once per committed batch that actually adds or removes nodes or edges. Rollbacks, replays, claims, renewals and ordinary deliveries leave it unchanged. |
-| `requirement_version` | Increment when the user edits the requirement. Bind each plan to the version it was prepared for. |
 | `node_version` | Increment on changes to task state or the direct prerequisite set. Adding only `C → D` increments D's version and leaves C's unchanged. Extending a lease alone changes neither. A task's payload and scope are fixed at creation. |
 
 The Master checks each applicable precondition in the transaction that writes the result.
@@ -321,20 +297,17 @@ The Master checks each applicable precondition in the transaction that writes th
 | Operation | Preconditions | On conflict |
 | --- | --- | --- |
 | Maintainer proposal | `graph_version == base_version`, all decision inputs still match and the targets still allow the operations | Discard the batch and reconsider at the next scheduled run |
-| Planner proposal | The requirement version is current and unplanned. Referenced tasks still exist with matching versions. Relevant artifact revisions still match. | Reuse an accepted plan if present. Otherwise follow the planning retry rules in Section 1.4. |
 | Worker split | The original node still has its post-claim version and is `RUNNING` under the caller's current, unexpired lease. Read its direct prerequisites and current direct successors inside the transaction. | Return `LEASE_LOST` for an invalid lease. Reject a stale node or invalid rewiring without changing the graph. |
 | Ordinary Worker delivery | Check the live lease, task state, assigned snapshot and bases of changed artifacts in the delivery transaction. | Reject stale leases. Apply normal retry rules to conflicting writes. |
-| Requirement revision | The reviewed version is still current. | Return `STALE_REQUIREMENT` and preserve the latest goal. |
-| Planning retry | The current version is still `PLAN_FAILED` with the reviewed `failure_id`. | Return `STALE_FAILURE` and preserve the planning budget. |
 | Task retry | The task is still `FAILED` at the `expected_node_version` the administrator reviewed. | Return `STALE_FAILURE` and leave the current attempt, guidance and retry budget intact. |
 
-**Artifact checks.** The Master compares the revisions used to make a decision, including read-only inputs, with the current snapshot in SQLite. If the Planner used the survey responses, replacing them invalidates its proposal. An unrelated artifact can advance independently. The check applies to the whole artifact. For Git, any newly published commit in a referenced repository invalidates the proposal, even if it changes an unrelated file.
+**Artifact checks.** The Master compares the revisions used to make a decision, including read-only inputs, with the current snapshot in SQLite. If the Maintainer used the survey responses, replacing them invalidates its proposal. An unrelated artifact can advance independently. The check applies to the whole artifact. For Git, any newly published commit in a referenced repository invalidates the proposal, even if it changes an unrelated file.
 
 **Node checks.** The Maintainer identifies the tasks it relied on, including ones it proposes keeping. If it would delete B as a duplicate of A, the Master checks both versions. A transition of A to `FAILED` invalidates the whole batch even if B and the graph version are unchanged. Unrelated execution state changes do not invalidate the proposal.
 
-The first release uses one node counter. Even a normal claim of a referenced prerequisite changes `PENDING` to `RUNNING` and forces a fresh plan. A renewal does not. This conservative rule avoids maintaining separate definition and execution counters.
+The first release uses one node counter. Even a normal claim of a referenced prerequisite changes `PENDING` to `RUNNING` and invalidates the maintenance proposal. A renewal leaves the node version unchanged. This conservative rule avoids maintaining separate definition and execution counters.
 
-Suppose the Maintainer and Planner start at graph version V100. A Worker splits a task on an unrelated branch, producing V101. The maintenance proposal expires. If the Planner's requirement, task and artifact inputs still match, its batch can commit and advance V101 to V102. Conversely, even at V100, the Maintainer cannot add a prerequisite to D after D has been claimed.
+Suppose the Maintainer starts a review at graph version V100. A Worker splits a task on an unrelated branch, producing V101. The Master discards the stale proposal. At the next scheduled review the Maintainer sees the replacement nodes. Even if the graph stays at V101, the Master rejects an attempt to add a prerequisite to D after D has been claimed.
 
 ## 3. RPC contracts
 
@@ -342,10 +315,7 @@ The Master exposes project, administration and Slave operations. Attachment uplo
 
 ```protobuf
 service MasterService {
-  rpc SubmitRequirement(SubmitRequirementRequest) returns (SubmitRequirementResponse);
-  rpc ReviseRequirement(ReviseRequirementRequest) returns (ReviseRequirementResponse);
   rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
-  rpc RetryPlanning(RetryPlanningRequest) returns (RetryPlanningResponse);
   rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
@@ -360,16 +330,13 @@ service MasterService {
 
 Every call carries `project_id` and `request_id`. The Master derives the caller from the authenticated connection and checks access within that project.
 
-- Members can submit requirements, revise their own submissions and read project status.
-- Administrators have member access and can revise any requirement. Only administrators can call `RetryPlanning`, `AddTask`, `DeleteTask`, `ListFailedTasks` and `RetryTask`.
-- Enrolled Slaves claim work, renew their own leases, transfer files for their assignments and deliver results. The Master handles Planner and Maintainer proposals internally.
+- Members can read project status.
+- Administrators have member access and can call `AddTask`, `DeleteTask`, `ListFailedTasks` and `RetryTask`. The user's agent needs this role to add nodes.
+- Enrolled Slaves claim work, renew their own leases, transfer files for their assignments and deliver results. The Master handles Maintainer proposals internally.
 
 | Method | Additional request fields | Successful response |
 | --- | --- | --- |
-| `SubmitRequirement` | Nonblank `goal` | New `requirement_id`, `requirement_version` 1 and `PENDING_PLAN` |
-| `ReviseRequirement` | `requirement_id`, `expected_requirement_version` and nonblank replacement `goal` | Same ID, next version and `PENDING_PLAN` |
-| `GetProjectStatus` | Optional `requirement_id` to include its revision history | [Project status](#project-status) with planning and execution progress |
-| `RetryPlanning` | `requirement_id`, `expected_requirement_version` and `failure_id` | Same ID and version, now `PENDING_PLAN` |
+| `GetProjectStatus` | None | [Project status](#project-status) with task progress and pending decisions |
 | `AddTask` | `depends_on`, `payload` and optional `scope` | New `task_id` and state |
 | `DeleteTask` | `task_id` and an optional `expected_node_version`, required for a failed leaf | `task_id` and `DELETED` |
 | `ListFailedTasks` | None | Current failures with their node versions and [details for review](#42-human-intervention) |
@@ -380,7 +347,7 @@ Every call carries `project_id` and `request_id`. The Master derives the caller 
 | `UploadAttachment` | Producer's `task_id`, `lease_id`, `name`, `size_bytes` and `sha256` in the header, followed by file chunks | Verified file descriptor with a Master-issued `attachment_id` |
 | `DownloadAttachment` | Consumer's `task_id`, `lease_id` and an `attachment_id` from its assignment | Stream of file chunks in order |
 
-For example, a project that accepts plain-language instructions can submit this complete `AddTask` request.
+For example, after confirming the translation with the user, their agent can send this `AddTask` request.
 
 ```json
 {
@@ -395,22 +362,16 @@ The examples show logical JSON. Protobuf carries `payload` and `outputs` as byte
 
 Protobuf carries `attachment_ids` as repeated strings and `input_attachments` as a `map<string, AttachmentList>`. Each list contains repeated `Attachment` messages in delivery order. The Master never interprets fields inside the JSON as attachment references.
 
-### Requirement changes
-
-The Master commits the new version, its pending planning work and the request receipt together. A revision must match the current version or the Master returns `STALE_REQUIREMENT`. This protects two people editing the same goal from overwriting each other.
-
-`RetryPlanning` also checks that the reviewed failure is still open on that version. A later failure of the same version has a different `failure_id`. Reject a stale retry with `STALE_FAILURE` and preserve the current retry budget.
-
 ### Project status
 
-`GetProjectStatus` reads one consistent view of committed project state. It returns the observation time, pending user decisions, a `project_complete` flag and two lists. The Master computes the flag using the [same conditions and precedence as `COMPLETE`](#32-claiming-work-and-renewing-a-lease).
+`GetProjectStatus` reads one consistent view of committed project state. It returns the project ID, observation time, graph version, a `project_complete` flag and two lists. The Master computes the flag using the [same conditions and precedence as `COMPLETE`](#32-claiming-work-and-renewing-a-lease).
 
 | List | What the UI can show |
 | --- | --- |
-| Requirements | ID, submitter, current goal, version, planning state, next retry time if scheduled and links to tasks in the plan. Administrators also see planning errors and the open failure ID. |
+| Pending decisions | Each failed task ID and whether the Worker asked for an answer. |
 | Tasks | ID, node version, state, direct prerequisites, replacement IDs after a split and whether a failed task needs an answer. For `PENDING`, show the unfinished prerequisites or **Ready** if there are none. |
 
-When a requirement is selected, include each revision's text, author, time, planning state and plan links. Follow split mappings from historical tasks to their replacements. Count each current project task once, excluding `REPLACED` and `DELETED`. Administrators use `ListFailedTasks` for questions, failure reasons and replies.
+Follow split mappings from historical tasks to their replacements. Count each current project task once, excluding `REPLACED` and `DELETED`. Administrators use `ListFailedTasks` for questions, failure reasons and replies.
 
 A status read never calls `ClaimTask`, reserves work or starts an agent. Refresh even when `graph_version` is unchanged. A Worker can finish without changing any edge.
 
@@ -426,7 +387,6 @@ SQLite stores the request fingerprint and result before the Master replies. A st
 
 | Original result | Replay behavior |
 | --- | --- |
-| Requirement submitted or revised, or planning restarted | Return the accepted ID, version and original planning state. Never schedule planning twice. |
 | Task created or deleted, split accepted, or deterministic business rejection | Return the recorded result, including any original IDs or rejection reason, even if the graph has since changed |
 | Failure delivered or administrator retry accepted | Return the original receipt even if the task has failed again or finished. Never end a second lease or reset the budget again. |
 | Failure list, `WAIT`, `BLOCKED` or `COMPLETE` | Return the recorded response. A fresh poll needs a new ID. |
@@ -507,9 +467,11 @@ For a fresh claim, return the first matching result in this order. An empty queu
 | Result | Condition | Slave action |
 | --- | --- | --- |
 | `ASSIGNED` | The Slave holds a valid assignment or a ready task can be leased | Run the assigned task under that lease |
-| `WAIT` | Execution, planning or maintenance is active, or automatic work such as a planning retry is scheduled | Wait `retry_after_ms` and poll with a new ID |
-| `COMPLETE` | Every current requirement version is `PLANNED`, every current task is `DONE` and no user decision is pending. Exclude `DELETED` and `REPLACED` history. | End this work cycle |
-| `BLOCKED` | All remaining cases, including tasks awaiting help, exhausted retries, `PLAN_FAILED` or a pending user decision | Report the reason and relevant IDs when they change. Poll with a new ID after a longer `retry_after_ms` so work resumes after intervention. |
+| `WAIT` | Another attempt or a maintenance review is active | Wait `retry_after_ms` and poll with a new ID |
+| `COMPLETE` | No review is active and every current task is `DONE`. An empty project qualifies. Exclude `DELETED` and `REPLACED` history. | Wait one second and poll with a new ID |
+| `BLOCKED` | Work remains blocked by tasks that need help or have exhausted their retries | Report the reason and relevant IDs when they change. Poll with a new ID after a longer `retry_after_ms` so work resumes after intervention. |
+
+`COMPLETE` describes the project at the time of the claim. The Slave stays available for tasks added later, including between two `AddTask` calls from the user's agent. Shutdown interrupts the wait.
 
 #### RenewLease
 
@@ -613,7 +575,7 @@ The Worker can return an entire local DAG in `tasks`. Each child has a temporary
 
 #### Two parallel tasks and a join
 
-Consider an alternative plan for the survey, `prepare → produce-brief`. The scope of `produce-brief` permits reading `responses` and writing `brief`.
+Suppose the user's agent adds just two survey tasks, `prepare → produce-brief`. The scope of `produce-brief` permits reading `responses` and writing `brief`.
 
 The Worker sets `depends_on: []` for both entries because each can start independently within the subgraph. The Master supplies the dataset description through the inherited dependency on `prepare`.
 
@@ -687,7 +649,7 @@ A rejected proposal or transaction rollback leaves the graph and queue intact. W
 
 Suppose Slave 1 claims B under lease `B-1` and disconnects. After expiry, Slave 2 claims B under `B-2`. Even if Slave 1 reconnects and submits first, the Master returns `LEASE_LOST` and accepts only the current attempt. Each attempt stages its outputs separately, so stale work cannot overwrite the new attempt's results or the integration snapshot.
 
-Each new lease consumes one attempt from the task's budget. For example, a project may allow three attempts including the first. Renewals, reused assignments and RPC replays consume none. Planning uses its own budgets from Section 1.4.
+Each new lease consumes one attempt from the task's budget. For example, a project may allow three attempts including the first. Renewals, reused assignments and RPC replays consume none.
 
 When an attempt fails, apply the first matching rule.
 
@@ -735,16 +697,16 @@ Keep secrets out of failure reports and replies. Both persist in the project his
 
 Before accepting new claims, the Master restores the project from SQLite, the attachment store and the referenced artifact revisions.
 
-1. Load artifact references, integration snapshot, requirement history, planning state and adopted proposals. Restore all three version counters, attempts, retry budgets, administrator replies, leases, replacement mappings, delivery records, input references and request receipts. Build both graph indexes, excluding `DELETED` and `REPLACED` nodes and their historical edges.
+1. Load artifact references, the integration snapshot and committed maintenance results. Restore the graph and node versions, attempts, retry budgets, administrator replies, leases, replacement mappings, delivery records, input references and request receipts. Build both graph indexes, excluding `DELETED` and `REPLACED` nodes and their historical edges.
 2. Retain valid `RUNNING` leases using the **last committed expiry**. Process expired leases under the retry rules and persist those decisions.
 3. Recompute each node's `Remaining` from prerequisite states. Insert each eligible node into `ReadyQueue` once in original creation order.
-4. Resume eligible input cleanup, restore the maintenance timer and schedule unfinished planning with the saved retry budgets. An interrupted `PLANNING` invocation without an adopted result can be scheduled again. Keep `PLAN_FAILED` stopped. Make these decisions visible to the empty-queue check before opening claims.
+4. Resume eligible input cleanup and restore the maintenance timer. Discard any interrupted review and wait for the next scheduled run.
 
 | Interruption point | Recovery action |
 | --- | --- |
 | Maintenance proposal has not committed | Keep the graph unchanged. Reassess at the next scheduled run. |
-| Planning batch has not committed | No partial nodes or edges are visible. Resume only eligible current versions. |
-| Planning or maintenance committed before the memory update | Rebuild from the complete graph and adoption records. Do not apply the proposal twice. |
+| `AddTask` committed before its reply | Restore the task and its dependencies. A replay returns the original task ID. |
+| Maintenance committed before the memory update | Rebuild from the committed graph. Return the recorded result on replay. |
 | Claim committed but the response was lost | Replay the live assignment. Return `LEASE_LOST` if the original lease has ended. |
 | Renewal committed before the reply | Use the new deadline. A replay cannot extend it again. |
 | Split interrupted before commit | Preserve the original node, edges and lease deadline. No partial subgraph survives. |
@@ -765,12 +727,10 @@ No agent session needs to survive a restart. Restored work must still pass the v
 
 | Scenario | Expected result |
 | --- | --- |
-| A member submits a blank goal, then submits a valid one and loses the response | Reject the blank goal. Replaying the valid submission with the same request ID returns the same ID and version 1 with a single planning job. |
-| Two editors revise version 1 | Commit one version 2. Return `STALE_REQUIREMENT` to the other editor and keep their draft for comparison. |
+| A member attempts to add a task | Deny the request and leave the graph unchanged. |
 | A member refreshes while a task is ready, then again after its delivery | Leave the task available to Slaves. The next fresh read shows `DONE` even if the graph version never changed. |
-| A planned task splits while another task needs help | Show the children in current progress and the parent in history. Keep the failure visible while other tasks run. |
-| An old planning retry arrives after the same version has failed again | Reject the old failure ID. Leave the newer failure and its counters intact. |
-| An administrator loses admin access but remains a member | A repeated status read omits the planning error. Clear restricted details and deny any replay of the old failure list. |
+| A running task splits while another task needs help | Show the children in current progress and the parent in history. Keep the failure visible while other tasks run. |
+| An administrator loses admin access but remains a member | A fresh status read reports the member role. Clear restricted details and deny any replay of the old failure list. |
 | A member tries to retry a task or read the status of a project they cannot access | Deny access at the Master without exposing project details. |
 
 ### Task payloads
@@ -818,26 +778,23 @@ No agent session needs to survive a restart. Restored work must still pass the v
 | The writer reports `SUCCESS` after both branches finish | Commit the brief, release the writer's input references and return `COMPLETE` on the next fresh claim if no work remains. |
 | The writer reports `FAILURE` | Retain its inputs, apply retry rules to the writer and leave the completed branches alone. |
 
-### 5.1 Planning, maintenance and concurrency
+### 5.1 Task creation, maintenance and concurrency
 
 | Scenario | Expected result |
 | --- | --- |
-| First clear requirement arrives on an empty graph | Start the Planner immediately. Return `WAIT` during planning without waiting for maintenance. |
-| Several requirement edits, deliveries and empty polls occur between maintenance runs | None starts the Maintainer. The timer starts one whole-graph review when due. |
-| Planner proposes two independent roots | Both enter the queue and two Slaves can claim them in parallel. |
+| The user confirms the work with their agent, which adds a root task with administrator access | Make the task claimable immediately. Return its ID so the agent can add successors. |
+| The agent adds one task successfully and then names a missing prerequisite in the next call | Preserve the first task and its graph version increment. Reject the second call without adding a node. |
+| Several task additions, deliveries and empty polls occur between maintenance runs | None starts the Maintainer. The timer starts one whole-graph review when due. |
+| The user's agent adds two independent roots | Both enter the queue and two Slaves can claim them in parallel. |
 | Maintainer adds unfinished C as a prerequisite of ready D, which has successors | Preserve D's ID and successors. Remove D from the queue until C reaches `DONE`, then enqueue it once. |
 | D is claimed after maintenance reads the graph, with the same graph version | D's state and node version invalidate the entire proposal. Preserve the assignment and lease. |
 | Maintainer keeps A and removes duplicate B, but A becomes `FAILED` | Reject the batch even if the graph and B's version are unchanged. Keep B. |
 | One edge in a maintenance batch is valid and the other creates a cycle | Write neither edge. Preserve graph and node versions, counts and queue. |
-| An unrelated branch splits first | Reject stale global maintenance. Allow the Planner to commit if its inputs match, incrementing the current graph version once. |
-| A requirement changes or a referenced task is replaced during planning | Discard the stale proposal and plan using the current context. |
-| A referenced task is claimed during planning | Its node version invalidates the old proposal. Renewal alone does not invalidate it. |
-| Backend contract changes from `q` to `title` during planning or a review using that contract | Reject the stale batch even if the referenced tasks are unchanged. A change only in an unreferenced repository does not trigger this check. |
-| A claim races a planning transaction, or the Master exits before commit | No new task is claimable before commit. Rollback leaves no nodes or edges. Success publishes the entire graph change with one increment. |
-| Restart after a plan commits but before memory publication | Restore the full batch. Replaying it creates no extra tasks or version increment. |
-| Two planning failures, a restart and a third invalid or failed invocation | Preserve the budget, record `PLAN_FAILED` and publish no partial graph. A further restart does not retry automatically. |
-| Three consecutive planning conflicts | Back off and refresh between attempts. Stop in `PLAN_FAILED` on the third conflict. Explicit retry reopens only the failed current version. |
-| An existing task finishes after the requirement changes | Keep its result. The Planner can reuse it in the revised plan. The new version remains unplanned until that plan commits. |
+| An unrelated branch splits during a review | The split advances the graph version once. Discard the stale maintenance proposal and review the updated graph at the next scheduled run. |
+| A referenced task's lease is renewed during a review | The node version stays unchanged. The renewal alone does not invalidate the proposal. |
+| Backend contract changes from `q` to `title` during a review using that contract | Reject the stale batch even if the referenced tasks are unchanged. A change only in an unreferenced repository does not trigger this check. |
+| A claim races a maintenance transaction, or the Master exits before commit | No new task is claimable before commit. Rollback leaves no nodes or edges. Success publishes the entire graph change with one increment. |
+| Restart after a maintenance batch commits but before memory publication | Restore the full batch. Replaying it creates no extra tasks or version increment. |
 
 ### 5.2 Splits, delivery and integration
 
@@ -872,9 +829,9 @@ No agent session needs to survive a restart. Restored work must still pass the v
 | Claim transaction rolls back | The head remains `PENDING` and can be claimed next. |
 | SQLite commits a claim and the Master exits before dequeue | Restore the live `RUNNING` task without putting it back in the queue. |
 | A prerequisite exhausts its retries and all other work stops | Return `BLOCKED` with the failed task ID and reason. |
-| An administrator deletes the last pending leaf and the Master restarts | Keep the deleted node in history. Return `COMPLETE` if all remaining tasks are `DONE`, all current versions are `PLANNED` and no other work or user decision is pending. |
-| A planning retry is scheduled, then the failed version exhausts its budget | Return `WAIT` during backoff and `BLOCKED` with the planning reason when no automatic work remains. |
-| All current tasks are `DONE`, all current versions are `PLANNED` and no user decision is pending | Return `COMPLETE` without waiting for the next maintenance period. |
+| An administrator deletes the last pending leaf and the Master restarts | Keep the deleted node in history. Return `COMPLETE` if all current tasks are `DONE` and no review is running. |
+| A Slave receives `COMPLETE` on an empty project, then the agent adds a root | After one second the same Slave sends a fresh `ClaimTask` with a new ID and can claim the root. |
+| All current tasks are `DONE` and no maintenance review is running | Return `COMPLETE` without waiting for the next maintenance period. The Slave keeps polling until shutdown or an unrecoverable error. |
 | Renew several times and restart after the initial deadline but before the last committed deadline | Preserve the original lease. A rolled-back renewal produces no success receipt or extended deadline. |
 | A heartbeat races expiry reclamation | Serialize both operations. At the deadline or later, an expired lease cannot be revived. |
 | A renewal reply is lost and the same heartbeat is retried | Return the live deadline without another extension or version increment. |

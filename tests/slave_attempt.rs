@@ -196,6 +196,7 @@ struct LoseReplies {
     seen: Arc<Mutex<Vec<(DeliverTaskRequest, DeliverTaskResponse)>>>,
     renewal: CancellationToken,
     committed: CancellationToken,
+    repolled: CancellationToken,
     resume: CancellationToken,
     release: CancellationToken,
 }
@@ -218,11 +219,16 @@ impl Service<http::Request<Body>> for LoseReplies {
                 let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
                 return Ok(grpc.unary(proxy, request).await);
             }
+            let repoll =
+                request.uri().path().ends_with("/ClaimTask") && proxy.committed.is_cancelled();
             let renew = request.uri().path().ends_with("/RenewLease");
             if renew {
                 proxy.committed.cancelled().await;
             }
             let response = proxy.master.grpc_service().call(request).await?;
+            if repoll {
+                proxy.repolled.cancel();
+            }
             if renew
                 && response
                     .headers()
@@ -327,6 +333,7 @@ async fn lost_replies(fault: Fault) {
         seen: Default::default(),
         renewal: CancellationToken::new(),
         committed: CancellationToken::new(),
+        repolled: CancellationToken::new(),
         resume: CancellationToken::new(),
         release: CancellationToken::new(),
     };
@@ -349,14 +356,15 @@ async fn lost_replies(fault: Fault) {
     let stop = CancellationToken::new();
     if fault == Fault::Cycle {
         time::timeout(Duration::from_secs(9), async {
-            tokio::join!(runner.run(&stop), async {
+            let (result, ()) = tokio::join!(runner.run(&stop), async {
                 calls
                     .next()
                     .await
                     .send(reply(br#"{"outcome":"SUCCESS","outputs":null}"#));
-            })
-            .0
-            .unwrap();
+                proxy.repolled.cancelled().await;
+                stop.cancel();
+            });
+            assert!(matches!(result, Err(Error::Cancelled)));
         })
         .await
         .unwrap();

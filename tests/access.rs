@@ -170,7 +170,7 @@ async fn invalid_replacements_are_atomic_and_a_valid_empty_list_revokes_every_bi
 }
 
 #[tokio::test]
-async fn a_demoted_user_cannot_replay_a_private_list_or_another_members_edit() {
+async fn a_demoted_user_cannot_replay_a_private_list_or_a_task_addition() {
     let (authority, gateway, _, owner) = setup().await;
     let admin = credential("opaque-owner");
     let read = gateway
@@ -178,17 +178,9 @@ async fn a_demoted_user_cannot_replay_a_private_list_or_another_members_edit() {
         .unwrap();
     read.execute(|s, c| s.list_failed_tasks(c)).await.unwrap();
     let accepted = gateway
-        .authorize(&credential("opaque-user"), "survey", "submit", Role::Member)
+        .authorize(&admin, "survey", "add", Role::Admin)
         .unwrap()
-        .execute(|s, c| s.submit_requirement(c, "first"))
-        .await
-        .unwrap();
-    let id = accepted.requirement_id;
-    let first = id.clone();
-    gateway
-        .authorize(&admin, "survey", "edit", Role::Member)
-        .unwrap()
-        .execute(move |s, c| s.revise_requirement(c, &first, 1, "second"))
+        .execute(|s, c| s.add_task(c, &task()))
         .await
         .unwrap();
     authority.replace(&config("member")).unwrap();
@@ -201,19 +193,15 @@ async fn a_demoted_user_cannot_replay_a_private_list_or_another_members_edit() {
         Err(AccessError::Forbidden)
     ));
     let fresh = gateway
-        .authorize(&admin, "survey", "edit", Role::Member)
+        .authorize(&admin, "survey", "add", Role::Member)
         .unwrap();
     assert!(matches!(
-        fresh
-            .execute(move |s, c| s.revise_requirement(c, &id, 1, "second"))
-            .await,
+        fresh.execute(|s, c| s.add_task(c, &task())).await,
         Err(AccessError::Forbidden)
     ));
-    let state = fresh
-        .execute(|s, c| s.project_status(c, None))
-        .await
-        .unwrap();
-    assert_eq!(state.requirements[0].current.version, 2);
+    let state = fresh.execute(|s, c| s.project_status(c)).await.unwrap();
+    assert_eq!(state.tasks.len(), 1);
+    assert_eq!(state.tasks[0].task_id, accepted.task_id);
     owner.shutdown().await.unwrap();
 }
 
@@ -252,7 +240,7 @@ async fn permissions_are_rechecked_after_queueing_and_before_sending_committed_d
         gateway
             .authorize(&token, "survey", "read", Role::Member)
             .unwrap()
-            .execute(|s, c| s.project_status(c, None))
+            .execute(|s, c| s.project_status(c))
             .await
             .unwrap()
             .tasks
@@ -287,10 +275,7 @@ async fn permissions_are_rechecked_after_queueing_and_before_sending_committed_d
         .authorize(&token, "survey", "in-progress", Role::Admin)
         .unwrap();
     let created = replay.execute(|s, c| s.add_task(c, &task())).await.unwrap();
-    let state = replay
-        .execute(|s, c| s.project_status(c, None))
-        .await
-        .unwrap();
+    let state = replay.execute(|s, c| s.project_status(c)).await.unwrap();
     assert_eq!(state.tasks.len(), 1);
     assert_eq!(state.tasks[0].task_id, created.task_id);
     let mut changed = task();
@@ -307,10 +292,10 @@ async fn token_rotation_preserves_the_stable_caller_and_reassignment_invalidates
     let (authority, gateway, _, owner) = setup().await;
     let old = credential("opaque-owner");
     let before = gateway
-        .authorize(&old, "survey", "edit", Role::Member)
+        .authorize(&old, "survey", "add", Role::Admin)
         .unwrap();
     let original = before
-        .execute(|store, call| store.submit_requirement(call, "one"))
+        .execute(|store, call| store.add_task(call, &task()))
         .await
         .unwrap();
     authority
@@ -319,10 +304,10 @@ async fn token_rotation_preserves_the_stable_caller_and_reassignment_invalidates
     assert!(matches!(before.check(), Err(AccessError::Unauthenticated)));
     let token = credential("new-owner");
     let rotated = gateway
-        .authorize(&token, "survey", "edit", Role::Member)
+        .authorize(&token, "survey", "add", Role::Admin)
         .unwrap();
     let replay = rotated
-        .execute(|store, call| store.submit_requirement(call, "one"))
+        .execute(|store, call| store.add_task(call, &task()))
         .await
         .unwrap();
     assert_eq!(original, replay);
@@ -335,13 +320,13 @@ async fn token_rotation_preserves_the_stable_caller_and_reassignment_invalidates
         .unwrap();
     assert!(matches!(rotated.check(), Err(AccessError::Forbidden)));
     let new_user = gateway
-        .authorize(&token, "survey", "edit", Role::Member)
+        .authorize(&token, "survey", "add", Role::Admin)
         .unwrap();
     let separate = new_user
-        .execute(|store, call| store.submit_requirement(call, "one"))
+        .execute(|store, call| store.add_task(call, &task()))
         .await
         .unwrap();
-    assert_ne!(original.requirement_id, separate.requirement_id);
+    assert_ne!(original.task_id, separate.task_id);
     owner.shutdown().await.unwrap();
 }
 

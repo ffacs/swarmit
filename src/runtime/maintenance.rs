@@ -9,9 +9,8 @@ use crate::{
     writer::Writer,
 };
 
-/// Start the first review after a full period. Edits, empty claims and
-/// planning events have no channel to this timer. Cancel and join the timer
-/// before shutting down the writer.
+/// Start the first review after a full period. Only timer ticks trigger reviews.
+/// Cancel and join the timer before shutting down the writer.
 pub fn start_maintainer<A: Agent>(
     writer: Writer,
     project: String,

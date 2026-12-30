@@ -38,7 +38,6 @@ impl Home {
             "state_dir":"data",
             "access_file":"access.json",
             "projects":[{"id":"survey",
-                "planner":{"program":bin},
                 "maintainer":{"program":bin}
             }]
         })

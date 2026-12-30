@@ -32,7 +32,12 @@ async fn reading_the_same_key_is_live_and_never_reserves_work() {
     .await;
     failure(
         status("member").args(["--requirement", "missing"]),
-        "MISSING_REQUIREMENT",
+        "unexpected argument '--requirement'",
+    )
+    .await;
+    failure(
+        app(dir.path()).arg("requirement"),
+        "unrecognized subcommand 'requirement'",
     )
     .await;
     let first = json(&mut status("member")).await;
@@ -71,14 +76,15 @@ async fn reading_the_same_key_is_live_and_never_reserves_work() {
 }
 
 #[tokio::test]
-async fn selected_history_maps_splits_conflicts_and_blocked_successors() {
+async fn task_history_maps_splits_and_blocked_successors() {
     let (master, _, writer, thread) =
         support::setup(|| Ok(Clock::default().open(":memory:"))).await;
     let live = grpc::Running::start(master).await;
     let dir = tempfile::tempdir().unwrap();
-    let (id, other, parent, child, expected) = writer
+    let (parent, child, expected) = writer
         .call(|s| {
-            let proposal = |label: &str| ProposedTask {
+            let label = "Original\n\x1b[31mpart";
+            let proposal = ProposedTask {
                 id: label.into(),
                 task: NewTask {
                     payload: b"true".to_vec(),
@@ -86,17 +92,7 @@ async fn selected_history_maps_splits_conflicts_and_blocked_successors() {
                     scope: vec![],
                 },
             };
-            let id = s
-                .submit_requirement(admin("first"), "Original\n\x1b[31mgoal")?
-                .requirement_id;
-            let job = s.start_planning("survey")?.unwrap();
-            s.adopt_plan(
-                &job,
-                &Plan {
-                    tasks: vec![proposal("task")],
-                    ..Default::default()
-                },
-            )?;
+            add(s, "task", b"true", &[]);
             let assignment = claim(s, "worker", "take");
             let parent = assignment.binding.task_id.clone();
             add(s, "wait", b"null", &[&parent]);
@@ -104,10 +100,10 @@ async fn selected_history_maps_splits_conflicts_and_blocked_successors() {
                 slave("worker", "replace"),
                 &assignment.binding,
                 &Outcome::Split {
-                    tasks: vec![proposal("part")],
+                    tasks: vec![proposal],
                 },
             )?;
-            let child = replaced.replacements["part"].clone();
+            let child = replaced.replacements[label].clone();
             let part = claim(s, "worker", "part");
             s.deliver_task(
                 slave("worker", "fail"),
@@ -119,45 +115,23 @@ async fn selected_history_maps_splits_conflicts_and_blocked_successors() {
             )?;
             let deleted = add(s, "obsolete", b"[]", &[&child]);
             s.delete_task(admin("retire"), &deleted, None)?;
-            s.revise_requirement(admin("revise"), &id, 1, "Current goal")?;
-            let other = s
-                .submit_requirement(admin("second"), "Other goal")?
-                .requirement_id;
-            let job = s.start_maintenance("survey")?.unwrap();
-            s.finish_maintenance(
-                &job,
-                Some(&MaintenanceProposal {
-                    conflicts: vec![ConflictReport {
-                        requirement_ids: vec![id.clone(), other.clone()],
-                        question: "Which one?".into(),
-                    }],
-                    ..Default::default()
-                }),
-            )?;
-            let expected = s.project_status(
-                Call {
-                    role: Role::Member,
-                    caller: "member",
-                    ..admin("expected")
-                },
-                Some(&id),
-            )?;
-            Ok((id, other, parent, child, expected))
+            let expected = s.project_status(Call {
+                role: Role::Member,
+                caller: "member",
+                ..admin("expected")
+            })?;
+            Ok((parent, child, expected))
         })
         .await
         .unwrap();
     let member = || client(dir.path(), &live.endpoint, "member");
-    let args = ["status", "--requirement", &id];
-    let full = json(member().args(args)).await;
+    let full = json(member().arg("status")).await;
     assert_eq!(full, serde_json::to_value(&expected).unwrap());
-    let result = success(member().args(args)).await;
+    let result = success(member().arg("status")).await;
     for message in [
         "0/2 tasks done",
         "Needs a reply",
-        "Current goal",
-        r"Original\n\u{1b}[31mgoal",
-        "Earlier versions",
-        "Which one?",
+        r"Original\n\u{1b}[31mpart",
         "Task history",
         "DELETED",
         "REPLACED",
@@ -165,13 +139,10 @@ async fn selected_history_maps_splits_conflicts_and_blocked_successors() {
         assert!(result.contains(message), "{message:?} absent from {result}");
     }
     for message in [
-        format!("Plan  {parent}"),
-        format!("Current tasks  {child}"),
+        format!("{parent}  version "),
         format!("Waiting for {child}"),
         format!("DELETED  Depends on {child}"),
         format!("part -> {child}"),
-        format!("{id} v2"),
-        format!("{other} v1"),
     ] {
         assert!(
             result.contains(&message),
@@ -180,77 +151,6 @@ async fn selected_history_maps_splits_conflicts_and_blocked_successors() {
     }
     assert!(!result.contains("private"));
     assert!(!result.contains('\x1b'));
-    assert!(!success(member().arg("status")).await.contains("Original"));
-    live.close().await;
-    thread.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn planning_diagnostics_and_retry_id_follow_current_permissions() {
-    let clock = Clock::default();
-    let start = clock.clone();
-    let (master, auth, writer, thread) = support::setup(move || Ok(start.open(":memory:"))).await;
-    let live = grpc::Running::start(master).await;
-    let dir = tempfile::tempdir().unwrap();
-    let id = writer
-        .call(|s| s.submit_requirement(admin("first"), "Original"))
-        .await
-        .unwrap()
-        .requirement_id;
-    let status = || {
-        let mut cmd = client(dir.path(), &live.endpoint, "owner");
-        cmd.args(["status", "--requirement", &id, "--request-id", "read"]);
-        cmd
-    };
-    for n in 0..3 {
-        clock.set(n * 3000);
-        writer
-            .call(|s| {
-                let job = s.start_planning("survey")?.unwrap();
-                s.planning_failed(&job, PlanFailure::Execution("private error".into()))
-            })
-            .await
-            .unwrap();
-        if n < 2 {
-            assert!(success(&mut status()).await.contains("Retry at "));
-        }
-    }
-    let current = json(&mut status()).await;
-    let failure_id = current["requirements"][0]["current"]["failure_id"]
-        .as_str()
-        .unwrap();
-    let admin = success(&mut status()).await;
-    assert!(
-        admin.contains(failure_id)
-            && admin.contains("private error")
-            && admin.contains("PLAN_FAILED")
-    );
-    auth.replace(&support::config("member")).unwrap();
-    let limited = json(&mut status()).await.to_string();
-    assert!(
-        !limited.contains("failure_id")
-            && !limited.contains("last_error")
-            && !limited.contains("private error")
-    );
-    let summary = success(&mut status()).await;
-    assert!(
-        summary.contains("Planning failed")
-            && !summary.contains(failure_id)
-            && !summary.contains("private error")
-    );
-    auth.replace(&support::config("admin")).unwrap();
-    let retried = json(client(dir.path(), &live.endpoint, "owner").args([
-        "requirement",
-        "retry-planning",
-        &id,
-        "--expected-requirement-version",
-        "1",
-        "--failure-id",
-        failure_id,
-    ]))
-    .await;
-    assert_eq!(retried["state"], "PENDING_PLAN");
-    assert!(!success(&mut status()).await.contains("Planning failed"));
     live.close().await;
     thread.shutdown().await.unwrap();
 }

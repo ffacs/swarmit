@@ -6,10 +6,7 @@ package swarmit.v1;
 // All instants are UTC milliseconds since the Unix epoch. Retry a logical
 // operation with its original request_id. New polls and heartbeats need new IDs.
 service MasterService {
-  rpc SubmitRequirement(SubmitRequirementRequest) returns (SubmitRequirementResponse);
-  rpc ReviseRequirement(ReviseRequirementRequest) returns (ReviseRequirementResponse);
   rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
-  rpc RetryPlanning(RetryPlanningRequest) returns (RetryPlanningResponse);
   rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
@@ -38,14 +35,6 @@ message Rejection {
   optional TaskState task_state = 3;
 }
 
-enum PlanningState {
-  PLANNING_STATE_UNSPECIFIED = 0;
-  PENDING_PLAN = 1;
-  PLANNING = 2;
-  PLAN_FAILED = 3;
-  PLANNED = 4;
-}
-
 enum TaskState {
   TASK_STATE_UNSPECIFIED = 0;
   PENDING = 1;
@@ -56,50 +45,10 @@ enum TaskState {
   DELETED = 6;
 }
 
-message SubmitRequirementRequest {
-  string project_id = 1;
-  string request_id = 2;
-  string goal = 3;
-}
-
-message SubmitRequirementResponse {
-  string requirement_id = 1;
-  uint64 requirement_version = 2;
-  PlanningState state = 3;
-}
-
-message ReviseRequirementRequest {
-  string project_id = 1;
-  string request_id = 2;
-  string requirement_id = 3;
-  uint64 expected_requirement_version = 4;
-  string goal = 5;
-}
-
-message ReviseRequirementResponse {
-  string requirement_id = 1;
-  uint64 requirement_version = 2;
-  PlanningState state = 3;
-}
-
-message RetryPlanningRequest {
-  string project_id = 1;
-  string request_id = 2;
-  string requirement_id = 3;
-  uint64 expected_requirement_version = 4;
-  string failure_id = 5;
-}
-
-message RetryPlanningResponse {
-  string requirement_id = 1;
-  uint64 requirement_version = 2;
-  PlanningState state = 3;
-}
-
 message GetProjectStatusRequest {
   string project_id = 1;
   string request_id = 2;
-  optional string requirement_id = 3;
+  reserved 3;
 }
 
 message GetProjectStatusResponse {
@@ -108,29 +57,8 @@ message GetProjectStatusResponse {
   uint64 graph_version = 3;
   bool project_complete = 4;
   repeated Decision pending_decisions = 5;
-  repeated RequirementStatus requirements = 6;
+  reserved 6;
   repeated TaskStatus tasks = 7;
-}
-
-message RequirementStatus {
-  string requirement_id = 1;
-  string submitter = 2;
-  Revision current = 3;
-  repeated Revision history = 4;
-}
-
-message Revision {
-  uint64 version = 1;
-  string goal = 2;
-  string author = 3;
-  int64 created_at = 4;
-  PlanningState state = 5;
-  optional int64 next_retry_at = 6;
-  // Administrator only.
-  optional string last_error = 7;
-  optional string failure_id = 8;
-  repeated string task_ids = 9;
-  repeated string active_task_ids = 10;
 }
 
 message TaskStatus {
@@ -144,21 +72,10 @@ message TaskStatus {
 }
 
 message Decision {
+  reserved 1, 2;
   oneof kind {
-    Conflict conflict = 1;
-    PlanningDecision planning = 2;
     TaskDecision task = 3;
   }
-}
-
-message Conflict {
-  map<string, uint64> versions = 1;
-  string question = 2;
-}
-
-message PlanningDecision {
-  string requirement_id = 1;
-  uint64 version = 2;
 }
 
 message TaskDecision {
@@ -302,30 +219,13 @@ message Complete {}
 
 message Blocked {
   repeated Blocker blockers = 1;
-  repeated PlanningBlocker failed_requirements = 2;
-  repeated ConflictVersions conflicting_requirements = 3;
+  reserved 2, 3;
   uint32 retry_after_ms = 4;
 }
 
 message Blocker {
   string task_id = 1;
   string reason = 2;
-}
-
-enum PlanningBlockReason {
-  PLANNING_BLOCK_REASON_UNSPECIFIED = 0;
-  ATTEMPTS_EXHAUSTED = 1;
-  CONSECUTIVE_CONFLICTS = 2;
-}
-
-message PlanningBlocker {
-  string requirement_id = 1;
-  uint64 version = 2;
-  PlanningBlockReason reason = 3;
-}
-
-message ConflictVersions {
-  map<string, uint64> versions = 1;
 }
 
 message RenewLeaseRequest {

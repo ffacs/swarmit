@@ -173,32 +173,11 @@ impl Master {
 
 #[tonic::async_trait]
 impl MasterService for Master {
-    async fn submit_requirement(
-        &self,
-        request: Request<rpc::SubmitRequirementRequest>,
-    ) -> Result<Response<rpc::SubmitRequirementResponse>, Status> {
-        Master::submit_requirement(self, request).await
-    }
-
-    async fn revise_requirement(
-        &self,
-        request: Request<rpc::ReviseRequirementRequest>,
-    ) -> Result<Response<rpc::ReviseRequirementResponse>, Status> {
-        Master::revise_requirement(self, request).await
-    }
-
     async fn get_project_status(
         &self,
         request: Request<rpc::GetProjectStatusRequest>,
     ) -> Result<Response<rpc::GetProjectStatusResponse>, Status> {
         Master::get_project_status(self, request).await
-    }
-
-    async fn retry_planning(
-        &self,
-        request: Request<rpc::RetryPlanningRequest>,
-    ) -> Result<Response<rpc::RetryPlanningResponse>, Status> {
-        Master::retry_planning(self, request).await
     }
 
     async fn add_task(

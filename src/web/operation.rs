@@ -1,26 +1,11 @@
 //! Keep the browser's operation names and receipt fingerprints aligned
-//! with the protobuf service, including expected versions and failure IDs.
+//! with the protobuf service, including expected task versions.
 use super::*;
 
 #[derive(Deserialize)]
 #[serde(tag = "method", deny_unknown_fields)]
 pub(super) enum Operation {
-    GetProjectStatus {
-        requirement_id: Option<String>,
-    },
-    SubmitRequirement {
-        goal: String,
-    },
-    ReviseRequirement {
-        requirement_id: String,
-        expected_requirement_version: Version,
-        goal: String,
-    },
-    RetryPlanning {
-        requirement_id: String,
-        expected_requirement_version: Version,
-        failure_id: String,
-    },
+    GetProjectStatus {},
     AddTask {
         depends_on: Vec<String>,
         // Transport the editor's text verbatim, including whitespace
@@ -50,11 +35,8 @@ struct FailureList {
 impl Operation {
     pub(super) fn role(&self) -> Role {
         match self {
-            Self::GetProjectStatus { .. }
-            | Self::SubmitRequirement { .. }
-            | Self::ReviseRequirement { .. } => Role::Member,
-            Self::RetryPlanning { .. }
-            | Self::AddTask { .. }
+            Self::GetProjectStatus {} => Role::Member,
+            Self::AddTask { .. }
             | Self::ListFailedTasks {}
             | Self::RetryTask { .. }
             | Self::DeleteTask { .. } => Role::Admin,
@@ -63,34 +45,7 @@ impl Operation {
 
     pub(super) async fn run(self, session: Session) -> Result<Response, Error> {
         match self {
-            Self::GetProjectStatus { requirement_id } => {
-                session
-                    .execute(move |s, c| s.project_status(c, requirement_id.as_deref()))
-                    .await
-            }
-            Self::SubmitRequirement { goal } => {
-                session
-                    .execute(move |s, c| s.submit_requirement(c, &goal))
-                    .await
-            }
-            Self::ReviseRequirement {
-                requirement_id,
-                expected_requirement_version: Version(version),
-                goal,
-            } => {
-                session
-                    .execute(move |s, c| s.revise_requirement(c, &requirement_id, version, &goal))
-                    .await
-            }
-            Self::RetryPlanning {
-                requirement_id,
-                expected_requirement_version: Version(version),
-                failure_id,
-            } => {
-                session
-                    .execute(move |s, c| s.retry_planning(c, &requirement_id, version, &failure_id))
-                    .await
-            }
+            Self::GetProjectStatus {} => session.execute(|s, c| s.project_status(c)).await,
             Self::AddTask {
                 depends_on,
                 payload_json,

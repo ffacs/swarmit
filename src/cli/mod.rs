@@ -3,7 +3,6 @@ mod connect;
 mod daemon;
 mod logging;
 mod master;
-mod requirement;
 mod slave;
 mod status;
 mod task;
@@ -29,12 +28,9 @@ enum Command {
     Check(master::MasterFile),
     /// Recover local project state and serve the Master.
     Master(master::MasterFile),
-    /// Submit and revise goals or restart failed planning.
-    #[command(subcommand)]
-    Requirement(requirement::Command),
-    /// Run one enrolled Slave until the project completes.
+    /// Run one enrolled Slave and keep polling for tasks until stopped.
     Slave(slave::Slave),
-    /// Read live planning and task progress for one project.
+    /// Read live task progress for one project.
     Status(status::Status),
     /// Review and administer project tasks.
     #[command(subcommand)]
@@ -52,7 +48,6 @@ pub fn run() -> Result<std::process::ExitCode> {
             return tokio::runtime::Runtime::new()?.block_on(command.run());
         }
         Command::Token(command) => command.run(),
-        Command::Requirement(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
         Command::Slave(command) => return logging::run(command.run()),
         Command::Status(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
         Command::Task(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),

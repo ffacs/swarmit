@@ -67,24 +67,25 @@ async fn credentials_stay_at_the_transport_boundary_including_streams() {
 }
 
 #[tokio::test]
-async fn a_lost_response_after_commit_creates_one_requirement_and_reuses_the_receipt() {
+async fn a_lost_response_after_commit_creates_one_task_and_reuses_the_receipt() {
     let (master, _, _, thread) = support::setup(|| Store::open(":memory:")).await;
     let live = grpc::Running::start(master).await;
-    let client = connect(&live, "test-member").await;
-    let submit = SubmitRequirementRequest {
+    let client = connect(&live, "test-owner").await;
+    let add = AddTaskRequest {
         project_id: "survey".into(),
         request_id: "save".into(),
-        goal: "Count responses".into(),
+        payload: Some(b"true".to_vec()),
+        ..Default::default()
     };
     let mut attempts = 0;
     let accepted = client
-        .unary(&submit, |mut stub, request| {
-            assert_eq!(request.get_ref(), &submit);
+        .unary(&add, |mut stub, request| {
+            assert_eq!(request.get_ref(), &add);
             assert!(!request.metadata().contains_key("authorization"));
             attempts += 1;
             let lost = attempts == 1;
             async move {
-                let reply = stub.submit_requirement(request).await?;
+                let reply = stub.add_task(request).await?;
                 if lost {
                     return Err(Status::unavailable("connection closed"));
                 }
@@ -98,7 +99,6 @@ async fn a_lost_response_after_commit_creates_one_requirement_and_reuses_the_rec
     let check = GetProjectStatusRequest {
         project_id: "survey".into(),
         request_id: "read".into(),
-        requirement_id: None,
     };
     let current = client
         .unary(&check, |mut stub, request| async move {
@@ -107,18 +107,15 @@ async fn a_lost_response_after_commit_creates_one_requirement_and_reuses_the_rec
         .await
         .unwrap()
         .body;
-    assert_eq!(current.requirements.len(), 1);
-    assert_eq!(
-        current.requirements[0].requirement_id,
-        accepted.requirement_id
-    );
+    assert_eq!(current.tasks.len(), 1);
+    assert_eq!(current.tasks[0].task_id, accepted.task_id);
 
-    let mut changed = submit;
-    changed.goal.push('!');
+    let mut changed = add;
+    changed.payload = Some(b"false".to_vec());
     let conflict = client
         .unary(&changed, |mut stub, request| {
             attempts += 1;
-            async move { stub.submit_requirement(request).await }
+            async move { stub.add_task(request).await }
         })
         .await
         .unwrap_err();

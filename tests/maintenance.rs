@@ -55,7 +55,7 @@ fn maintenance_changes_only_the_pending_targets_inputs_and_readiness() {
         apply(&mut s, &job, vec![edge(&c, &d)]),
         MaintenanceResult::Applied { .. }
     ));
-    let state = s.project_status(admin("state"), None).unwrap();
+    let state = s.project_status(admin("state")).unwrap();
     assert_eq!(state.graph_version, 4);
     assert_eq!(
         state
@@ -84,7 +84,7 @@ fn late_cycle_rolls_back_all_operations_and_queue_changes() {
     let a = add(&mut s, "a", b"1", &[]);
     let b = add(&mut s, "b", b"2", &[&a]);
     let c = add(&mut s, "c", b"3", &[]);
-    let before = s.project_status(admin("before"), None).unwrap();
+    let before = s.project_status(admin("before")).unwrap();
     let job = review(&mut s);
     let result = apply(
         &mut s,
@@ -92,7 +92,7 @@ fn late_cycle_rolls_back_all_operations_and_queue_changes() {
         vec![new_node("local", &[]), edge("local", &c), edge(&b, &a)],
     );
     assert_eq!(result, MaintenanceResult::Discarded(Rejection::Cycle));
-    assert_eq!(before, s.project_status(admin("after"), None).unwrap());
+    assert_eq!(before, s.project_status(admin("after")).unwrap());
     assert_eq!(claim(&mut s, "first", "a").binding.task_id, a);
     assert_eq!(claim(&mut s, "next", "c").binding.task_id, c);
 }
@@ -145,10 +145,6 @@ fn a_claim_or_a_failed_kept_task_invalidates_the_whole_proposal() {
 #[test]
 fn only_global_graph_and_relevant_decision_inputs_must_stay_current() {
     let mut s = Clock::default().open(":memory:");
-    let r = s
-        .submit_requirement(admin("new"), "v1")
-        .unwrap()
-        .requirement_id;
     let a = add(&mut s, "a", b"1", &[]);
     let job = review(&mut s);
     let b = add(&mut s, "b", b"2", &[]);
@@ -157,24 +153,12 @@ fn only_global_graph_and_relevant_decision_inputs_must_stay_current() {
         MaintenanceResult::Discarded(Rejection::StaleGraph)
     );
     let job = review(&mut s);
-    s.revise_requirement(admin("edit"), &r, 1, "v2").unwrap();
-    let proposal = MaintenanceProposal {
-        operations: vec![remove(&b)],
-        requirements: vec![r],
-        ..Default::default()
-    };
-    assert_eq!(
-        s.finish_maintenance(&job, Some(&proposal)).unwrap(),
-        MaintenanceResult::Discarded(Rejection::StaleRequirement)
-    );
-    let job = review(&mut s);
-    assert_eq!(job.input().requirements[0].history.len(), 2);
     let active = claim(&mut s, "somebody", "active");
     assert!(matches!(
         apply(&mut s, &job, vec![remove(&b)]),
         MaintenanceResult::Applied { .. }
     ));
-    let state = s.project_status(admin("s"), None).unwrap();
+    let state = s.project_status(admin("s")).unwrap();
     assert_eq!(state.tasks[0].status, Status::Running);
     assert_eq!(state.tasks[1].status, Status::Deleted);
     s.renew_lease(slave("somebody", "renew"), &active.binding)
@@ -222,7 +206,7 @@ fn structural_noop_does_not_increment_versions_and_deletion_checks_live_successo
     let mut s = Clock::default().open(":memory:");
     let a = add(&mut s, "a", b"1", &[]);
     let b = add(&mut s, "b", b"2", &[&a]);
-    let before = s.project_status(admin("s"), None).unwrap();
+    let before = s.project_status(admin("s")).unwrap();
     let job = review(&mut s);
     assert_eq!(
         apply(&mut s, &job, vec![remove(&a)]),
@@ -240,7 +224,7 @@ fn structural_noop_does_not_increment_versions_and_deletion_checks_live_successo
         apply(&mut s, &job, ops),
         MaintenanceResult::Applied { .. }
     ));
-    assert_eq!(s.project_status(admin("after"), None).unwrap(), before);
+    assert_eq!(s.project_status(admin("after")).unwrap(), before);
     let job = review(&mut s);
     assert!(matches!(
         apply(&mut s, &job, vec![remove(&b), remove(&a)]),
@@ -261,11 +245,7 @@ fn active_review_waits_interrupted_review_is_dropped_and_adoption_replays() {
     let id = add(&mut s, "a", b"1", &[]);
     s.delete_task(admin("remove"), &id, None).unwrap();
     let first = review(&mut s);
-    assert!(
-        !s.project_status(admin("state"), None)
-            .unwrap()
-            .project_complete
-    );
+    assert!(!s.project_status(admin("state")).unwrap().project_complete);
     assert!(matches!(
         s.claim_task(slave("idle", "waiting")).unwrap(),
         Claim::Wait { .. }
@@ -295,7 +275,7 @@ fn active_review_waits_interrupted_review_is_dropped_and_adoption_replays() {
     drop(s);
     let mut s = clock.open(&file);
     assert_eq!(s.finish_maintenance(&second, None).unwrap(), applied);
-    let state = s.project_status(admin("status"), None).unwrap();
+    let state = s.project_status(admin("status")).unwrap();
     assert_eq!(state.graph_version, 3);
     assert_eq!(state.tasks.len(), 3);
     assert_eq!(
@@ -311,7 +291,7 @@ fn a_failed_adoption_record_cannot_publish_a_queue_or_leave_partial_edges() {
     let mut s = clock.open(&file);
     let a = add(&mut s, "a", b"1", &[]);
     let b = add(&mut s, "b", b"2", &[]);
-    let before = s.project_status(admin("s"), None).unwrap();
+    let before = s.project_status(admin("s")).unwrap();
     drop(s);
     rusqlite::Connection::open(&file)
         .unwrap()
@@ -331,10 +311,10 @@ fn a_failed_adoption_record_cannot_publish_a_queue_or_leave_partial_edges() {
         Err(Error::Database(_))
     ));
     assert_eq!(s.schedule("survey").unwrap().next_ready(), Some(a.as_str()));
-    assert_eq!(s.project_status(admin("s"), None).unwrap(), before);
+    assert_eq!(s.project_status(admin("s")).unwrap(), before);
     drop(s);
     let mut s = clock.open(&file);
-    assert_eq!(s.project_status(admin("s"), None).unwrap(), before);
+    assert_eq!(s.project_status(admin("s")).unwrap(), before);
     assert_eq!(
         s.finish_maintenance(&job, Some(&proposal)).unwrap(),
         MaintenanceResult::Abandoned
@@ -380,68 +360,44 @@ fn empty_claim_receipts_do_not_create_a_project_to_review() {
 }
 
 #[test]
-fn adoption_reusing_a_task_invalidates_decisions_made_before_it_was_linked() {
-    let mut s = Clock::default().open(":memory:");
-    let a = add(&mut s, "a", b"0", &[]);
-    let requirement_id = s
-        .submit_requirement(admin("new"), "use existing work")
-        .unwrap()
-        .requirement_id;
-    let planner = s.start_planning("survey").unwrap().unwrap();
-    let job = review(&mut s);
-    s.adopt_plan(
-        &planner,
-        &Plan {
-            reuse: vec![a.clone()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let proposal = MaintenanceProposal {
-        operations: vec![remove(&a)],
-        requirements: vec![requirement_id],
-        ..Default::default()
-    };
-    assert_eq!(
-        s.finish_maintenance(&job, Some(&proposal)).unwrap(),
-        MaintenanceResult::Discarded(Rejection::StaleRequirement)
-    );
-    let status = s.project_status(admin("verify"), None).unwrap();
-    assert_eq!(status.graph_version, 1);
-    assert!(!status.project_complete);
-    assert_eq!(status.requirements[0].current.active_task_ids, [a.as_str()]);
-    assert_eq!(claim(&mut s, "runner", "claim").binding.task_id, a);
-}
-
-#[test]
-fn a_new_requirement_protects_its_reused_leaf_but_not_an_unrelated_one() {
-    for keep in [true, false] {
-        let mut s = Clock::default().open(":memory:");
-        let a = add(&mut s, "a", b"0", &[]);
-        let b = add(&mut s, "b", b"1", &[]);
-        let job = review(&mut s);
-        assert!(job.input().requirements.is_empty());
-        s.submit_requirement(admin("new"), "use existing work")
-            .unwrap();
-        let planner = s.start_planning("survey").unwrap().unwrap();
-        s.adopt_plan(
-            &planner,
-            &Plan {
-                reuse: vec![a.clone()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let result = apply(&mut s, &job, vec![remove(if keep { &a } else { &b })]);
-        if keep {
-            assert_eq!(
-                result,
-                MaintenanceResult::Discarded(Rejection::StaleRequirement)
-            );
-        } else {
-            assert!(matches!(result, MaintenanceResult::Applied { .. }));
+fn mixed_local_and_existing_dependencies_unlock_once_in_either_order() {
+    for external_first in [false, true] {
+        let mut store = Store::open(":memory:").unwrap();
+        let id = add(&mut store, "manual", b"0", &[]);
+        let external = claim(&mut store, "s1", "external");
+        let job = review(&mut store);
+        let MaintenanceResult::Applied { mapping } = apply(
+            &mut store,
+            &job,
+            vec![new_node("join", &["local", &id]), new_node("local", &[])],
+        ) else {
+            panic!()
+        };
+        let local = claim(&mut store, "s2", "local");
+        let join = &mapping["join"];
+        assert_eq!(
+            store
+                .schedule("survey")
+                .unwrap()
+                .node(join)
+                .unwrap()
+                .remaining,
+            2
+        );
+        let mut steps = [("s1", external), ("s2", local)];
+        if !external_first {
+            steps.reverse();
         }
-        assert_eq!(claim(&mut s, "runner", "claim").binding.task_id, a);
+        for (i, (who, assignment)) in steps.into_iter().enumerate() {
+            for _ in 0..2 {
+                success(&mut store, who, "publish", &assignment, b"null");
+                let graph = store.schedule("survey").unwrap();
+                assert_eq!(graph.node(join).unwrap().remaining, 1 - i);
+                assert_eq!(graph.next_ready(), (i == 1).then_some(join.as_str()));
+            }
+        }
+        assert_eq!(claim(&mut store, "s3", "join").inputs.len(), 2);
+        assert_eq!(store.schedule("survey").unwrap().next_ready(), None);
     }
 }
 
@@ -449,7 +405,7 @@ fn a_new_requirement_protects_its_reused_leaf_but_not_an_unrelated_one() {
 fn ordered_edits_cannot_create_tombstones_or_edit_as_yet_undeclared_endpoints() {
     let mut s = Clock::default().open(":memory:");
     let a = add(&mut s, "a", b"1", &[]);
-    let before = s.project_status(admin("before"), None).unwrap();
+    let before = s.project_status(admin("before")).unwrap();
     for (ops, expected) in [
         (
             vec![new_node("x", &[]), remove("x")],
@@ -470,7 +426,7 @@ fn ordered_edits_cannot_create_tombstones_or_edit_as_yet_undeclared_endpoints() 
             apply(&mut s, &job, ops),
             MaintenanceResult::Discarded(expected)
         );
-        assert_eq!(s.project_status(admin("after"), None).unwrap(), before);
+        assert_eq!(s.project_status(admin("after")).unwrap(), before);
     }
     let job = review(&mut s);
     assert!(matches!(

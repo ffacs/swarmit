@@ -75,7 +75,7 @@ async fn bad_local_configuration_and_wrong_role_never_consume_an_attempt() {
     .await;
     assert!(!rejected.contains("test-member"));
     let view = writer
-        .call(|s| s.project_status(common::admin("read"), None))
+        .call(|s| s.project_status(common::admin("read")))
         .await
         .unwrap();
     assert_eq!(view.tasks[0].node_version, 1);
@@ -118,7 +118,8 @@ printf '%s' '{"outcome":"SUCCESS","outputs":{"count":9007199254740993}}'
     .unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
     let config = json!({"worker":{"program":"./worker","args":[root],"env":["OPTION"]},"scratch":"workspace","shared":"."});
-    let result = output(slave(root, &live, "worker", config).env("OPTION", "literal value")).await;
+    let result =
+        run_slave(slave(root, &live, "worker", config).env("OPTION", "literal value")).await;
     let logs = String::from_utf8(result.stderr).unwrap();
     assert!(result.status.success(), "{logs}");
     assert!(result.stdout.is_empty());
@@ -139,9 +140,10 @@ printf '%s' '{"outcome":"SUCCESS","outputs":{"count":9007199254740993}}'
         assert!(event["lease_id"].is_string() && event["delivery_id"].is_string());
     }
     assert_eq!(
-        events.last().unwrap()["fields"]["message"],
+        events[events.len() - 2]["fields"]["message"],
         "project complete"
     );
+    assert_eq!(events.last().unwrap()["fields"]["message"], "Slave stopped");
     let paths = fs::read_to_string(root.join("paths")).unwrap();
     let paths: Vec<_> = paths.lines().map(Path::new).collect();
     assert_eq!(paths.len(), 2);
@@ -158,7 +160,7 @@ printf '%s' '{"outcome":"SUCCESS","outputs":{"count":9007199254740993}}'
     );
     assert!(
         writer
-            .call(|s| s.project_status(common::admin("read"), None))
+            .call(|s| s.project_status(common::admin("read")))
             .await
             .unwrap()
             .project_complete
@@ -229,7 +231,7 @@ async fn shutdown_reaps_the_active_worker_and_finishes_cleanup_without_delivery(
         );
         assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
         let view = writer
-            .call(|s| s.project_status(common::admin("read"), None))
+            .call(|s| s.project_status(common::admin("read")))
             .await
             .unwrap();
         assert!(

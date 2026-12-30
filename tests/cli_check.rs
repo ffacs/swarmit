@@ -161,11 +161,12 @@ async fn malformed_nested_records_and_invalid_processes_fail_before_startup() {
         ("id", json!(" "), "nonblank"),
         ("maintenance_ms", json!(0), "maintenance_ms"),
         ("maintenance_ms", json!(u64::MAX), "maintenance_ms"),
-        ("planner", json!({"program":"./missing"}), "Planner"),
+        ("planner", json!({"program":agent}), "unknown field"),
+        ("maintainer", json!({"program":"./missing"}), "Maintainer"),
         (
-            "planner",
+            "maintainer",
             json!({"program":agent,"timeout_ms":0}),
-            "Planner",
+            "Maintainer",
         ),
         (
             "maintainer",
@@ -200,11 +201,11 @@ async fn malformed_nested_records_and_invalid_processes_fail_before_startup() {
 async fn relative_executables_are_resolved_but_never_invoked() {
     use std::os::unix::fs::PermissionsExt;
     let home = Home::new();
-    let path = home.config().join("my planner");
+    let path = home.config().join("my maintainer");
     fs::write(&path, b"#!/bin/sh\ntouch \"$1\"\n").unwrap();
     let marker = home.root().join("started");
     let mut cfg = home.settings();
-    cfg["projects"][0]["planner"] = json!({"program":"./my planner","args":[marker]});
+    cfg["projects"][0]["maintainer"] = json!({"program":"./my maintainer","args":[marker]});
     failure(&mut home.command("check", &cfg), "not executable").await;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     success(&mut home.command("check", &cfg)).await;

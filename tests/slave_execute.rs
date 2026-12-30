@@ -112,7 +112,9 @@ async fn failed_invocations_do_not_deliver_a_result_or_consume_the_lease() {
             let call = calls.next().await;
             match trial {
                 0 => call.fail(),
-                1 => call.send(AgentResult::parse(AgentRole::Planner, br#"{"tasks":[]}"#).unwrap()),
+                1 => call.send(
+                    AgentResult::parse(AgentRole::Maintainer, br#"{"operations":[]}"#).unwrap(),
+                ),
                 2 => call.send(AgentResult::Worker(WorkerResult {
                     outcome: Outcome::Failure {
                         reason: "error".into(),

@@ -1,8 +1,8 @@
 # Swarmit
 
-Swarmit is a general-purpose framework for coordinating multiple AI agents. Given a goal, agents plan the work, tackle independent tasks in parallel and pass their results to one another.
+Swarmit is a general-purpose framework for coordinating multiple AI agents. You agree on the goal with your own agent, which adds tasks and dependencies to Swarmit. Workers tackle independent tasks in parallel and pass their results to one another.
 
-**Status** — The Rust library supports versioned requirements, [plan adoption](src/store/adoption.rs), [leases](src/store/leases.rs), [JSON results and splits](src/store/delivery.rs) and [administrator retries](src/store/failures.rs). Run `cargo test` to exercise the SQLite-backed workflow, including [the survey example](tests/adoption.rs) and crash recovery. The Master service, Slave, CLI and Web UI are still in development.
+**Status** — The Rust library supports [task graphs](src/store/tasks.rs), [leases](src/store/leases.rs), [JSON results and splits](src/store/delivery.rs) and [administrator retries](src/store/failures.rs). Run `cargo test` to exercise the SQLite-backed workflow, including [task execution and crash recovery](tests/cli_master.rs). The Master service, Slave, CLI and Web UI are still in development.
 
 ## From survey responses to a research brief
 
@@ -16,26 +16,31 @@ Prepare responses ──┤                    ├──▶ Write brief
 
 Two Workers use the same prepared responses. One counts each respondent once per step, even if that person left several comments. The other selects quotes and records their source IDs. Once both finish, the writer uses their results to produce the brief.
 
-## Submit a requirement and track progress
+## Confirm the goal with your agent and track progress
 
-In the proposed [Web UI](DESIGN.md#16-web-ui), open the `survey` project, choose **New requirement** and describe the result you want.
+Discuss the outcome and constraints with your agent outside Swarmit. For the survey, you might agree on this goal.
 
 > Write a brief on signup difficulties. Count each respondent once per step and include approved quotes with their source IDs.
 
-You get a requirement ID and version without waiting for the Planner. Open the requirement to follow progress. Here's what you might see after a Worker asks for help.
+After you confirm the goal, your agent adds the tasks in dependency order. The CLI needs a project administrator's token file, specified with `SWARMIT_TOKEN_FILE` or `--token-file`. Each `swarmit task add` call returns a `task_id`. Once the agent has saved the counting and quote selection IDs as `count_id` and `pick_id`, it can add the writer with both prerequisites.
+
+```sh
+swarmit task add --project survey --json \
+  --depends-on "$count_id" --depends-on "$pick_id" \
+  --payload '"Write a short brief using the counts and approved quotes. Cite each source ID."'
+```
+
+The Master schedules these tasks directly. Use `swarmit status --project survey` to follow progress. The proposed [Web UI](DESIGN.md#16-web-ui) might show the following when a Worker asks for help.
 
 ```text
-survey / Requirements                              [New requirement]
-R1 · Version 1 · Planned                          [History] [Revise]
-
-Tasks                                  1 of 4 done
+survey / Tasks                         1 of 4 done
   prepare    Done
   count      Running
   pick       Needs help                Blocks writer
   writer     Waiting                   Needs count and pick
 ```
 
-**Planned** means the Master has accepted the plan. The brief still needs to be written. If the goal changes, **Revise** saves a [new version](DESIGN.md#requirement-versions-and-planning) and keeps earlier work available to the Planner.
+You can start a Slave before your agent adds the first task. When the project is `COMPLETE`, the Slave waits one second and polls again. The same process picks up new tasks as they arrive. Use Ctrl+C to stop it.
 
 ## How Swarmit coordinates work
 
@@ -67,7 +72,7 @@ The version ties the answer to the failure the administrator reviewed. A fresh W
 
 ## What a task looks like
 
-The Planner and Worker decide how to describe the work in [`payload`](DESIGN.md#task-envelope-and-payload), which can be any JSON value. Here's how the Master records a translation task in the graph.
+Your agent describes the work in [`payload`](DESIGN.md#task-envelope-and-payload), which can be any JSON value. Here's how the Master records a translation task in the graph.
 
 ```json
 {
@@ -122,20 +127,20 @@ When the Master [replaces the original task](DESIGN.md#24-replacing-a-claimed-ta
 
 | Component | Responsibility |
 | --- | --- |
-| Web UI | Lets project members submit and revise requirements, track tasks and see where help is needed |
+| Your agent | Confirms the goal with you and adds task nodes and dependencies using `task add` or `AddTask` |
+| Web UI | Lets project members track tasks and see where help is needed |
 | Master | Owns durable state, schedules ready tasks, enforces leases and graph rules, and stores results and attachments |
 | Slave | Claims work, transfers attachments, prepares the assigned artifacts, starts a fresh Worker and renews its lease |
-| Planner | Turns a new or revised requirement into tasks and dependencies |
 | Worker | Executes or splits a task and can ask for human help on failure |
 | Maintainer | Looks for missing, duplicate or obsolete tasks and proposes dependency changes |
 
-The three agent roles are stateless. The Master supplies each invocation with the context it needs, so a different machine can take over a retry or pick up a subtask.
+The Worker and Maintainer are stateless. The Master supplies each invocation with the context it needs, so a different machine can take over a retry or pick up a subtask.
 
 ## Design guide
 
 The proposed first release packages the Master, Slave and CLI in a single native `swarmit` binary written in [Rust](https://www.rust-lang.org/). The [technology stack](DESIGN.md#11-technology-stack) uses Tokio for asynchronous I/O, gRPC and Protobuf for communication, SQLite for durable state and an in-memory DAG for scheduling.
 
-- See how [requirement changes](DESIGN.md#requirement-versions-and-planning) affect planning and ongoing work.
+- See how [your agent adds tasks and Workers execute them](DESIGN.md#14-adding-and-executing-tasks).
 - Follow the survey example from [assignment](DESIGN.md#31-what-a-worker-receives) to [result delivery](DESIGN.md#33-delivering-execution-results).
 - See how [atomic graph mutations](DESIGN.md#25-atomic-graph-mutations) and [optimistic concurrency control](DESIGN.md#26-hybrid-optimistic-concurrency-control) handle concurrent proposals.
 - Explore the [RPC contracts](DESIGN.md#3-rpc-contracts) for project members, administrators and Slaves.

@@ -8,11 +8,11 @@ mod master;
 #[path = "common/service.rs"]
 mod support;
 
-use daemon::{Running, config, process};
+use daemon::{Running, config};
 use master::Home;
 use serde_json::{Value, json};
 use std::{fs, time::Duration};
-use swarmit::rpc::{PlanningState, SubmitRequirementRequest};
+use swarmit::rpc::{AddTaskRequest, TaskState};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -67,51 +67,46 @@ impl Browser {
 }
 
 #[tokio::test]
-async fn a_web_goal_schedules_once_and_survives_restart_across_both_listeners() {
+async fn a_web_task_is_created_once_and_survives_restart_across_both_listeners() {
     let home = Home::new();
     let mut cfg = config(&home);
-    cfg["projects"][0]["planner"] = process(
-        r#"cat >/dev/null; echo '{"tasks":[{"id":"pick","depends_on":[],"payload":"pick"}]}'"#,
-    );
     master::configure_tls(&home, &mut cfg);
     let live = Running::start(&home, &cfg).await;
     assert!(live.endpoint.starts_with("https://"));
     let mut browser = Browser::connect(&live).await;
-    let op = json!({"method":"SubmitRequirement","goal":"选取示例"});
-    let accepted = browser.call("member", "new", op.clone(), 200).await;
-    assert_eq!(accepted["result"]["state"], "PENDING_PLAN");
-    let view = live.until(|s| s.tasks.len() == 1).await;
+    let payload = r#""选取示例""#;
+    let op = json!({"method":"AddTask","depends_on":[],"payload_json":payload});
+    let accepted = browser.call("owner", "add", op.clone(), 200).await;
+    assert_eq!(accepted["result"]["status"], "PENDING");
     let grpc = live
         .rpc()
         .await
-        .submit_requirement(support::request(
-            "member",
-            SubmitRequirementRequest {
+        .add_task(support::request(
+            "owner",
+            AddTaskRequest {
                 project_id: "survey".into(),
-                request_id: "new".into(),
-                goal: "选取示例".into(),
+                request_id: "add".into(),
+                payload: Some(payload.as_bytes().to_vec()),
+                ..Default::default()
             },
         ))
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(accepted["result"]["requirement_id"], grpc.requirement_id);
-    assert_eq!(grpc.state(), PlanningState::PendingPlan);
-    let query = json!({"method":"GetProjectStatus","requirement_id":grpc.requirement_id});
+    assert_eq!(accepted["result"]["task_id"], grpc.task_id);
+    assert_eq!(grpc.status(), TaskState::Pending);
+    let query = json!({"method":"GetProjectStatus"});
     let current = browser.call("member", "poll", query.clone(), 200).await;
-    let revision = &current["result"]["requirements"][0]["current"];
-    assert_eq!(revision["state"], "PLANNED");
-    assert_eq!(revision["active_task_ids"], json!([view.tasks[0].task_id]));
+    let tasks = current["result"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["task_id"], grpc.task_id);
+    assert_eq!(tasks[0]["status"], "PENDING");
     live.shutdown().await;
 
     let live = Running::start(&home, &cfg).await;
     let mut browser = Browser::connect(&live).await;
-    assert_eq!(browser.call("member", "new", op, 200).await, accepted);
+    assert_eq!(browser.call("owner", "add", op, 200).await, accepted);
     let recovered = browser.call("member", "poll", query, 200).await;
-    assert_eq!(
-        recovered["result"]["requirements"],
-        current["result"]["requirements"]
-    );
     assert_eq!(recovered["result"]["tasks"], current["result"]["tasks"]);
     assert_eq!(live.status().await.tasks.len(), 1);
     live.shutdown().await;
@@ -131,7 +126,9 @@ async fn the_live_http_connection_rechecks_project_access_and_response_capacity(
         browser.call("owner", "poll", view.clone(), 200).await["role"],
         "admin"
     );
-    fs::write(home.config().join("access.json"), support::config("member")).unwrap();
+    let mut acl: Value = serde_json::from_slice(&support::config("member")).unwrap();
+    acl["principals"][2]["grants"][0]["role"] = json!("admin");
+    fs::write(home.config().join("access.json"), acl.to_string()).unwrap();
     live.signal(libc::SIGHUP);
     live.event("Access list reloaded").await;
     assert_eq!(
@@ -142,8 +139,12 @@ async fn the_live_http_connection_rechecks_project_access_and_response_capacity(
         browser.call("owner", "list", admin, 403).await,
         json!({"code":"PERMISSION_DENIED"})
     );
-    let op = json!({"method":"SubmitRequirement","goal":"x".repeat(2048)});
-    browser.call("owner", "new", op, 200).await;
+    let op = json!({"method":"AddTask","depends_on":[],"payload_json":"true"});
+    for i in 0..8 {
+        browser
+            .call("other", &format!("add-{i}"), op.clone(), 200)
+            .await;
+    }
     assert_eq!(
         browser.call("owner", "poll", view.clone(), 422).await,
         json!({"code":"RESPONSE_TOO_LARGE"})
@@ -208,6 +209,6 @@ async fn an_incomplete_web_body_cannot_hold_the_state_lock_indefinitely() {
         "{logs:?}"
     );
     let live = Running::start(&home, &cfg).await;
-    assert!(live.status().await.requirements.is_empty());
+    assert!(live.status().await.tasks.is_empty());
     live.shutdown().await;
 }

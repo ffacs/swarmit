@@ -34,6 +34,47 @@ pub async fn output(cmd: &mut Command) -> Output {
         .unwrap()
 }
 
+/// Wait for the Slave's first idle poll, then stop it through its normal signal handler.
+#[cfg(unix)]
+pub async fn run_slave(cmd: &mut Command) -> Output {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut logs = BufReader::new(child.stderr.take().unwrap());
+        let mut stderr = Vec::new();
+        loop {
+            let start = stderr.len();
+            let read = logs.read_until(b'\n', &mut stderr).await.unwrap();
+            assert!(
+                read > 0,
+                "Slave exited early: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            let event: serde_json::Value = serde_json::from_slice(&stderr[start..]).unwrap();
+            if event["fields"]["message"] == "project complete" {
+                break;
+            }
+        }
+        // SAFETY: this is our unreaped child process.
+        assert_eq!(
+            unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) },
+            0
+        );
+        logs.read_to_end(&mut stderr).await.unwrap();
+        let mut output = child.wait_with_output().await.unwrap();
+        output.stderr = stderr;
+        output
+    })
+    .await
+    .expect("Slave should finish its tasks and respond to SIGTERM")
+}
+
 pub async fn success(cmd: &mut Command) -> String {
     let result = output(cmd).await;
     assert!(

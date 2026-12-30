@@ -12,15 +12,6 @@ CREATE TABLE IF NOT EXISTS projects (
     graph_version INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS requirements (
-    creation_order INTEGER PRIMARY KEY,
-    project_id TEXT NOT NULL REFERENCES projects,
-    requirement_id TEXT NOT NULL,
-    submitter TEXT NOT NULL,
-    current_version INTEGER NOT NULL,
-    UNIQUE (project_id,requirement_id)
-) STRICT;
-
 CREATE TABLE IF NOT EXISTS maintenance_runs (
     project_id TEXT NOT NULL REFERENCES projects,
     invocation_id TEXT NOT NULL,
@@ -29,56 +20,6 @@ CREATE TABLE IF NOT EXISTS maintenance_runs (
     PRIMARY KEY (project_id,invocation_id)
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS active_review ON maintenance_runs(project_id) WHERE result IS NULL;
-
-CREATE TABLE IF NOT EXISTS requirement_versions (
-    project_id TEXT NOT NULL,
-    requirement_id TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    goal TEXT NOT NULL,
-    author TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    state TEXT NOT NULL DEFAULT 'PENDING_PLAN'
-        CHECK (state IN ('PENDING_PLAN','PLANNING','PLAN_FAILED','PLANNED')),
-    failures INTEGER NOT NULL DEFAULT 0,
-    conflicts INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT,
-    failure_id TEXT,
-    next_retry_at INTEGER,
-    invocation_id TEXT,
-    PRIMARY KEY (project_id,requirement_id,version),
-    FOREIGN KEY (project_id,requirement_id) REFERENCES requirements(project_id,requirement_id)
-) STRICT;
-CREATE VIEW IF NOT EXISTS current_requirements AS
-    SELECT r.creation_order,r.submitter,v.* FROM requirements r JOIN requirement_versions v
-      ON r.project_id=v.project_id AND r.requirement_id=v.requirement_id AND r.current_version=v.version;
-
-CREATE TABLE IF NOT EXISTS requirement_conflicts (
-    project_id TEXT NOT NULL REFERENCES projects,
-    versions TEXT NOT NULL CHECK(json_type(versions)='object'),
-    question TEXT NOT NULL,
-    superseded_at INTEGER,
-    PRIMARY KEY (project_id, versions, question)
-) STRICT;
-CREATE INDEX IF NOT EXISTS open_conflicts ON requirement_conflicts(project_id)
-    WHERE superseded_at IS NULL;
-
-CREATE TABLE IF NOT EXISTS planning_errors (
-    project_id TEXT NOT NULL,
-    requirement_id TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    invocation_id TEXT NOT NULL,
-    failed_at INTEGER NOT NULL,
-    message TEXT NOT NULL,
-    is_conflict INTEGER NOT NULL,
-    failures INTEGER NOT NULL,
-    conflicts INTEGER NOT NULL,
-    failure_id TEXT UNIQUE,
-    reopened_by TEXT,
-    reopened_at INTEGER,
-    PRIMARY KEY (project_id, invocation_id),
-    FOREIGN KEY (project_id,requirement_id,version)
-        REFERENCES requirement_versions(project_id,requirement_id,version)
-) STRICT;
 
 CREATE TABLE IF NOT EXISTS tasks (
     creation_order INTEGER PRIMARY KEY,
@@ -100,30 +41,6 @@ CREATE TABLE IF NOT EXISTS dependencies (
     FOREIGN KEY (project_id, depends_on) REFERENCES tasks(project_id, task_id)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS successors ON dependencies(project_id,depends_on,task_id);
-
-CREATE TABLE IF NOT EXISTS plan_tasks (
-    project_id TEXT NOT NULL,
-    requirement_id TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    task_id TEXT NOT NULL,
-    PRIMARY KEY (project_id,requirement_id,version,task_id),
-    FOREIGN KEY (project_id,requirement_id,version)
-        REFERENCES requirement_versions(project_id,requirement_id,version),
-    FOREIGN KEY (project_id,task_id) REFERENCES tasks(project_id,task_id)
-) STRICT;
-CREATE INDEX IF NOT EXISTS task_plans ON plan_tasks(project_id,task_id,requirement_id,version);
-
-CREATE TABLE IF NOT EXISTS adopted_plans (
-    project_id TEXT NOT NULL,
-    requirement_id TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    invocation_id TEXT NOT NULL,
-    adopted_at INTEGER NOT NULL,
-    mapping BLOB NOT NULL,
-    PRIMARY KEY (project_id,requirement_id,version),
-    FOREIGN KEY (project_id,requirement_id,version)
-        REFERENCES requirement_versions(project_id,requirement_id,version)
-) STRICT;
 
 CREATE TABLE IF NOT EXISTS artifacts (
     project_id TEXT NOT NULL REFERENCES projects,

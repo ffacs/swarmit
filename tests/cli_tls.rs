@@ -122,7 +122,7 @@ async fn tls_master_serves_cli_and_slave_without_plaintext_fallback() {
         json!({"worker":worker}).to_string(),
     )
     .unwrap();
-    let done = cli::output(trusted("worker").args(["slave", "--config", "worker.json"])).await;
+    let done = cli::run_slave(trusted("worker").args(["slave", "--config", "worker.json"])).await;
     assert!(
         done.status.success(),
         "{}",

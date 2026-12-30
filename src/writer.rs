@@ -109,7 +109,7 @@ impl Writer {
     /// must not cancel a transaction, since the caller may replay its ID.
     /// Only use a cancellable caller for replayable or disposable results.
     /// A scheduler must own the entire reservation through finalization of
-    /// a Planner or Maintainer job, including during graceful shutdown.
+    /// a Maintainer job, including during graceful shutdown.
     pub async fn call<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Store) -> store::Result<T> + Send + 'static,

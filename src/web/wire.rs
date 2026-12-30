@@ -4,7 +4,7 @@ use serde_json::ser::{Formatter, Serializer};
 use std::io::{self, Write};
 
 /// JSON numbers cannot represent all SQLite counters exactly in JavaScript.
-/// Use decimal strings for 64-bit integers, including versions in conflicts.
+/// Use decimal strings for 64-bit integers, including task versions.
 struct Browser;
 
 impl Formatter for Browser {
@@ -73,10 +73,9 @@ impl From<AccessError> for Error {
             AccessError::Rejected(reason) => {
                 use store::Rejection::*;
                 let status = match reason {
-                    MissingRequirement | MissingTask | MissingEdge => StatusCode::NOT_FOUND,
+                    MissingTask | MissingEdge => StatusCode::NOT_FOUND,
                     AttachmentTooLarge | SplitTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-                    BlankGoal
-                    | InvalidPayload
+                    InvalidPayload
                     | InvalidOutputs
                     | InvalidFailure
                     | InvalidGuidance
@@ -85,13 +84,11 @@ impl From<AccessError> for Error {
                     | InvalidRevision
                     | InvalidDelivery
                     | InvalidAttachment
-                    | InvalidConflict
                     | EmptySplit
                     | Cycle
                     | DuplicatePrerequisite(_)
                     | InvalidLocalId(_) => StatusCode::UNPROCESSABLE_ENTITY,
                     RequestConflict
-                    | StaleRequirement
                     | StaleFailure
                     | WrongSnapshot
                     | UnavailableAttachment

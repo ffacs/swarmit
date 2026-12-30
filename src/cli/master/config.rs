@@ -93,7 +93,6 @@ impl Tls {
 #[serde(deny_unknown_fields)]
 pub(super) struct Project {
     pub id: String,
-    pub planner: ConfigObject<Process>,
     pub maintainer: ConfigObject<Process>,
     #[serde(default = "default_period")]
     pub maintenance_ms: u64,
@@ -153,8 +152,6 @@ impl MasterFile {
                 timer_fits(project.maintenance_ms),
                 "invalid maintenance_ms for project {id}"
             );
-            daemon::resolve_program(&base, &mut project.planner.0)
-                .with_context(|| format!("invalid Planner for project {id}"))?;
             daemon::resolve_program(&base, &mut project.maintainer.0)
                 .with_context(|| format!("invalid Maintainer for project {id}"))?;
             ensure!(

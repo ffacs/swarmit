@@ -4,10 +4,6 @@ impl Rejection {
     /// Machine-readable business code shared by all transports.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::BlankGoal => "BLANK_GOAL",
-            Self::MissingRequirement => "MISSING_REQUIREMENT",
-            Self::StaleRequirement => "STALE_REQUIREMENT",
-            Self::InvalidConflict => "INVALID_CONFLICT",
             Self::RequestConflict => "REQUEST_CONFLICT",
             Self::InvalidPayload => "INVALID_PAYLOAD",
             Self::InvalidOutputs => "INVALID_OUTPUTS",

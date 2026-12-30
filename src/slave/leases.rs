@@ -68,30 +68,17 @@ impl Remote {
             Some(Poll::Wait(wait)) if wait.retry_after_ms != 0 => Ok(Claim::Wait {
                 retry_after_ms: wait.retry_after_ms,
             }),
-            Some(Poll::Blocked(blocked)) if blocked.retry_after_ms != 0 => {
-                let failed_requirements = blocked
-                    .failed_requirements
+            Some(Poll::Blocked(blocked)) if blocked.retry_after_ms != 0 => Ok(Claim::Blocked {
+                blockers: blocked
+                    .blockers
                     .into_iter()
-                    .map(planning)
-                    .collect::<Result<_>>()?;
-                Ok(Claim::Blocked {
-                    blockers: blocked
-                        .blockers
-                        .into_iter()
-                        .map(|b| store::Blocker {
-                            task_id: b.task_id,
-                            reason: b.reason,
-                        })
-                        .collect(),
-                    failed_requirements,
-                    conflicting_requirements: blocked
-                        .conflicting_requirements
-                        .into_iter()
-                        .map(|c| c.versions)
-                        .collect(),
-                    retry_after_ms: blocked.retry_after_ms,
-                })
-            }
+                    .map(|b| store::Blocker {
+                        task_id: b.task_id,
+                        reason: b.reason,
+                    })
+                    .collect(),
+                retry_after_ms: blocked.retry_after_ms,
+            }),
             Some(Poll::Complete(_)) => Ok(Claim::Complete),
             _ => Err(Error::InvalidReply("claim result or polling delay")),
         }
@@ -148,25 +135,6 @@ fn renewal(
     Ok(Renewal {
         expires_at,
         deadline: end,
-    })
-}
-
-fn planning(b: rpc::PlanningBlocker) -> Result<store::PlanningBlocker> {
-    let reason = match b.reason() {
-        rpc::PlanningBlockReason::AttemptsExhausted => {
-            store::PlanningBlockReason::AttemptsExhausted
-        }
-        rpc::PlanningBlockReason::ConsecutiveConflicts => {
-            store::PlanningBlockReason::ConsecutiveConflicts
-        }
-        rpc::PlanningBlockReason::Unspecified => {
-            return Err(Error::InvalidReply("planning blocker"));
-        }
-    };
-    Ok(store::PlanningBlocker {
-        requirement_id: b.requirement_id,
-        version: b.version,
-        reason,
     })
 }
 

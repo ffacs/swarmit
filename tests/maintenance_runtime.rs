@@ -26,7 +26,7 @@ async fn database() -> (Writer, WriterThread) {
 
 async fn status(writer: &Writer) -> ProjectStatus {
     writer
-        .call(|s| s.project_status(admin("status"), None))
+        .call(|s| s.project_status(admin("status")))
         .await
         .unwrap()
 }
@@ -48,7 +48,7 @@ fn proposal() -> AgentResult {
 }
 
 #[tokio::test]
-async fn requirements_claims_deliveries_and_idle_polls_cannot_trigger_a_review() {
+async fn additions_claims_deliveries_and_idle_polls_cannot_trigger_a_review() {
     let (writer, owner) = database().await;
     let (agent, mut calls) = agent();
     let stop = CancellationToken::new();
@@ -59,20 +59,13 @@ async fn requirements_claims_deliveries_and_idle_polls_cannot_trigger_a_review()
         Duration::from_secs(3600),
         stop.clone(),
     );
-    let id = writer
-        .call(|s| s.submit_requirement(admin("r"), "first"))
-        .await
-        .unwrap()
-        .requirement_id;
-    writer
-        .call(move |s| s.revise_requirement(admin("edit"), &id, 1, "second"))
-        .await
-        .unwrap();
     writer
         .call(|s| {
             add(s, "manual", b"0", &[]);
             let assignment = claim(s, "s", "c");
             success(s, "s", "d", &assignment, b"false");
+            add(s, "running", b"1", &[]);
+            claim(s, "other", "hold");
             Ok(())
         })
         .await

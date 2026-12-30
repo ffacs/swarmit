@@ -24,10 +24,7 @@ fn contract_has_every_operation_and_only_two_streams_with_no_caller_claims() {
         .find(|s| s.name() == "MasterService")
         .unwrap();
     let names = [
-        "SubmitRequirement",
-        "ReviseRequirement",
         "GetProjectStatus",
-        "RetryPlanning",
         "AddTask",
         "DeleteTask",
         "ListFailedTasks",
@@ -39,6 +36,22 @@ fn contract_has_every_operation_and_only_two_streams_with_no_caller_claims() {
         "DownloadAttachment",
     ];
     assert_eq!(service.method.len(), names.len());
+    for (name, removed) in [
+        ("GetProjectStatusRequest", &[3][..]),
+        ("GetProjectStatusResponse", &[6][..]),
+        ("Decision", &[1, 2][..]),
+        ("Blocked", &[2, 3][..]),
+    ] {
+        let message = file.message_type.iter().find(|m| m.name() == name).unwrap();
+        for number in removed {
+            assert!(
+                message
+                    .reserved_range
+                    .iter()
+                    .any(|r| (r.start()..r.end()).contains(number))
+            );
+        }
+    }
     for name in names {
         let method = service.method.iter().find(|m| m.name() == name).unwrap();
         assert_eq!(method.input_type(), format!(".swarmit.v1.{name}Request"));

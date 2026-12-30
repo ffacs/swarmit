@@ -6,7 +6,7 @@ use tonic::{Request, Response, Status, metadata::MetadataMap};
 
 use crate::{
     access::{AccessError, Authorized, Credential, Gateway},
-    rpc,
+    rpc, schedule,
     store::{self, Role},
 };
 
@@ -14,7 +14,6 @@ mod client;
 mod delivery;
 mod error;
 mod leases;
-mod requirements;
 mod tasks;
 mod transfer;
 mod transport;
@@ -81,5 +80,74 @@ impl Master {
         let (project, id) = identity(request.get_ref());
         let binding = self.gateway.authorize(&key, project, id, required)?;
         Ok((binding, request.into_inner()))
+    }
+
+    pub async fn get_project_status(
+        &self,
+        request: Request<rpc::GetProjectStatusRequest>,
+    ) -> Result<Response<rpc::GetProjectStatusResponse>, Status> {
+        let (auth, _) = self.request(request, Role::Member, |r| (&r.project_id, &r.request_id))?;
+        let status = auth.execute(|s, c| s.project_status(c)).await?;
+        let reply = status.into();
+        // Recheck access after converting a potentially large task graph.
+        auth.check()?;
+        Ok(Response::new(reply))
+    }
+}
+
+impl From<schedule::Status> for rpc::TaskState {
+    fn from(state: schedule::Status) -> Self {
+        match state {
+            schedule::Status::Pending => Self::Pending,
+            schedule::Status::Running => Self::Running,
+            schedule::Status::Done => Self::Done,
+            schedule::Status::Failed => Self::Failed,
+            schedule::Status::Replaced => Self::Replaced,
+            schedule::Status::Deleted => Self::Deleted,
+        }
+    }
+}
+
+impl From<store::Decision> for rpc::Decision {
+    fn from(decision: store::Decision) -> Self {
+        let store::Decision::Task {
+            task_id,
+            needs_answer,
+        } = decision;
+        Self {
+            kind: Some(rpc::decision::Kind::Task(rpc::TaskDecision {
+                task_id,
+                needs_answer,
+            })),
+        }
+    }
+}
+
+impl From<store::ProjectStatus> for rpc::GetProjectStatusResponse {
+    fn from(status: store::ProjectStatus) -> Self {
+        Self {
+            project_id: status.project_id,
+            observed_at: status.observed_at,
+            graph_version: status.graph_version,
+            project_complete: status.project_complete,
+            pending_decisions: status
+                .pending_decisions
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            tasks: status
+                .tasks
+                .into_iter()
+                .map(|t| rpc::TaskStatus {
+                    task_id: t.task_id,
+                    node_version: t.node_version,
+                    status: rpc::TaskState::from(t.status).into(),
+                    depends_on: t.depends_on,
+                    unfinished: t.unfinished,
+                    replacements: t.replacements,
+                    needs_answer: t.needs_answer,
+                })
+                .collect(),
+        }
     }
 }

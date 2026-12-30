@@ -1,4 +1,4 @@
-//! Drive one enrolled Slave until this work cycle is COMPLETE.
+//! Keep one enrolled Slave polling for new work until shutdown.
 use std::time::Duration;
 
 use tokio::time::{self, Instant};
@@ -15,6 +15,7 @@ impl<A: Agent> Runner<A> {
     /// clean Worker shutdown. An unresolved delivery retains its request.
     pub async fn run(self, shutdown: &CancellationToken) -> Result<()> {
         let project_id = self.remote.project();
+        let mut complete = false;
         let mut blocked = None;
         let mut stopped = None;
         let mut rejected = None;
@@ -29,10 +30,16 @@ impl<A: Agent> Runner<A> {
                 }
                 result => result?,
             };
+            let was_complete = complete;
+            complete = matches!(claim, Claim::Complete);
             let lease = match claim {
                 Claim::Complete => {
-                    tracing::info!(project_id, "project complete");
-                    return Ok(());
+                    if !was_complete {
+                        tracing::info!(project_id, "project complete");
+                    }
+                    blocked = None;
+                    pause(shutdown, Duration::from_secs(1)).await?;
+                    continue;
                 }
                 Claim::Wait { retry_after_ms } => {
                     blocked = None;
@@ -41,21 +48,16 @@ impl<A: Agent> Runner<A> {
                 }
                 Claim::Blocked {
                     blockers,
-                    failed_requirements,
-                    conflicting_requirements,
                     retry_after_ms,
                 } => {
-                    let current = (blockers, failed_requirements, conflicting_requirements);
                     // A change to the polling interval alone isn't a new blocker.
-                    if blocked.as_ref() != Some(&current) {
+                    if blocked.as_ref() != Some(&blockers) {
                         tracing::warn!(
                             project_id,
-                            tasks = ?current.0,
-                            planning = ?current.1,
-                            conflicts = ?current.2,
+                            tasks = ?blockers,
                             "project blocked"
                         );
-                        blocked = Some(current);
+                        blocked = Some(blockers);
                     }
                     pause(shutdown, Duration::from_millis(retry_after_ms.into())).await?;
                     continue;

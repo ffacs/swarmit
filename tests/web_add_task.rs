@@ -72,7 +72,7 @@ async fn manual_tasks_keep_exact_editor_bytes_and_replay_across_transports() {
     let tasks = view["result"]["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), values.len());
     assert!(tasks.iter().all(|t| t["status"] == "DONE"));
-    assert_eq!(view["result"]["requirements"], json!([]));
+    assert!(view["result"].get("requirements").is_none());
     assert_eq!(view["result"]["project_complete"], true);
     thread.shutdown().await.unwrap();
 }

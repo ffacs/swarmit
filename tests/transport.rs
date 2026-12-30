@@ -11,101 +11,187 @@ use support::*;
 use swarmit::{
     rpc::{claim_task_response::Result as Poll, *},
     service::rejection,
-    store::Store,
+    store::{self, Store},
 };
-use tonic::Code;
+use tonic::{Code, Request, Status};
 
 fn project() -> String {
     "survey".into()
 }
 
-#[tokio::test]
-async fn requirement_history_authentication_and_refusal_metadata_cross_http2() {
-    let (server, authority, _, thread) = setup(|| Store::open(":memory:")).await;
-    let mut live = Running::start(server).await;
-    let client = &mut live.client;
-    let body = SubmitRequirementRequest {
+fn read() -> GetProjectStatusRequest {
+    GetProjectStatusRequest {
         project_id: project(),
-        request_id: "new".into(),
-        goal: "Translate".into(),
-    };
+        request_id: "view".into(),
+    }
+}
+
+#[tokio::test]
+async fn metadata_selects_current_identity_and_prevents_cross_project_and_slave_access() {
+    let (server, _, _, owner) = setup(|| Store::open(":memory:")).await;
+    let missing = server
+        .get_project_status(Request::new(read()))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), Code::Unauthenticated);
+    assert!(rejection(&missing).is_none());
+    let mut duplicate = request("owner", read());
+    duplicate
+        .metadata_mut()
+        .append("authorization", "Bearer test-member".parse().unwrap());
     assert_eq!(
-        client
-            .submit_requirement(body.clone())
+        server
+            .get_project_status(duplicate)
             .await
             .unwrap_err()
             .code(),
         Code::Unauthenticated
     );
-    let accepted = client
-        .submit_requirement(request("member", body.clone()))
+    for project in ["library", "absent"] {
+        let mut call = read();
+        call.project_id = project.into();
+        let status = server
+            .get_project_status(request("member", call))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert!(rejection(&status).is_none());
+    }
+    assert_eq!(
+        server
+            .get_project_status(request("worker", read()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        server
+            .get_project_status(request(
+                "member",
+                GetProjectStatusRequest {
+                    request_id: String::new(),
+                    ..read()
+                }
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    owner.shutdown().await.unwrap();
+    let unavailable = server
+        .get_project_status(request("owner", read()))
         .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(accepted.state(), PlanningState::PendingPlan);
-    let id = accepted.requirement_id.clone();
-    let edit = ReviseRequirementRequest {
+        .unwrap_err();
+    assert_eq!(unavailable.code(), Code::Unavailable);
+    assert!(rejection(&unavailable).is_none());
+    assert!(!unavailable.message().contains("writer"));
+}
+
+#[tokio::test]
+async fn live_status_authentication_and_replay_metadata_cross_http2() {
+    let (server, authority, _, thread) = setup(|| Store::open(":memory:")).await;
+    let mut live = Running::start(server).await;
+    let client = &mut live.client;
+    assert_eq!(
+        client.get_project_status(read()).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    let create = |key: &str, payload: &[u8]| AddTaskRequest {
         project_id: project(),
-        request_id: "edit".into(),
-        requirement_id: id.clone(),
-        expected_requirement_version: 1,
-        goal: "Translate into French".into(),
+        request_id: key.into(),
+        payload: Some(payload.to_vec()),
+        ..Default::default()
     };
-    let revised = client
-        .revise_requirement(request("member", edit.clone()))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(revised.requirement_version, 2);
-    let stale = client
-        .revise_requirement(request(
-            "member",
-            ReviseRequirementRequest {
-                request_id: "another".into(),
-                ..edit
+    for (payload, code, reason) in [
+        (&b"{"[..], Code::InvalidArgument, "INVALID_PAYLOAD"),
+        (&b"true"[..], Code::AlreadyExists, "REQUEST_CONFLICT"),
+    ] {
+        let error = client
+            .add_task(request("owner", create("bad", payload)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code);
+        assert_eq!(rejection(&error).unwrap().code, reason);
+    }
+    let missing = client
+        .delete_task(request(
+            "owner",
+            DeleteTaskRequest {
+                project_id: project(),
+                request_id: "missing".into(),
+                task_id: "unknown".into(),
+                expected_node_version: None,
             },
         ))
         .await
         .unwrap_err();
-    assert_eq!(rejection(&stale).unwrap().code, "STALE_REQUIREMENT");
-    let status = client
-        .get_project_status(request(
-            "member",
-            GetProjectStatusRequest {
-                project_id: project(),
-                request_id: "read".into(),
-                requirement_id: Some(id.clone()),
-            },
-        ))
+    assert_eq!(missing.code(), Code::NotFound);
+    assert_eq!(rejection(&missing).unwrap().code, "MISSING_TASK");
+    let body = create("task", b"null");
+    let saved = client
+        .add_task(request("owner", body.clone()))
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(status.requirements[0].current.as_ref().unwrap().version, 2);
-    assert_eq!(status.requirements[0].history[0].goal, "Translate");
-    let retry = RetryPlanningRequest {
+    assert_eq!(saved.status(), TaskState::Pending);
+    let first = client
+        .get_project_status(request("member", read()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first.tasks.len(), 1);
+    assert_eq!(first.tasks[0].task_id, saved.task_id);
+    assert!(!first.project_complete);
+    let retry = RetryTaskRequest {
         project_id: project(),
         request_id: "retry".into(),
-        requirement_id: id,
-        expected_requirement_version: 2,
-        failure_id: "stale".into(),
+        task_id: saved.task_id.clone(),
+        expected_node_version: first.tasks[0].node_version,
+        guidance: None,
     };
     assert_eq!(
         client
-            .retry_planning(request("member", retry.clone()))
+            .retry_task(request("member", retry.clone()))
             .await
             .unwrap_err()
             .code(),
         Code::PermissionDenied
     );
     let refused = client
-        .retry_planning(request("owner", retry))
+        .retry_task(request("owner", retry))
         .await
         .unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition);
     assert_eq!(rejection(&refused).unwrap().code, "STALE_FAILURE");
+    let task = claim(client, "worker", "take").await;
+    let mut result = delivery(&task, "done", Outcome::Success);
+    result.snapshot_id = Some(task.snapshot_id);
+    result.outputs = Some(b"true".to_vec());
+    client
+        .deliver_task(request("worker", result))
+        .await
+        .unwrap();
+    let replay = client
+        .add_task(request("owner", body.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(replay, saved);
+    let fresh = client
+        .get_project_status(request("member", read()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fresh.graph_version, first.graph_version);
+    assert_eq!(fresh.tasks.len(), 1);
+    assert_eq!(fresh.tasks[0].status(), TaskState::Done);
+    assert!(fresh.project_complete);
     authority.replace(br#"{"principals":[]}"#).unwrap();
     assert_eq!(
         client
-            .submit_requirement(request("member", body))
+            .add_task(request("owner", body))
             .await
             .unwrap_err()
             .code(),
@@ -113,6 +199,89 @@ async fn requirement_history_authentication_and_refusal_metadata_cross_http2() {
     );
     live.close().await;
     thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn status_preserves_split_history_waiting_inputs_and_visible_blockers() {
+    use common::{add, claim, slave};
+    use store::{NewTask, Outcome, ProposedTask};
+    let (server, _, writer, owner) = setup(|| Store::open(":memory:")).await;
+    let (parent, child, waiter) = writer
+        .call(|s| {
+            let task = |id: &str| ProposedTask {
+                id: id.into(),
+                task: NewTask {
+                    payload: b"null".to_vec(),
+                    depends_on: vec![],
+                    scope: vec![],
+                },
+            };
+            add(s, "parent", b"null", &[]);
+            let original = claim(s, "worker", "first");
+            let parent = original.binding.task_id.clone();
+            let waiter = add(s, "next", b"true", &[&parent]);
+            let receipt = s.deliver_task(
+                slave("worker", "split"),
+                &original.binding,
+                &Outcome::Split {
+                    tasks: vec![task("child")],
+                },
+            )?;
+            let child = receipt.replacements["child"].clone();
+            let split = claim(s, "worker", "second");
+            s.deliver_task(
+                slave("worker", "help"),
+                &split.binding,
+                &Outcome::Failure {
+                    reason: "private reason".into(),
+                    help_request: Some("private question".into()),
+                },
+            )?;
+            Ok((parent, child, waiter))
+        })
+        .await
+        .unwrap();
+    let status = server
+        .get_project_status(request("member", read()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!status.project_complete);
+    let task = |key: &str| status.tasks.iter().find(|t| t.task_id == key).unwrap();
+    assert_eq!(task(&parent).status(), TaskState::Replaced);
+    assert_eq!(task(&parent).replacements["child"], child);
+    assert_eq!(task(&waiter).unfinished, [child.as_str()]);
+    assert!(task(&child).needs_answer);
+    assert_eq!(
+        status.pending_decisions,
+        [Decision {
+            kind: Some(decision::Kind::Task(TaskDecision {
+                task_id: child,
+                needs_answer: true,
+            })),
+        }]
+    );
+    assert!(!format!("{status:?}").contains("private "));
+    owner.shutdown().await.unwrap();
+}
+
+#[test]
+fn large_deletion_refusals_fit_the_body_and_keep_the_status_trailers_bounded() {
+    use swarmit::access::AccessError;
+    let ids: Vec<_> = (0..10000).map(|i| format!("task-{i}")).collect();
+    let reason = || store::Rejection::HasDependents(ids.clone());
+    let body = Rejection::from(reason());
+    assert_eq!(body.related_task_ids, ids);
+    let status = Status::from(AccessError::Rejected(reason()));
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_eq!(rejection(&status).unwrap().code, "HAS_DEPENDENTS");
+    let response = status.into_http::<()>();
+    let total: usize = response
+        .headers()
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len())
+        .sum();
+    assert!(total < 1024);
 }
 
 async fn claim(client: &mut Client, who: &str, key: &str) -> Assignment {

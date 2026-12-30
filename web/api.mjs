@@ -31,13 +31,7 @@ function validResult(method, result) {
   const version = value => id(value) && /^[1-9][0-9]*$/.test(value);
   switch (method) {
     case "GetProjectStatus":
-      return Array.isArray(result.requirements) && Array.isArray(result.tasks) &&
-        Array.isArray(result.pending_decisions);
-    case "SubmitRequirement":
-    case "ReviseRequirement":
-    case "RetryPlanning":
-      return id(result.requirement_id) && version(result.requirement_version) &&
-        result.state === "PENDING_PLAN";
+      return Array.isArray(result.tasks) && Array.isArray(result.pending_decisions);
     case "ListFailedTasks":
       return Array.isArray(result.tasks);
     case "RetryTask":
@@ -137,7 +131,7 @@ export class ProjectApi {
       if (response.status === 401 || response.status === 403) {
         // An admin may have lost the privilege to perform one action
         // while still being allowed to see the public project state.
-        if (response.status === 401 || statusRead || method === "SubmitRequirement") this.close();
+        if (response.status === 401 || statusRead) this.close();
         else request.abort();
         throw failure(response.status);
       }

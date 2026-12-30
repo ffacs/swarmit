@@ -2,7 +2,6 @@
 //! A driver holds its agent and finalizes the ticket before shutting down.
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -11,9 +10,7 @@ use crate::{
 };
 
 mod maintenance;
-mod planner;
 pub use maintenance::start_maintainer;
-pub use planner::start_planner;
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -21,8 +18,6 @@ pub enum RuntimeError {
     InvalidPeriod,
     #[error(transparent)]
     Writer(#[from] WriterError),
-    #[error("project background task failed: {0}")]
-    Task(#[from] JoinError),
 }
 
 type Result<T> = std::result::Result<T, RuntimeError>;

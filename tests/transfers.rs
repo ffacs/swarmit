@@ -357,7 +357,7 @@ fn new_bindings_and_consumer_leases_wait_for_file_recovery_but_delivery_replays_
         Some(id.as_str())
     );
     assert_eq!(
-        s.project_status(admin("verify"), None).unwrap().tasks[1].node_version,
+        s.project_status(admin("verify")).unwrap().tasks[1].node_version,
         1
     );
     s.enable_attachments(dir.path().join("files"), 1024)

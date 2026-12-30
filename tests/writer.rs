@@ -39,7 +39,7 @@ async fn recovery_and_writes_do_not_occupy_the_tokio_thread() {
             .await
     });
     assert_eq!(running.await.unwrap(), owner);
-    let mut second = Box::pin(writer.call(|s| s.project_status(admin("after"), None)));
+    let mut second = Box::pin(writer.call(|s| s.project_status(admin("after"))));
     assert!(
         tokio::time::timeout(Duration::from_millis(10), &mut second)
             .await
@@ -107,7 +107,7 @@ async fn a_lost_reply_does_not_cancel_an_accepted_write_or_reapply_it_on_restart
             .call(move |s| {
                 started.send(()).unwrap();
                 gate.recv_timeout(LIMIT).unwrap();
-                s.submit_requirement(admin("goal"), "one goal")
+                Ok(add(s, "create", b"true", &[]))
             })
             .await
     });
@@ -122,18 +122,13 @@ async fn a_lost_reply_does_not_cancel_an_accepted_write_or_reapply_it_on_restart
         Err(WriterError::Stopped)
     ));
     let mut restored = Store::open(file).unwrap();
-    let before = restored.project_status(admin("state"), None).unwrap();
-    assert_eq!(before.requirements.len(), 1);
-    let replay = restored
-        .submit_requirement(admin("goal"), "one goal")
-        .unwrap();
-    assert_eq!(replay.requirement_id, before.requirements[0].requirement_id);
+    let before = restored.project_status(admin("state")).unwrap();
+    assert_eq!(before.tasks.len(), 1);
+    let replay = add(&mut restored, "create", b"true", &[]);
+    assert_eq!(replay, before.tasks[0].task_id);
     assert_eq!(
-        restored
-            .project_status(admin("after"), None)
-            .unwrap()
-            .requirements,
-        before.requirements
+        restored.project_status(admin("after")).unwrap().tasks,
+        before.tasks
     );
 }
 
@@ -146,12 +141,21 @@ async fn startup_and_operation_errors_are_propagated_and_a_panicked_writer_stops
     let (writer, guard) = Writer::start(|| Store::open(":memory:")).await.unwrap();
     assert!(matches!(
         writer
-            .call(|s| s.submit_requirement(admin("bad"), ""))
+            .call(|s| s.add_task(
+                admin("bad"),
+                &NewTask {
+                    payload: vec![],
+                    scope: vec![],
+                    depends_on: vec![]
+                }
+            ))
             .await,
-        Err(WriterError::Store(Error::Rejected(Rejection::BlankGoal)))
+        Err(WriterError::Store(Error::Rejected(
+            Rejection::InvalidPayload
+        )))
     ));
     writer
-        .call(|s| s.submit_requirement(admin("ok"), "Valid"))
+        .call(|s| Ok(add(s, "ok", b"null", &[])))
         .await
         .unwrap();
     assert!(matches!(
@@ -178,7 +182,7 @@ async fn queued_operations_drain_before_shutdown_even_with_open_senders() {
             .await
     });
     running.await.unwrap();
-    let mut queued = Box::pin(writer.call(|s| s.submit_requirement(admin("queued"), "Queued")));
+    let mut queued = Box::pin(writer.call(|s| Ok(add(s, "queued", b"true", &[]))));
     assert!(
         tokio::time::timeout(Duration::from_millis(10), &mut queued)
             .await
@@ -196,7 +200,7 @@ async fn queued_operations_drain_before_shutdown_even_with_open_senders() {
     ));
     release.send(()).unwrap();
     first.await.unwrap().unwrap();
-    assert_eq!(queued.await.unwrap().requirement_version, 1);
+    assert!(!queued.await.unwrap().is_empty());
     tokio::time::timeout(LIMIT, shutting_down)
         .await
         .unwrap()

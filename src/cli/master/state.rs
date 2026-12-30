@@ -1,5 +1,5 @@
 //! Acquire ownership before any SQLite recovery. A second instance must
-//! not reset an in-flight planning ticket or reclaim leases on startup.
+//! not interrupt a maintenance review or reclaim leases on startup.
 use std::{
     fs::{self, File, TryLockError},
     path::{Path, PathBuf},

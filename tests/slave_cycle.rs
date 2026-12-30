@@ -202,6 +202,18 @@ impl Observations {
     }
 }
 
+async fn cancel_idle(
+    stop: CancellationToken,
+    job: tokio::task::JoinHandle<swarmit::slave::Result<()>>,
+) {
+    stop.cancel();
+    let result = time::timeout(Duration::from_millis(500), job)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+}
+
 async fn observe(master: Master, mode: Mode) -> (grpc::Running, Observations) {
     observe_with_expiry(master, mode, None).await
 }
@@ -236,6 +248,50 @@ async fn observe_with_expiry(
 }
 
 #[tokio::test]
+async fn an_empty_project_accepts_successive_batches_without_restarting_the_slave() {
+    let (master, _, writer, thread) = support::setup(|| Store::open(":memory:")).await;
+    let (live, mut claims) = observe(master, Mode::LongWait).await;
+    let scratch = tempfile::tempdir().unwrap();
+    let (agent, mut calls) = agent::agent();
+    let runner = Runner::new(
+        slave::remote(&live, "worker").await,
+        agent,
+        scratch.path(),
+        None,
+    );
+    let stop = CancellationToken::new();
+    let signal = stop.clone();
+    let job = tokio::spawn(async move { runner.run(&signal).await });
+
+    for name in ["first", "second"] {
+        let idle = claims.next().await;
+        assert!(matches!(idle.outcome, Outcome::Complete(_)));
+        assert!(calls.none());
+        let id = writer
+            .call(move |s| Ok(common::add(s, name, b"null", &[])))
+            .await
+            .unwrap();
+        let assigned = claims.next().await;
+        assert_ne!(assigned.key, idle.key);
+        assert!(assigned.at - idle.at >= Duration::from_secs(1));
+        let Outcome::Assigned(task) = assigned.outcome else {
+            panic!("expected the newly added task")
+        };
+        assert_eq!(task.task_id, id);
+        calls
+            .next()
+            .await
+            .send(reply(br#"{"outcome":"SUCCESS","outputs":null}"#));
+    }
+    assert!(matches!(claims.next().await.outcome, Outcome::Complete(_)));
+    time::sleep(Duration::from_millis(15)).await;
+    cancel_idle(stop, job).await;
+    assert!(calls.none());
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn wait_replays_one_claim_then_blocked_polls_resume_with_admin_guidance() {
     let (master, _, writer, thread) = support::setup(|| {
         let mut s = Store::open(":memory:")?;
@@ -257,7 +313,9 @@ async fn wait_replays_one_claim_then_blocked_polls_resume_with_admin_guidance() 
         scratch.path(),
         None,
     );
-    let job = tokio::spawn(async move { runner.run(&CancellationToken::new()).await });
+    let stop = CancellationToken::new();
+    let signal = stop.clone();
+    let job = tokio::spawn(async move { runner.run(&signal).await });
     let wait = claims.next().await;
     assert!(matches!(wait.outcome, Outcome::Wait(_)));
     writer
@@ -311,21 +369,18 @@ async fn wait_replays_one_claim_then_blocked_polls_resume_with_admin_guidance() 
         .await
         .unwrap();
     let second = calls.next().await;
+    let mut resumed = claims.next().await;
+    while matches!(resumed.outcome, Outcome::Blocked(_)) {
+        resumed = claims.next().await;
+    }
+    assert!(matches!(resumed.outcome, Outcome::Assigned(_)));
     let ctx: serde_json::Value = serde_json::from_str(&second.request.context).unwrap();
     assert_eq!(ctx["guidance"], "Use r42");
     assert_eq!(ctx["last_failure"]["help_request"], "Approved IDs?");
     assert_eq!(ctx["task_id"], task.task_id);
     second.send(reply(br#"{"outcome":"SUCCESS","outputs":null}"#));
-    time::timeout(Duration::from_secs(4), job)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let mut tail = Vec::new();
-    while let Ok(seen) = claims.0.try_recv() {
-        tail.push(seen)
-    }
-    assert!(matches!(tail.last().unwrap().outcome, Outcome::Complete(_)));
+    assert!(matches!(claims.next().await.outcome, Outcome::Complete(_)));
+    cancel_idle(stop, job).await;
     assert!(calls.none());
     live.close().await;
     thread.shutdown().await.unwrap();
@@ -352,7 +407,9 @@ async fn an_abandoned_lease_returned_after_reconnect_cannot_restart_the_worker()
         scratch.path(),
         None,
     );
-    let job = tokio::spawn(async move { runner.run(&CancellationToken::new()).await });
+    let stop = CancellationToken::new();
+    let signal = stop.clone();
+    let job = tokio::spawn(async move { runner.run(&signal).await });
     let Outcome::Assigned(first) = claims.next().await.outcome else {
         panic!()
     };
@@ -375,11 +432,8 @@ async fn an_abandoned_lease_returned_after_reconnect_cannot_restart_the_worker()
     let ctx: serde_json::Value = serde_json::from_str(&actual.request.context).unwrap();
     assert!(ctx["last_failure"]["reason"].is_string());
     actual.send(reply(br#"{"outcome":"SUCCESS","outputs":null}"#));
-    time::timeout(Duration::from_secs(4), job)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    assert!(matches!(claims.next().await.outcome, Outcome::Complete(_)));
+    cancel_idle(stop, job).await;
     assert!(calls.none());
     live.close().await;
     thread.shutdown().await.unwrap();
@@ -493,11 +547,8 @@ async fn delayed_rejection(mode: Mode, expire: Expiry) {
         expire == Expiry::Never
     );
     next.send(reply(br#"{"outcome":"SUCCESS","outputs":true}"#));
-    time::timeout(Duration::from_secs(4), job)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    assert!(matches!(claims.next().await.outcome, Outcome::Complete(_)));
+    cancel_idle(stop, job).await;
     assert!(calls.none());
     live.close().await;
     thread.shutdown().await.unwrap();
@@ -526,12 +577,7 @@ async fn cancellation_interrupts_an_idle_poll_without_starting_a_worker() {
     let job = tokio::spawn(async move { runner.run(&signal).await });
     assert!(matches!(claims.next().await.outcome, Outcome::Wait(_)));
     time::sleep(Duration::from_millis(15)).await;
-    stop.cancel();
-    let result = time::timeout(Duration::from_millis(500), job)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(result, Err(Error::Cancelled)));
+    cancel_idle(stop, job).await;
     assert!(calls.none());
     live.close().await;
     thread.shutdown().await.unwrap();

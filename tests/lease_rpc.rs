@@ -335,6 +335,24 @@ async fn fresh_polls_reflect_intervention_while_idle_replays_keep_their_original
             reason: "consent".into()
         }]
     );
+    let live = grpc::Running::start(server.clone()).await;
+    let remote = slave_client::remote(&live, "next").await;
+    let store::Claim::Blocked {
+        blockers,
+        retry_after_ms,
+    } = remote.claim("blocked").await.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(retry_after_ms, info.retry_after_ms);
+    assert_eq!(
+        blockers,
+        [store::Blocker {
+            task_id: failed.task_id.clone(),
+            reason: "consent".into(),
+        }]
+    );
+    live.close().await;
     writer
         .call(move |s| {
             s.retry_task(
@@ -361,91 +379,6 @@ async fn fresh_polls_reflect_intervention_while_idle_replays_keep_their_original
         a.last_failure.unwrap().help_request.as_deref(),
         Some("which?")
     );
-    thread.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn blocked_names_conflicting_versions_and_planning_budget_without_admin_details() {
-    let time = Clock::default();
-    let clock = time.clone();
-    let (server, _, writer, thread) = setup(move || Ok(clock.open(":memory:"))).await;
-    let (ids, failure) = writer
-        .call(|s| {
-            let mut ids = std::collections::BTreeMap::new();
-            for goal in ["omit quotes", "add quotes"] {
-                let id = s.submit_requirement(admin(goal), goal)?.requirement_id;
-                let job = s.start_planning("survey")?.unwrap();
-                s.adopt_plan(&job, &store::Plan::default())?;
-                ids.insert(id, 1);
-            }
-            let run = s.start_maintenance("survey")?.unwrap();
-            s.finish_maintenance(
-                &run,
-                Some(&store::MaintenanceProposal {
-                    conflicts: vec![store::ConflictReport {
-                        requirement_ids: ids.keys().cloned().collect(),
-                        question: "private decision".into(),
-                    }],
-                    ..Default::default()
-                }),
-            )?;
-            let failure = s.submit_requirement(admin("fail"), "fail")?.requirement_id;
-            Ok((ids, failure))
-        })
-        .await
-        .unwrap();
-    assert!(matches!(
-        claim_rpc(&server, "next", "planning").await,
-        Poll::Wait(_)
-    ));
-    for now in [0, 1000, 3000] {
-        time.set(now);
-        writer
-            .call(|s| {
-                let job = s.start_planning("survey")?.unwrap();
-                s.planning_failed(&job, store::PlanFailure::Execution("private detail".into()))
-            })
-            .await
-            .unwrap();
-    }
-    let Poll::Blocked(info) = claim_rpc(&server, "next", "after").await else {
-        panic!()
-    };
-    let live = grpc::Running::start(server).await;
-    let remote = slave_client::remote(&live, "next").await;
-    let store::Claim::Blocked {
-        blockers,
-        failed_requirements,
-        conflicting_requirements,
-        ..
-    } = remote.claim("after").await.unwrap()
-    else {
-        panic!()
-    };
-    assert!(blockers.is_empty());
-    assert_eq!(
-        failed_requirements,
-        [store::PlanningBlocker {
-            requirement_id: failure.clone(),
-            version: 1,
-            reason: store::PlanningBlockReason::AttemptsExhausted,
-        }]
-    );
-    assert_eq!(conflicting_requirements, std::slice::from_ref(&ids));
-    live.close().await;
-    assert_eq!(
-        info.failed_requirements,
-        [PlanningBlocker {
-            requirement_id: failure,
-            version: 1,
-            reason: PlanningBlockReason::AttemptsExhausted.into()
-        }]
-    );
-    assert_eq!(
-        info.conflicting_requirements,
-        [ConflictVersions { versions: ids }]
-    );
-    assert!(info.blockers.is_empty());
     thread.shutdown().await.unwrap();
 }
 

@@ -20,8 +20,6 @@ impl MaintenanceJob {
 pub struct MaintenanceInput {
     pub project_id: String,
     pub graph: GraphView,
-    pub requirements: Vec<RequirementStatus>,
-    pub pending_conflicts: Vec<Conflict>,
     pub task_history: Vec<TaskStatus>,
     pub executions: Vec<Execution>,
 }
@@ -47,10 +45,6 @@ pub struct MaintenanceProposal {
     /// Additional tasks behind a decision, including those being kept.
     #[serde(default)]
     pub relied_on: Vec<String>,
-    #[serde(default)]
-    pub requirements: Vec<String>,
-    #[serde(default)]
-    pub conflicts: Vec<ConflictReport>,
     #[serde(default)]
     pub artifacts: Vec<String>,
 }
@@ -101,8 +95,6 @@ impl Store {
         {
             return Ok(None);
         }
-        let (requirements, task_history) =
-            status::records(&tx, project, true, status::History::All)?;
         let mut attempts = tx.prepare(
             "SELECT a.task_id,a.node_version,a.attempt_no,a.outcome,a.reason,a.help_request,
                     a.ended_at,d.delivery_id,s.snapshot_id,i.snapshot_id
@@ -131,9 +123,7 @@ impl Store {
         let input = MaintenanceInput {
             project_id: project.into(),
             graph: GraphView::capture(&tx, project)?,
-            requirements,
-            pending_conflicts: conflicts::pending(&tx, project)?,
-            task_history,
+            task_history: status::tasks(&tx, project)?,
             executions,
         };
         tx.commit()?;
@@ -223,35 +213,8 @@ fn preconditions(
     if version != input.graph.graph_version {
         return Err(Rejection::StaleGraph.into());
     }
-    let reviewed: HashMap<_, _> = input
-        .requirements
-        .iter()
-        .map(|r| (&r.requirement_id, &r.current))
-        .collect();
-    // A reuse-only plan commits new links without changing any graph, node
-    // or requirement counter. Links and PLANNED commit together and are
-    // immutable thereafter. Check the mutable planning fields as well.
-    let mut lookup = db.prepare_cached(
-        "SELECT version,state,next_retry_at,last_error,failure_id
-         FROM current_requirements WHERE project_id=?1 AND requirement_id=?2",
-    )?;
-    let conflict_ids = proposal.conflicts.iter().flat_map(|c| &c.requirement_ids);
-    for id in proposal.requirements.iter().chain(conflict_ids) {
-        let expected = reviewed.get(id).ok_or(Rejection::MissingRequirement)?;
-        let matches = lookup.query_row([project, id], |r| {
-            Ok(r.get::<_, u64>(0)? == expected.version
-                && r.get::<_, PlanningState>(1)? == expected.state
-                && r.get::<_, Option<i64>>(2)? == expected.next_retry_at
-                && r.get::<_, Option<String>>(3)? == expected.last_error
-                && r.get::<_, Option<String>>(4)? == expected.failure_id)
-        })?;
-        if !matches {
-            return Err(Rejection::StaleRequirement.into());
-        }
-    }
     let mut local = BTreeSet::new();
     let mut references = BTreeSet::new();
-    let mut deletions = BTreeSet::new();
     let mut artifacts: BTreeSet<&str> = proposal.artifacts.iter().map(String::as_str).collect();
     for op in &proposal.operations {
         match op {
@@ -269,7 +232,6 @@ fn preconditions(
                     return Err(Rejection::MissingTask.into());
                 }
                 references.insert(task_id.as_str());
-                deletions.insert(task_id.as_str());
             }
             Operation::AddEdge {
                 task_id,
@@ -300,34 +262,7 @@ fn preconditions(
     }
     references.retain(|id| !local.contains(id));
     references.extend(proposal.relied_on.iter().map(String::as_str));
-    input.graph.check(db, project, &references, &artifacts)?;
-    if !deletions.is_empty() {
-        // Newly submitted goals cannot be named in the review. Reuse can
-        // still turn a seemingly obsolete leaf into a new plan's only task.
-        let planned: BTreeSet<_> = input
-            .requirements
-            .iter()
-            .flat_map(|r| {
-                r.history
-                    .iter()
-                    .filter(|v| v.state == PlanningState::Planned)
-                    .map(|v| (r.requirement_id.as_str(), v.version))
-            })
-            .collect();
-        let mut links = db.prepare_cached(
-            "SELECT requirement_id,version FROM plan_tasks WHERE project_id=?1 AND task_id=?2",
-        )?;
-        for id in deletions {
-            let mut rows = links.query([project, id])?;
-            while let Some(row) = rows.next()? {
-                let requirement: String = row.get(0)?;
-                if !planned.contains(&(requirement.as_str(), row.get(1)?)) {
-                    return Err(Rejection::StaleRequirement.into());
-                }
-            }
-        }
-    }
-    Ok(())
+    input.graph.check(db, project, &references, &artifacts)
 }
 
 fn stage(
@@ -337,7 +272,6 @@ fn stage(
 ) -> Result<(BTreeMap<String, String>, Option<Schedule>)> {
     preconditions(db, input, proposal)?;
     let project = &input.project_id;
-    conflicts::record(db, input, &proposal.conflicts)?;
     // Allocate all permanent IDs first so a new node may name a later
     // declaration as its prerequisite. Apply edits in proposal order.
     let mut mapping = BTreeMap::new();

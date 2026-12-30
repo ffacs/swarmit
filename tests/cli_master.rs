@@ -8,23 +8,20 @@ mod master;
 #[path = "common/service.rs"]
 mod support;
 
-use cli::{failure, json, output};
+use cli::{failure, json, run_slave};
 use daemon::{Running, config, process};
 use master::Home;
 use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 use swarmit::{
     artifact::Shared,
-    rpc::{
-        ClaimTaskRequest, PlanningState, RenewLeaseRequest, TaskState,
-        claim_task_response::Result as Poll,
-    },
+    rpc::{ClaimTaskRequest, RenewLeaseRequest, TaskState, claim_task_response::Result as Poll},
 };
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
-async fn real_processes_plan_pass_files_and_complete_while_the_timer_runs() {
+async fn real_processes_pass_files_between_tasks_while_the_timer_runs() {
     let home = Home::new();
     let mut cfg = config(&home);
     let project = &mut cfg["projects"][0];
@@ -39,10 +36,6 @@ async fn real_processes_plan_pass_files_and_complete_while_the_timer_runs() {
             .push(json!(path));
     };
     track_timer(project, &timer);
-    project["planner"] = process(
-        r#"cat >/dev/null
-echo '{"tasks":[{"id":"make","depends_on":[],"payload":"make"},{"id":"read","depends_on":["make"],"payload":"read"}]}'"#,
-    );
     let mut other = config(&home)["projects"][0].clone();
     other["id"] = json!("library");
     let library_timer = home.root().join("other-maintained");
@@ -56,31 +49,27 @@ echo '{"tasks":[{"id":"make","depends_on":[],"payload":"make"},{"id":"read","dep
     fs::write(home.config().join("access.json"), access.to_string()).unwrap();
     let live = Running::start(&home, &cfg).await;
     assert_eq!(live.ready["projects"], 2);
-    let library = json(live.cli(&home, "owner").args([
-        "requirement",
-        "submit",
-        "--project",
-        "library",
-        "--goal",
-        "Index",
+    let first = json(
+        live.cli(&home, "owner")
+            .args(["task", "add", "--payload", r#""make""#]),
+    )
+    .await;
+    let make = first["task_id"].as_str().unwrap();
+    let second = json(live.cli(&home, "owner").args([
+        "task",
+        "add",
+        "--payload",
+        r#""read""#,
+        "--depends-on",
+        make,
     ]))
     .await;
-    let submitted =
-        json(
-            live.cli(&home, "member")
-                .args(["requirement", "submit", "--goal", "Report"]),
-        )
-        .await;
-    let plan = live.until(|s| s.tasks.len() == 2).await;
-    assert_eq!(plan.requirements.len(), 1);
-    let current = plan.requirements[0].current.as_ref().unwrap();
-    assert_eq!(current.state(), PlanningState::Planned);
-    assert_eq!(
-        submitted["requirement_id"],
-        plan.requirements[0].requirement_id
-    );
-    assert_eq!(current.active_task_ids.len(), 2);
-    assert!(!plan.project_complete);
+    let graph = live.status().await;
+    assert_eq!(graph.tasks.len(), 2);
+    assert_eq!(graph.tasks[0].task_id, make);
+    assert_eq!(graph.tasks[1].task_id, second["task_id"]);
+    assert_eq!(graph.tasks[1].depends_on, [make]);
+    assert!(!graph.project_complete);
     let worker = process(
         r#"set -e
 cat > request
@@ -97,7 +86,7 @@ fi"#,
         json!({"worker":worker}).to_string(),
     )
     .unwrap();
-    let child = output(
+    let child = run_slave(
         live.cli(&home, "worker")
             .args(["slave", "--config", "worker.json"]),
     )
@@ -117,15 +106,6 @@ fi"#,
     .await
     .unwrap();
     let status = live.until_in("library", |s| s.project_complete).await;
-    assert_eq!(status.requirements.len(), 1);
-    assert_eq!(
-        status.requirements[0].requirement_id,
-        library["requirement_id"]
-    );
-    assert_eq!(
-        status.requirements[0].current.as_ref().unwrap().state(),
-        PlanningState::Planned
-    );
     assert!(status.tasks.is_empty());
     live.shutdown().await;
     assert_eq!(
@@ -147,23 +127,26 @@ fi"#,
 }
 
 #[tokio::test]
-async fn exclusive_ownership_protects_a_live_planner_and_shutdown_reaps_it() {
+async fn exclusive_ownership_protects_a_live_maintainer_and_shutdown_reaps_it() {
     let home = Home::new();
     let mut cfg = config(&home);
-    let file = home.root().join("planner");
+    let file = home.root().join("maintainer");
     let mut held = process(r#"cat >/dev/null; echo $$ > "$1"; exec sleep 45"#);
     held["args"].as_array_mut().unwrap().push(json!(file));
-    cfg["projects"][0]["planner"] = held;
+    cfg["projects"][0]["maintenance_ms"] = json!(100);
+    cfg["projects"][0]["maintainer"] = held;
     let live = Running::start(&home, &cfg).await;
     let args = [
-        "requirement",
-        "submit",
-        "--goal",
-        "report",
+        "task",
+        "add",
+        "--payload",
+        "true",
         "--request-id",
         "original",
     ];
-    let saved = json(live.cli(&home, "member").args(args)).await;
+    let saved = json(live.cli(&home, "owner").args(args)).await;
+    let id = saved["task_id"].as_str().unwrap();
+    json(live.cli(&home, "owner").args(["task", "delete", id])).await;
     let pid = timeout(Duration::from_secs(10), async {
         loop {
             if let Ok(s) = fs::read_to_string(&file)
@@ -179,10 +162,8 @@ async fn exclusive_ownership_protects_a_live_planner_and_shutdown_reaps_it() {
     assert!(pid > 0);
     failure(&mut home.command("master", &cfg), "another Master").await;
     let active = live.status().await;
-    assert_eq!(
-        active.requirements[0].current.as_ref().unwrap().state(),
-        PlanningState::Planning
-    );
+    assert_eq!(active.tasks[0].status(), TaskState::Deleted);
+    assert!(!active.project_complete);
     live.shutdown().await;
     // SAFETY: signal zero checks for existence without sending a signal.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
@@ -191,13 +172,11 @@ async fn exclusive_ownership_protects_a_live_planner_and_shutdown_reaps_it() {
         Some(libc::ESRCH)
     );
     let live = Running::start(&home, &config(&home)).await;
-    assert_eq!(json(live.cli(&home, "member").args(args)).await, saved);
+    assert_eq!(json(live.cli(&home, "owner").args(args)).await, saved);
     let done = live.until(|s| s.project_complete).await;
-    assert_eq!(done.requirements.len(), 1);
-    assert_eq!(
-        done.requirements[0].current.as_ref().unwrap().state(),
-        PlanningState::Planned
-    );
+    assert_eq!(done.tasks.len(), 1);
+    assert_eq!(done.tasks[0].task_id, id);
+    assert_eq!(done.tasks[0].status(), TaskState::Deleted);
     live.shutdown().await;
 }
 
@@ -439,7 +418,7 @@ async fn a_missing_or_truncated_database_cannot_reset_a_previous_master() {
 }
 
 #[tokio::test]
-async fn every_persisted_project_requires_a_planner_and_a_maintenance_timer() {
+async fn every_persisted_project_requires_a_maintenance_timer() {
     let home = Home::new();
     let mut cfg = config(&home);
     let mut other = cfg["projects"][0].clone();

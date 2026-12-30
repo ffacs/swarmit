@@ -3,16 +3,16 @@ import assert from "node:assert/strict";
 import { ApiError, ProjectApi } from "../../web/api.mjs";
 
 const status = { method: "GetProjectStatus" };
-const edit = {
-  method: "ReviseRequirement",
-  requirement_id: "r1",
-  expected_requirement_version: "9007199254740993",
-  goal: "初稿",
+const retry = {
+  method: "RetryTask",
+  task_id: "t1",
+  expected_node_version: "9007199254740993",
+  guidance: "初稿",
 };
 const signedIn = (caller = "user", role = "admin") => Response.json({
   caller_id: caller,
   role,
-  result: { project_id: "survey", requirements: [], tasks: [], pending_decisions: [] },
+  result: { project_id: "survey", tasks: [], pending_decisions: [] },
 });
 
 async function open(transport, options) {
@@ -51,7 +51,7 @@ test("only the same-origin request header carries a token and the server supplie
       return signedIn("member-a", "member");
     },
   });
-  assert.throws(() => api.prepare(edit), { code: "STATUS_REQUIRED" });
+  assert.throws(() => api.prepare(retry), { code: "STATUS_REQUIRED" });
   assert.equal(JSON.stringify(api), "{}");
   const first = api.prepare(status);
   await first.send();
@@ -66,18 +66,18 @@ test("only the same-origin request header carries a token and the server supplie
 
 test("a lost or malformed reply preserves the request ID and the original version and text", async () => {
   const sent = [];
-  const result = { requirement_id: "r1", requirement_version: "9007199254740994", state: "PENDING_PLAN" };
+  const result = { task_id: "t1", node_version: "9007199254740994", status: "PENDING" };
   const api = await open((_, init) => {
     sent.push(init.body);
     if (sent.length === 1) throw new Error("connection for test-token lost");
     if (sent.length === 2) return new Response("partial");
     if (sent.length === 3) return new Response("upstream failure", { status: 503 });
     if (sent.length === 4) return Response.json({ role: "admin", result: {} });
-    return Response.json({ role: "member", result });
+    return Response.json({ role: "admin", result });
   });
-  const draft = { ...edit };
+  const draft = { ...retry };
   const write = api.prepare(draft);
-  draft.goal = "Changed";
+  draft.guidance = "Changed";
   await assert.rejects(write.send(), error => error.code === "NETWORK_ERROR" &&
     error.retryable && !String(error).includes("test-token"));
   await assert.rejects(write.send(), { code: "INVALID_RESPONSE", retryable: true });
@@ -85,7 +85,7 @@ test("a lost or malformed reply preserves the request ID and the original versio
   await assert.rejects(write.send(), { code: "INVALID_RESPONSE", retryable: true });
   assert.deepEqual((await write.send()).result, result);
   assert.equal(new Set(sent).size, 1);
-  assert.deepEqual(JSON.parse(sent[0]).operation, edit);
+  assert.deepEqual(JSON.parse(sent[0]).operation, retry);
   assert.notEqual(api.prepare(draft).id, write.id);
 });
 
@@ -133,11 +133,10 @@ test("identity changes or unauthorized writes close the client even without a JS
   await assert.rejects(api.prepare(status).send(), { denied: true, status: 401 });
   assert.equal(api.closed, true);
   const other = await open(() => new Response("cut off", { status: 401 }));
-  await assert.rejects(other.prepare(edit).send(), { code: "UNAUTHENTICATED" });
+  await assert.rejects(other.prepare(retry).send(), { code: "UNAUTHENTICATED" });
   assert.equal(other.closed, true);
   const blocked = await open(() => new Response(null, { status: 403 }));
-  await assert.rejects(blocked.prepare({ method: "SubmitRequirement", goal: "Draft" }).send(),
-    { code: "PERMISSION_DENIED" });
+  await assert.rejects(blocked.prepare(status).send(), { code: "PERMISSION_DENIED" });
   assert.equal(blocked.closed, true);
 });
 
@@ -166,7 +165,7 @@ test("signing out aborts pending fetches and drops a late reply even if transpor
     pending.push({ resolve, signal: init.signal });
   }));
   const a = api.prepare(status).send();
-  const b = api.prepare(edit).send();
+  const b = api.prepare(retry).send();
   assert.equal(pending.length, 2);
   api.close();
   for (const call of pending) {

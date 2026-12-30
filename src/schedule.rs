@@ -297,26 +297,6 @@ impl Schedule {
         self.merge(children);
     }
 
-    /// A plan adds a local DAG with incoming edges from existing tasks.
-    pub(crate) fn apply_plan(&mut self, mut batch: Schedule, external: Vec<Dependency>) {
-        for edge in external {
-            let node = batch
-                .nodes
-                .get_mut(&edge.task_id)
-                .expect("new target exists");
-            node.remaining += usize::from(self.nodes[&edge.depends_on].status != Status::Done);
-            node.dependencies.insert(edge.depends_on.clone());
-            self.dependents
-                .entry(edge.depends_on)
-                .or_default()
-                .push(edge.task_id);
-        }
-        batch
-            .ready
-            .retain(|Reverse((_, id))| batch.nodes[id].is_ready());
-        self.merge(batch);
-    }
-
     fn merge(&mut self, mut batch: Schedule) {
         self.nodes.extend(batch.nodes);
         self.dependents.extend(batch.dependents);

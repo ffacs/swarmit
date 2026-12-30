@@ -10,14 +10,11 @@ mod support;
 
 use std::fs;
 
-use daemon::{Running, config, process};
+use daemon::{Running, config};
 use master::Home;
 use serde_json::{Value, json};
 use support::request;
-use swarmit::rpc::{
-    AddTaskRequest, GetProjectStatusRequest, ListFailedTasksRequest, PlanningState,
-    SubmitRequirementRequest,
-};
+use swarmit::rpc::{AddTaskRequest, GetProjectStatusRequest, ListFailedTasksRequest};
 use tonic::Code;
 
 const SUCCESS: &str = "Access list reloaded";
@@ -34,9 +31,7 @@ async fn reload(live: &mut Running, home: &Home, bytes: &[u8], expected: &str) -
 #[tokio::test]
 async fn existing_connections_lose_admin_details_and_replay_rights_after_reload() {
     let home = Home::new();
-    let mut settings = config(&home);
-    settings["projects"][0]["planner"] = process("cat >/dev/null; exit 1");
-    let mut live = Running::start(&home, &settings).await;
+    let mut live = Running::start(&home, &config(&home)).await;
     let mut rpc = live.rpc().await;
     let read = || {
         request(
@@ -44,7 +39,6 @@ async fn existing_connections_lose_admin_details_and_replay_rights_after_reload(
             GetProjectStatusRequest {
                 project_id: "survey".into(),
                 request_id: "same".into(),
-                requirement_id: None,
             },
         )
     };
@@ -68,30 +62,15 @@ async fn existing_connections_lose_admin_details_and_replay_rights_after_reload(
             },
         )
     };
-    rpc.submit_requirement(request(
-        "owner",
-        SubmitRequirementRequest {
-            project_id: "survey".into(),
-            request_id: "submit".into(),
-            goal: "plan".into(),
-        },
-    ))
-    .await
-    .unwrap();
-    live.until(|s| {
-        s.requirements[0].current.as_ref().unwrap().state() == PlanningState::PlanFailed
-    })
-    .await;
-    let status = rpc.get_project_status(read()).await.unwrap().into_inner();
-    let current = status.requirements[0].current.as_ref().unwrap();
-    assert!(current.last_error.is_some() && current.failure_id.is_some());
+    let initial = rpc.get_project_status(read()).await.unwrap().into_inner();
+    assert!(initial.tasks.is_empty());
     rpc.list_failed_tasks(failures()).await.unwrap();
     let task = rpc.add_task(add()).await.unwrap().into_inner();
 
     reload(&mut live, &home, &support::config("member"), SUCCESS).await;
     let status = rpc.get_project_status(read()).await.unwrap().into_inner();
-    let current = status.requirements[0].current.as_ref().unwrap();
-    assert!(current.last_error.is_none() && current.failure_id.is_none());
+    assert_eq!(status.tasks.len(), 1);
+    assert_eq!(status.tasks[0].task_id, task.task_id);
     assert_eq!(
         rpc.list_failed_tasks(failures()).await.unwrap_err().code(),
         Code::PermissionDenied

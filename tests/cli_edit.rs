@@ -212,7 +212,7 @@ async fn deletion_refusals_preserve_all_dependents_and_original_receipts() {
         .await;
     let joined = joined["task_id"].as_str().unwrap();
     let graph = writer
-        .call(|s| s.project_status(common::admin("graph"), None))
+        .call(|s| s.project_status(common::admin("graph")))
         .await
         .unwrap();
     let mut deps = graph
@@ -272,7 +272,7 @@ async fn deletion_refusals_preserve_all_dependents_and_original_receipts() {
         format!("{root}  DELETED\n")
     );
     let done = writer
-        .call(|s| s.project_status(common::admin("now"), None))
+        .call(|s| s.project_status(common::admin("now")))
         .await
         .unwrap();
     assert!(done.project_complete);

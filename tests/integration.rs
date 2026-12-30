@@ -137,12 +137,7 @@ fn independent_writes_merge_while_an_earlier_read_stays_pinned() {
     assert_eq!(package.inputs.len(), 2);
     let read = publish(&mut s, &package, "three", "end", &[]).unwrap();
     assert_eq!(read.integrated_revision.as_deref(), Some(s3.as_str()));
-    assert_eq!(
-        s.project_status(admin("status"), None)
-            .unwrap()
-            .graph_version,
-        3
-    );
+    assert_eq!(s.project_status(admin("status")).unwrap().graph_version, 3);
     assert_eq!(
         s.claim_task(slave("idle", "done")).unwrap(),
         Claim::Complete
