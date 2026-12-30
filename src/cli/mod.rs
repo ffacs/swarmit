@@ -28,7 +28,7 @@ enum Command {
     Check(master::MasterFile),
     /// Recover local project state and serve the Master.
     Master(master::MasterFile),
-    /// Run one enrolled Slave and keep polling for tasks until stopped.
+    /// Run one enrolled Slave and wait for assignments from the Master until stopped.
     Slave(slave::Slave),
     /// Read live task progress for one project.
     Status(status::Status),

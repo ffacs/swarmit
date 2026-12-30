@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::artifact::Shared;
@@ -35,6 +36,7 @@ pub use delivery::{
 pub use failures::{FailedTask, Failure, TaskRetried};
 pub use graph::{ArtifactView, GraphView, TaskView};
 pub use integration::ArtifactChange;
+pub(crate) use leases::Idle;
 pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Renewal};
 pub use maintenance::{
     Execution, MaintenanceInput, MaintenanceJob, MaintenanceProposal, MaintenanceResult, Operation,
@@ -197,6 +199,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Store {
     db: Connection,
     schedules: HashMap<String, Schedule>,
+    dispatch_changes: HashMap<String, watch::Sender<()>>,
     maintenance_timers: HashMap<String, std::sync::Weak<()>>,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
     observed_at: i64,
@@ -407,6 +410,7 @@ impl Store {
             storage: files.map(attachments::Recovery::finish),
             shared: startup.and_then(|s| s.shared).map(Into::into),
             schedules,
+            dispatch_changes: HashMap::new(),
             maintenance_timers: HashMap::new(),
             policy,
             clock: Box::new(clock),
@@ -416,6 +420,12 @@ impl Store {
 
     pub fn schedule(&self, project: &str) -> Option<&Schedule> {
         self.schedules.get(project)
+    }
+
+    fn notify_waiters(&self, project: &str) {
+        if let Some(changes) = self.dispatch_changes.get(project) {
+            changes.send_replace(());
+        }
     }
 
     /// Read in the same writer operation as a successful claim or renewal.
@@ -513,6 +523,14 @@ impl Store {
         self.observed_at = now;
         if let Some(publish) = publish {
             publish(self.schedules.entry(call.project.to_owned()).or_default());
+            // A renewal can only postpone an existing timer. Waiters
+            // will recheck that deadline when the original timer fires.
+            if !matches!(
+                method,
+                "RenewLease" | "UploadAttachment" | "DownloadAttachment"
+            ) {
+                self.notify_waiters(call.project);
+            }
         }
         self.try_cleanup_uploads(call.project);
         outcome.map_err(Error::from)

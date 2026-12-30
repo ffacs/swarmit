@@ -4,7 +4,7 @@ package swarmit.v1;
 
 // Authenticate via gRPC metadata. The Master derives the caller and role.
 // All instants are UTC milliseconds since the Unix epoch. Retry a logical
-// operation with its original request_id. New polls and heartbeats need new IDs.
+// operation with its original request_id. New waits and heartbeats need new IDs.
 service MasterService {
   rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
   rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
@@ -15,6 +15,7 @@ service MasterService {
   // swarmit-response-bytes (defaults to 4 MiB). Each enrolled Slave must
   // accept the Master ceiling, which defaults to 256 MiB. Configuration
   // mismatches fail before looking at the queue or issuing a lease.
+  rpc WaitForTask(WaitForTaskRequest) returns (stream WaitForTaskResponse);
   rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
   // SPLIT uses the same receive-limit contract as ClaimTask. A mapping
   // exceeding the Master limit is rejected with SPLIT_TOO_LARGE. The
@@ -164,6 +165,29 @@ message RetryTaskResponse {
   string task_id = 1;
   uint64 node_version = 2;
   TaskState status = 3;
+}
+
+message WaitForTaskRequest {
+  string project_id = 1;
+  string request_id = 2;
+}
+
+// Idle events report changes only. Their retry_after_ms is unused.
+// After assignment, fetch the committed lease with the same ClaimTask ID.
+// A clean end without an assignment means preparation failed. Start a new
+// wait with a fresh ID. On transport errors reconnect with the original ID.
+message WaitForTaskResponse {
+  oneof result {
+    Dispatch assigned = 1;
+    Wait wait = 2;
+    Blocked blocked = 3;
+    Complete complete = 4;
+  }
+}
+
+message Dispatch {
+  string task_id = 1;
+  string lease_id = 2;
 }
 
 message ClaimTaskRequest {

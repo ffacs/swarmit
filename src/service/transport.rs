@@ -149,11 +149,12 @@ impl Master {
 
     /// Accept an initialized Tonic server, including its TLS identity.
     pub async fn serve_grpc_with(
-        self,
-        mut server: Server,
+        mut self,
+        server: Server,
         listener: TcpListener,
         stop: CancellationToken,
     ) -> Result<(), tonic::transport::Error> {
+        self.shutdown = stop.clone();
         let incoming =
             TcpIncoming::from(listener)
                 .with_nodelay(Some(true))
@@ -165,6 +166,9 @@ impl Master {
                     accepted
                 });
         server
+            // Detect disconnected Slaves even on a quiet project.
+            .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
+            .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
             .add_service(self.grpc_service())
             .serve_with_incoming_shutdown(incoming, stop.cancelled_owned())
             .await
@@ -206,6 +210,16 @@ impl MasterService for Master {
         request: Request<rpc::RetryTaskRequest>,
     ) -> Result<Response<rpc::RetryTaskResponse>, Status> {
         Master::retry_task(self, request).await
+    }
+
+    type WaitForTaskStream = BoxStream<rpc::WaitForTaskResponse>;
+
+    async fn wait_for_task(
+        &self,
+        request: Request<rpc::WaitForTaskRequest>,
+    ) -> Result<Response<Self::WaitForTaskStream>, Status> {
+        let limit = receive_limit(request.metadata());
+        self.wait_with_capacity(request, limit)
     }
 
     async fn claim_task(

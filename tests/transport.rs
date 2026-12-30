@@ -9,11 +9,12 @@ mod support;
 use grpc::*;
 use support::*;
 use swarmit::{
-    rpc::{claim_task_response::Result as Poll, *},
+    rpc::{claim_task_response::Result as Poll, wait_for_task_response::Result as Event, *},
     service::rejection,
     store::{self, Store},
 };
-use tonic::{Code, Request, Status};
+use tokio::time::{Duration, timeout};
+use tonic::{Code, Request, Status, Streaming};
 
 fn project() -> String {
     "survey".into()
@@ -327,6 +328,239 @@ fn delivery(a: &Assignment, key: &str, kind: Outcome) -> DeliverTaskRequest {
     }
 }
 
+fn wait_request(key: &str) -> WaitForTaskRequest {
+    WaitForTaskRequest {
+        project_id: project(),
+        request_id: key.into(),
+    }
+}
+
+async fn wait(client: &mut Client, who: &str, key: &str) -> Streaming<WaitForTaskResponse> {
+    timeout(
+        Duration::from_secs(5),
+        client.wait_for_task(request(who, wait_request(key))),
+    )
+    .await
+    .expect("wait stream headers")
+    .unwrap()
+    .into_inner()
+}
+
+async fn event(stream: &mut Streaming<WaitForTaskResponse>) -> Event {
+    timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("dispatch or a change in project state")
+        .unwrap()
+        .expect("wait stream ended early")
+        .result
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_dispatch_reserves_one_lease_and_expiry_wakes_the_other_waiter_without_a_poll() {
+    let clock = common::Clock::default();
+    let time = clock.clone();
+    let (server, _, _, thread) = setup(move || Ok(time.open(":memory:"))).await;
+    let mut live = Running::start(server).await;
+    let client = &mut live.client;
+    let mut first = wait(client, "worker", "pick").await;
+    let mut second = wait(client, "next", "pick").await;
+    assert!(matches!(event(&mut first).await, Event::Complete(_)));
+    assert!(matches!(event(&mut second).await, Event::Complete(_)));
+    let id = add(client, "new", b"42".to_vec(), vec![]).await;
+    let (holder, other, dispatch, waiting) =
+        match tokio::join!(event(&mut first), event(&mut second)) {
+            (Event::Assigned(d), Event::Wait(_)) => ("worker", "next", d, &mut second),
+            (Event::Wait(_), Event::Assigned(d)) => ("next", "worker", d, &mut first),
+            events => panic!("expected exactly one dispatch and one wait, got {events:?}"),
+        };
+    assert_eq!(dispatch.task_id, id);
+    // The assignment must already be bound before the holder fetches its payload.
+    let competing = client
+        .claim_task(request(
+            other,
+            ClaimTaskRequest {
+                project_id: project(),
+                request_id: "competing".into(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(competing.result, Some(Poll::Wait(_))));
+    let task = claim(client, holder, "pick").await;
+    assert_eq!(task.task_id, id);
+    assert_eq!(task.lease_id, dispatch.lease_id);
+    assert_eq!(task.payload, b"42");
+
+    // Neither the competing claim nor the replay should repeat the WAIT event.
+    // Let the first expiry timer fire while the injected clock is still frozen.
+    assert!(
+        timeout(Duration::from_millis(150), waiting.message())
+            .await
+            .is_err()
+    );
+    // Advance only the injected clock. No status read or claim drives expiry.
+    clock.set(task.expires_at);
+    let Event::Assigned(replacement) = event(waiting).await else {
+        panic!("expected the expired task to be dispatched to the waiting Slave");
+    };
+    assert_eq!(replacement.task_id, id);
+    assert_ne!(replacement.lease_id, task.lease_id);
+    let retry = claim(client, other, "pick").await;
+    assert_eq!(retry.task_id, id);
+    assert_eq!(retry.lease_id, replacement.lease_id);
+    // Even with an empty queue, a lost dispatch must resolve its original
+    // receipt instead of silently parking the Slave on an expired ID.
+    let mut stale = wait(client, holder, "pick").await;
+    let lost = timeout(Duration::from_secs(5), stale.message())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(rejection(&lost).unwrap().code, "LEASE_LOST");
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_preparation_ends_the_wait_and_a_fresh_id_gets_the_next_task() {
+    let (server, _, _, thread) = setup(|| Store::open(":memory:")).await;
+    let limit = swarmit::service::ResponseLimit::new(1024).unwrap();
+    let mut live = Running::start(server.with_response_limit(limit)).await;
+    let client = &mut live.client;
+    let payload = format!(r#""{}""#, "x".repeat(2048)).into_bytes();
+    add(client, "large", payload, vec![]).await;
+    let small = add(client, "small", b"null".to_vec(), vec![]).await;
+    let mut first = wait(client, "worker", "first").await;
+    assert!(matches!(event(&mut first).await, Event::Wait(_)));
+    assert!(
+        timeout(Duration::from_secs(5), first.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    let mut next = wait(client, "worker", "next").await;
+    let Event::Assigned(dispatch) = event(&mut next).await else {
+        panic!("expected the independent task")
+    };
+    assert_eq!(dispatch.task_id, small);
+    assert_eq!(
+        claim(client, "worker", "next").await.lease_id,
+        dispatch.lease_id
+    );
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_idle_stream_reports_a_blocker_and_receives_the_reopened_task() {
+    let (server, _, _, thread) = setup(|| Store::open(":memory:")).await;
+    let mut live = Running::start(server).await;
+    let client = &mut live.client;
+    let id = add(client, "new", b"null".to_vec(), vec![]).await;
+    let task = claim(client, "worker", "take").await;
+    let mut stream = wait(client, "next", "waiting").await;
+    assert!(matches!(event(&mut stream).await, Event::Wait(_)));
+    let mut help = delivery(&task, "help", Outcome::Failure);
+    help.reason = Some("need consent".into());
+    help.help_request = Some("Which quotes?".into());
+    client.deliver_task(request("worker", help)).await.unwrap();
+    let Event::Blocked(blocked) = event(&mut stream).await else {
+        panic!("expected the help request to block the project");
+    };
+    assert_eq!(
+        blocked.blockers,
+        [Blocker {
+            task_id: id.clone(),
+            reason: "need consent".into()
+        }]
+    );
+    let status = client
+        .get_project_status(request("owner", read()))
+        .await
+        .unwrap()
+        .into_inner();
+    client
+        .retry_task(request(
+            "owner",
+            RetryTaskRequest {
+                project_id: project(),
+                request_id: "reply".into(),
+                task_id: id.clone(),
+                expected_node_version: status.tasks[0].node_version,
+                guidance: Some("only r1".into()),
+            },
+        ))
+        .await
+        .unwrap();
+    let Event::Assigned(dispatch) = event(&mut stream).await else {
+        panic!("expected the reopened task");
+    };
+    assert_eq!(dispatch.task_id, id);
+    let retry = claim(client, "next", "waiting").await;
+    assert_eq!(retry.lease_id, dispatch.lease_id);
+    assert_eq!(retry.guidance.as_deref(), Some("only r1"));
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_waits_end_on_revocation_and_master_shutdown() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_owned();
+    let clock = common::Clock::default();
+    let time = clock.clone();
+    let (server, authority, _, thread) = setup(move || Ok(time.open(path))).await;
+    clock.set(50);
+    let mut live = Running::start(server).await;
+    let client = &mut live.client;
+    for caller in ["member", "owner"] {
+        assert_eq!(
+            client
+                .wait_for_task(request(caller, wait_request("denied")))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+    }
+    let mut idle = wait(client, "worker", "idle").await;
+    assert!(matches!(event(&mut idle).await, Event::Complete(_)));
+    authority.replace(br#"{"principals":[]}"#).unwrap();
+    let revoked = timeout(Duration::from_secs(5), idle.message())
+        .await
+        .expect("idle stream remained open after revocation")
+        .unwrap_err();
+    assert_eq!(revoked.code(), Code::Unauthenticated);
+
+    authority.replace(&config("admin")).unwrap();
+    let mut active = wait(client, "next", "shutdown").await;
+    assert!(matches!(event(&mut active).await, Event::Complete(_)));
+    live.stop.cancel();
+    match timeout(Duration::from_secs(5), active.message())
+        .await
+        .expect("idle stream prevented shutdown")
+    {
+        Ok(None) => (),
+        Err(status) if matches!(status.code(), Code::Unavailable | Code::Cancelled) => (),
+        other => panic!("unexpected shutdown response {other:?}"),
+    }
+    live.close().await;
+    thread.shutdown().await.unwrap();
+    // Waiting, reconnecting and cancelling must leave both the durable
+    // clock and the receipt log untouched, even as wall time advances.
+    let db = rusqlite::Connection::open(file.path()).unwrap();
+    let persisted: (i64, u64) = db
+        .query_row(
+            "SELECT observed_at, (SELECT count(*) FROM receipts) FROM master_clock",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(persisted, (0, 0));
+}
+
 #[tokio::test]
 async fn task_operations_and_help_retries_use_the_same_authenticated_service() {
     let (server, _, _, thread) = setup(|| Store::open(":memory:")).await;
@@ -635,6 +869,11 @@ async fn a_narrow_receiver_cannot_reserve_or_fail_the_queue_head() {
         .await
         .unwrap_err();
     assert_eq!(unconfigured.code(), Code::ResourceExhausted);
+    let waiting = narrow
+        .wait_for_task(request("next", wait_request("join")))
+        .await
+        .unwrap_err();
+    assert_eq!(waiting.code(), Code::ResourceExhausted);
     f.publish(&[&file]).await;
     let err = narrow.claim_task(request("next", body)).await.unwrap_err();
     assert_eq!(err.code(), Code::ResourceExhausted);

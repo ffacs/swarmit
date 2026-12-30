@@ -1,70 +1,32 @@
-//! Keep one enrolled Slave polling for new work until shutdown.
+//! Wait for the Master to dispatch one task at a time until shutdown.
 use std::time::Duration;
 
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::{
-    agent::Agent,
-    store::{Claim, Delivered},
-};
+use crate::{agent::Agent, store::Delivered};
 
 impl<A: Agent> Runner<A> {
-    /// Poll serially. Cancellation interrupts idle waits and requests a
+    /// Cancellation interrupts idle waits and requests a
     /// clean Worker shutdown. An unresolved delivery retains its request.
     pub async fn run(self, shutdown: &CancellationToken) -> Result<()> {
         let project_id = self.remote.project();
-        let mut complete = false;
-        let mut blocked = None;
         let mut stopped = None;
         let mut rejected = None;
         loop {
             let id = uuid::Uuid::new_v4().to_string();
-            let claim = match reconnect(shutdown, &id, || self.remote.claim(&id)).await {
+            let lease = match reconnect(shutdown, &id, || self.remote.wait_for_task(&id)).await {
                 // A replayed claim or a reply at the deadline cannot be
                 // used. Never spin on a nearly expired assignment.
                 Err(Error::LeaseLost) => {
                     pause(shutdown, Duration::from_millis(250)).await?;
                     continue;
                 }
-                result => result?,
+                Ok(Some(lease)) => lease,
+                Ok(None) => continue,
+                Err(error) => return Err(error),
             };
-            let was_complete = complete;
-            complete = matches!(claim, Claim::Complete);
-            let lease = match claim {
-                Claim::Complete => {
-                    if !was_complete {
-                        tracing::info!(project_id, "project complete");
-                    }
-                    blocked = None;
-                    pause(shutdown, Duration::from_secs(1)).await?;
-                    continue;
-                }
-                Claim::Wait { retry_after_ms } => {
-                    blocked = None;
-                    pause(shutdown, Duration::from_millis(retry_after_ms.into())).await?;
-                    continue;
-                }
-                Claim::Blocked {
-                    blockers,
-                    retry_after_ms,
-                } => {
-                    // A change to the polling interval alone isn't a new blocker.
-                    if blocked.as_ref() != Some(&blockers) {
-                        tracing::warn!(
-                            project_id,
-                            tasks = ?blockers,
-                            "project blocked"
-                        );
-                        blocked = Some(blockers);
-                    }
-                    pause(shutdown, Duration::from_millis(retry_after_ms.into())).await?;
-                    continue;
-                }
-                Claim::Assigned(lease) => *lease,
-            };
-            blocked = None;
             let binding = lease.task.binding.clone();
             if stopped.as_ref() == Some(&binding) {
                 // A renewal may have committed before disconnection. The

@@ -40,7 +40,7 @@ survey / Tasks                         1 of 4 done
   writer     Waiting                   Needs count and pick
 ```
 
-You can start a Slave before your agent adds the first task. When the project is `COMPLETE`, the Slave waits one second and polls again. The same process picks up new tasks as they arrive. Use Ctrl+C to stop it.
+You can start a Slave before your agent adds the first task. It opens a [stream to the Master](DESIGN.md#32-claiming-work-and-renewing-a-lease) and waits for an assignment. Even when the project is `COMPLETE`, the Slave stays connected so the Master can dispatch new work as soon as it is ready. Use Ctrl+C to stop the Slave.
 
 ## How Swarmit coordinates work
 
@@ -129,8 +129,8 @@ When the Master [replaces the original task](DESIGN.md#24-replacing-a-claimed-ta
 | --- | --- |
 | Your agent | Confirms the goal with you and adds task nodes and dependencies using `task add` or `AddTask` |
 | Web UI | Lets project members track tasks and see where help is needed |
-| Master | Owns durable state, schedules ready tasks, enforces leases and graph rules, and stores results and attachments |
-| Slave | Claims work, transfers attachments, prepares the assigned artifacts, starts a fresh Worker and renews its lease |
+| Master | Owns durable state, dispatches ready tasks to waiting Slaves, enforces leases and graph rules, and stores results and attachments |
+| Slave | Receives assignments, transfers attachments, prepares the assigned artifacts, starts a fresh Worker and renews its lease |
 | Worker | Executes or splits a task and can ask for human help on failure |
 | Maintainer | Looks for missing, duplicate or obsolete tasks and proposes dependency changes |
 

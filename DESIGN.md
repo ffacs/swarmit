@@ -18,7 +18,8 @@ Maintenance timer       ── review the graph ─────────▶ M
 
 Project administrator ── AddTask / DeleteTask ─────────────────▶ Master
 Project administrator ⇄ ListFailedTasks / RetryTask ───────────⇄ Master
-Slave 1..N            ⇄ ClaimTask / RenewLease / DeliverTask ⇄ Master
+Slave 1..N            ⇄ WaitForTask / ClaimTask ──────────────⇄ Master
+                      ⇄ RenewLease / DeliverTask ─────────────⇄ Master
                       ⇄ UploadAttachment / DownloadAttachment ⇄ Master
     └── starts a fresh Worker for each assignment
 ```
@@ -27,7 +28,7 @@ The user agrees on the goal with their own agent outside Swarmit. That agent use
 
 Each project has one writer. The Master supplies the agents' inputs and checks that the facts behind each proposal still hold at commit time. A batch of graph changes takes effect in full or leaves the graph unchanged. Other tasks can be claimed and delivered while agents prepare their proposals.
 
-Each Slave keeps [polling for work](#32-claiming-work-and-renewing-a-lease) until shutdown or an unrecoverable error. The Master chooses the task. The Slave holds at most one active lease per project. It prepares the assigned artifacts, starts a Worker, renews the lease and delivers the result. The Master records the result and makes newly ready tasks available.
+Each idle Slave opens a [stream to the Master](#32-claiming-work-and-renewing-a-lease). When a task becomes ready, the Master selects a waiting Slave and binds the task to it under a lease. The Slave holds at most one active lease per project. It prepares the assigned artifacts, starts a Worker, renews the lease and delivers the result. The Master records the result and makes newly ready tasks available.
 
 **The Worker owns task completion.** It returns `SUCCESS` with its outputs, reports `FAILURE` with a reason, or proposes a `SPLIT`. The Master validates the request format, caller, lease, permissions and versions. Committing a valid `SUCCESS` stores the outputs and moves the task directly from `RUNNING` to `DONE`.
 
@@ -107,7 +108,7 @@ A process may keep temporary context while it runs. The Master must be able to r
 
 For the [survey brief](#survey-brief), the agent adds `prepare`, then uses its ID to add `count` and `pick`. It adds `writer` with both of their IDs as prerequisites. These four `AddTask` calls each advance `graph_version` once. If a reply is lost, the agent [replays the same call](#request-identity-and-replay) to recover the task ID.
 
-**Execution.** The Slave starts a Worker after claiming a task. The Worker reads the payload, inputs and any permitted artifacts, then executes or splits the task. Any idle Slave can claim a ready subtask. Its Worker can split it again.
+**Execution.** The Slave starts a Worker after claiming a task. The Worker reads the payload, inputs and any permitted artifacts, then executes or splits the task. The Master can dispatch a ready subtask to any waiting Slave. Its Worker can split it again.
 
 ### 1.5 Periodic maintenance
 
@@ -311,7 +312,7 @@ Suppose the Maintainer starts a review at graph version V100. A Worker splits a 
 
 ## 3. RPC contracts
 
-The Master exposes project, administration and Slave operations. Attachment uploads and downloads use gRPC streams. The other calls are unary.
+The Master exposes project, administration and Slave operations. Task dispatch and attachment transfers use gRPC streams. The other calls are unary.
 
 ```protobuf
 service MasterService {
@@ -320,6 +321,7 @@ service MasterService {
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
   rpc RetryTask(RetryTaskRequest) returns (RetryTaskResponse);
+  rpc WaitForTask(WaitForTaskRequest) returns (stream WaitForTaskResponse);
   rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
   rpc DeliverTask(DeliverTaskRequest) returns (DeliverTaskResponse);
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
@@ -332,7 +334,7 @@ Every call carries `project_id` and `request_id`. The Master derives the caller 
 
 - Members can read project status.
 - Administrators have member access and can call `AddTask`, `DeleteTask`, `ListFailedTasks` and `RetryTask`. The user's agent needs this role to add nodes.
-- Enrolled Slaves claim work, renew their own leases, transfer files for their assignments and deliver results. The Master handles Maintainer proposals internally.
+- Enrolled Slaves receive assignments, renew their own leases, transfer files for their assignments and deliver results. The Master handles Maintainer proposals internally.
 
 | Method | Additional request fields | Successful response |
 | --- | --- | --- |
@@ -341,7 +343,8 @@ Every call carries `project_id` and `request_id`. The Master derives the caller 
 | `DeleteTask` | `task_id` and an optional `expected_node_version`, required for a failed leaf | `task_id` and `DELETED` |
 | `ListFailedTasks` | None | Current failures with their node versions and [details for review](#42-human-intervention) |
 | `RetryTask` | `task_id`, `expected_node_version` and `guidance` when answering a help request | `task_id`, `PENDING` and the new `node_version` |
-| `ClaimTask` | No task ID required | Assignment with `payload`, `inputs`, `input_attachments` and lease, or a reason why no task is available |
+| `WaitForTask` | None | Status changes and, on assignment, `ASSIGNED` with `task_id` and `lease_id` |
+| `ClaimTask` | None | Full assignment with `payload`, `inputs`, `input_attachments` and lease, or the current idle state for a standalone call |
 | `DeliverTask` | `task_id`, `lease_id`, `outcome` and either `outputs` with optional `attachment_ids` and artifact changes, failure details or a replacement subgraph | Receipt and status, plus the ID mapping for a successful split |
 | `RenewLease` | `task_id`, `lease_id` | Current `lease_id` and updated `expires_at` |
 | `UploadAttachment` | Producer's `task_id`, `lease_id`, `name`, `size_bytes` and `sha256` in the header, followed by file chunks | Verified file descriptor with a Master-issued `attachment_id` |
@@ -377,9 +380,11 @@ A status read never calls `ClaimTask`, reserves work or starts an agent. Refresh
 
 ### Request identity and replay
 
-`GetProjectStatus` is a live read. Each call, including a retry, reads the latest state under the caller's current permissions. Its request ID is for tracing. This avoids storing a copy of the project on every refresh. The receipt rules below apply to all other methods.
+`GetProjectStatus` is a live read. Each call, including a retry, reads the latest state under the caller's current permissions. Its request ID is for tracing. This avoids storing a copy of the project on every refresh.
 
-Use one `request_id` per logical call. Resend the same request and ID after a timeout. Use a new ID for each new poll, heartbeat or corrected proposal. The Master looks up `(project_id, caller_id, method, request_id)` and compares the request content before evaluating current task state. Different content under the same key returns `REQUEST_CONFLICT` and preserves the original receipt.
+`WaitForTask` and its follow-up `ClaimTask` share one `request_id`. Idle stream updates create no receipt. The Master commits the binding under the `ClaimTask` key before sending `ASSIGNED`. On a transport error, reconnect with the same ID to recover a committed binding or resume waiting. A clean end without `ASSIGNED` means assignment preparation failed. Start each new wait with a fresh ID.
+
+Use one `request_id` per logical operation. Resend the same request and ID after a timeout. Use a new ID for each new standalone claim, heartbeat or corrected proposal. The Master looks up `(project_id, caller_id, method, request_id)` and compares the request content before evaluating current task state. Different content under the same key returns `REQUEST_CONFLICT` and preserves the original receipt.
 
 Fingerprint the exact bytes of all submitted payloads, including those of proposed children. For delivery, include the exact output bytes and ordered `attachment_ids`. For upload, include the header and the SHA-256 digest of the received file, independent of chunk boundaries. A stream cut short or rejected before the complete request arrives leaves no new receipt.
 
@@ -389,7 +394,7 @@ SQLite stores the request fingerprint and result before the Master replies. A st
 | --- | --- |
 | Task created or deleted, split accepted, or deterministic business rejection | Return the recorded result, including any original IDs or rejection reason, even if the graph has since changed |
 | Failure delivered or administrator retry accepted | Return the original receipt even if the task has failed again or finished. Never end a second lease or reset the budget again. |
-| Failure list, `WAIT`, `BLOCKED` or `COMPLETE` | Return the recorded response. A fresh poll needs a new ID. |
+| Failure list or standalone `ClaimTask` returning `WAIT`, `BLOCKED` or `COMPLETE` | Return the recorded response. A fresh request needs a new ID. |
 | New or reused assignment, or successful renewal | If that lease is still current and live, return the same binding and current expiry without extending it. Otherwise return `LEASE_LOST`. Never allocate a new lease on replay. |
 | Successful upload | Return the original descriptor while the lease is live. After it ends, return `LEASE_LOST` and never recreate the file. |
 | Download | Store only a reference in the receipt. Recheck the live assignment on every replay and stream the same file from the start. |
@@ -455,23 +460,31 @@ The Slave checks out each commit in a separate working directory. Task B starts 
 
 ### 3.2 Claiming work and renewing a lease
 
-The Master serializes `ClaimTask` for each project under Section 2.3.
+#### Waiting for an assignment
+
+An idle Slave opens `WaitForTask` with its `project_id` and a fresh `request_id`. The Master checks access and receive capacity, then evaluates the project. If the Slave has to wait, the stream reports the initial state and sends updates only when that state or the blockers change. The Slave keeps the stream open without polling. The wait leaves the writer free and makes no SQLite writes. A project change or the nearest lease deadline wakes the scheduler. An access list reload triggers a permission check on the open stream.
+
+When work is ready, the Master selects a waiting Slave and commits the lease and claim receipt atomically. It sends `ASSIGNED(task_id, lease_id)` and closes the stream. The Slave immediately calls `ClaimTask` with the original `project_id` and `request_id` to retrieve the full assignment. It adds the Master's remaining lease duration (`expires_at - observed_at`) to the local start time of this short exchange, allowing for clock precision. This excludes the idle wait and accounts for the full round trip.
+
+#### Claim transaction
+
+The Master serializes stream dispatch and standalone `ClaimTask` calls through the same project writer under Section 2.3.
 
 1. Resolve replays, then reclaim expired leases. If this Slave already holds a valid lease in this project, persist the new request ID's binding to that lease before returning the original assignment and current expiry. This does not extend the lease or start another attempt.
 2. Inspect the head of `ReadyQueue` without removing it. Identify the committed deliveries of its direct prerequisites and pin the permitted artifact revisions from the current snapshot. If the queue is empty, use the table below.
 3. Generate a unique `lease_id`. In one SQLite transaction, count one new attempt, set the task to `RUNNING` and bind its post-transition node version to the lease. Save the holder, expiry, bases, assignment and request receipt. Store inputs as delivery references so saved assignments and receipts do not duplicate the input data.
-4. After commit, dequeue the node, update memory and return the assignment. If the transaction fails, leave the node at the head. Execution and uploads occur outside the transaction.
+4. After commit, dequeue the node, update memory and send the binding on the stream or return the full assignment for a standalone claim. If the transaction fails, leave the node at the head. Execution and uploads occur outside the transaction.
 
-For a fresh claim, return the first matching result in this order. An empty queue never triggers maintenance. A future periodic maintenance run alone does not count as scheduled progress.
+For a dispatch or a fresh standalone claim, use the first matching result in this order. An empty queue never triggers maintenance. A future periodic maintenance run alone does not count as scheduled progress.
 
-| Result | Condition | Slave action |
+| Result | Condition | Slave action on the stream |
 | --- | --- | --- |
-| `ASSIGNED` | The Slave holds a valid assignment or a ready task can be leased | Run the assigned task under that lease |
-| `WAIT` | Another attempt or a maintenance review is active | Wait `retry_after_ms` and poll with a new ID |
-| `COMPLETE` | No review is active and every current task is `DONE`. An empty project qualifies. Exclude `DELETED` and `REPLACED` history. | Wait one second and poll with a new ID |
-| `BLOCKED` | Work remains blocked by tasks that need help or have exhausted their retries | Report the reason and relevant IDs when they change. Poll with a new ID after a longer `retry_after_ms` so work resumes after intervention. |
+| `ASSIGNED` | The Slave holds a valid assignment or a ready task can be leased | Retrieve the bound assignment with `ClaimTask` and run it under that lease |
+| `WAIT` | Another attempt or a maintenance review is active | Keep the stream open |
+| `COMPLETE` | No review is active and every current task is `DONE`. An empty project qualifies. Exclude `DELETED` and `REPLACED` history. | Stay connected for later work |
+| `BLOCKED` | Work remains blocked by tasks that need help or have exhausted their retries | Report the blockers and keep the stream open for administrator intervention |
 
-`COMPLETE` describes the project at the time of the claim. The Slave stays available for tasks added later, including between two `AddTask` calls from the user's agent. Shutdown interrupts the wait.
+`COMPLETE` describes the current project state. A new task can arrive immediately, including between two `AddTask` calls from the user's agent. Shutdown interrupts the wait. Standalone `ClaimTask` calls still return immediately and include `retry_after_ms` for `WAIT` and `BLOCKED`.
 
 #### RenewLease
 
@@ -479,7 +492,7 @@ The Slave calls `RenewLease` while it is responsible for an active attempt. A fi
 
 Renewal, expiry reclamation and delivery share the project writer. After checking for a replay, the Master verifies the caller, `RUNNING` state, current lease ID and `now < expires_at` in a SQLite transaction using the Master's clock. It sets the deadline to the later of the current expiry and `now + lease_duration`. It commits the deadline and receipt, updates memory, then replies. The graph version, node version and attempt count stay unchanged.
 
-At or after the deadline, an old lease cannot be renewed. A late renewal or replay of a claim for an expired assignment returns `LEASE_LOST`. The Slave stops that attempt and uses a new request ID to claim again. Replaying a successful renewal never extends the deadline a second time.
+At or after the deadline, an old lease cannot be renewed. A late renewal or replay of a claim for an expired assignment returns `LEASE_LOST`. The Slave stops that attempt and opens a new wait stream with a fresh request ID. Replaying a successful renewal never extends the deadline a second time.
 
 ### 3.3 Delivering execution results
 
@@ -669,7 +682,7 @@ In one SQLite transaction, record the attempt's reason, any question and failure
 
 The list shows one row per task, oldest failure first. Each row includes the task ID, node version, failure time, attempts used and allowed, reason, any help request, current guidance and direct successor IDs. A restart or a maintenance pass cannot retry the task or answer its question.
 
-In the [survey example](#reporting-a-failure), `count` can finish while `pick` waits for an answer. The administrator can see that `pick` blocks `writer`. Once no automatic work remains, a fresh claim returns `BLOCKED` with the failed task ID and reason.
+In the [survey example](#reporting-a-failure), `count` can finish while `pick` waits for an answer. The administrator can see that `pick` blocks `writer`. Once no automatic work remains, the Master sends `BLOCKED` with the failed task ID and reason to waiting Slaves.
 
 **Respond and retry.** An administrator can answer the question or confirm an external fix with `RetryTask`. For example, suppose the list shows `pick` at node version 3.
 
@@ -707,7 +720,7 @@ Before accepting new claims, the Master restores the project from SQLite, the at
 | Maintenance proposal has not committed | Keep the graph unchanged. Reassess at the next scheduled run. |
 | `AddTask` committed before its reply | Restore the task and its dependencies. A replay returns the original task ID. |
 | Maintenance committed before the memory update | Rebuild from the committed graph. Return the recorded result on replay. |
-| Claim committed but the response was lost | Replay the live assignment. Return `LEASE_LOST` if the original lease has ended. |
+| Dispatch committed before the stream broke or the claim response was lost | Recover the live assignment with the same request ID. Return `LEASE_LOST` if the original lease has ended. |
 | Renewal committed before the reply | Use the new deadline. A replay cannot extend it again. |
 | Split interrupted before commit | Preserve the original node, edges and lease deadline. No partial subgraph survives. |
 | Split committed before the memory update or reply | Restore the stored child payloads, rebuild the graph and queue from committed edges and replay the saved ID mapping. |
@@ -784,7 +797,7 @@ No agent session needs to survive a restart. Restored work must still pass the v
 | --- | --- |
 | The user confirms the work with their agent, which adds a root task with administrator access | Make the task claimable immediately. Return its ID so the agent can add successors. |
 | The agent adds one task successfully and then names a missing prerequisite in the next call | Preserve the first task and its graph version increment. Reject the second call without adding a node. |
-| Several task additions, deliveries and empty polls occur between maintenance runs | None starts the Maintainer. The timer starts one whole-graph review when due. |
+| Several task additions, deliveries and dispatches occur between maintenance runs | None starts the Maintainer. The timer starts one whole-graph review when due. |
 | The user's agent adds two independent roots | Both enter the queue and two Slaves can claim them in parallel. |
 | Maintainer adds unfinished C as a prerequisite of ready D, which has successors | Preserve D's ID and successors. Remove D from the queue until C reaches `DONE`, then enqueue it once. |
 | D is claimed after maintenance reads the graph, with the same graph version | D's state and node version invalidate the entire proposal. Preserve the assignment and lease. |
@@ -822,22 +835,22 @@ No agent session needs to survive a restart. Restored work must still pass the v
 
 | Scenario | Expected result |
 | --- | --- |
-| Preparation reports `SUCCESS` but its transaction has not committed when a Slave polls | Keep the count task unavailable until preparation reaches `DONE`. Its assignment then includes the preparation result in `inputs`, pins the responses and preserves the original payload. |
-| Two Slaves race for a single ready task | One receives a valid lease. The other receives `WAIT`. |
+| A Slave is waiting while the Master commits `SUCCESS` for the preparation task | Keep the count task unavailable until preparation reaches `DONE`. Its assignment then includes the preparation result in `inputs`, pins the responses and preserves the original payload. |
+| Two Slaves wait for a single ready task | One receives a valid lease. The other receives `WAIT`. |
 | Retry the same `AddTask` after a timeout, then repeat a claim | Create one task and return the same attempt's assignment on replay. |
 | Deletion of A races creation of a task depending on A | At most one succeeds. No dangling dependency remains. |
 | Claim transaction rolls back | The head remains `PENDING` and can be claimed next. |
 | SQLite commits a claim and the Master exits before dequeue | Restore the live `RUNNING` task without putting it back in the queue. |
 | A prerequisite exhausts its retries and all other work stops | Return `BLOCKED` with the failed task ID and reason. |
 | An administrator deletes the last pending leaf and the Master restarts | Keep the deleted node in history. Return `COMPLETE` if all current tasks are `DONE` and no review is running. |
-| A Slave receives `COMPLETE` on an empty project, then the agent adds a root | After one second the same Slave sends a fresh `ClaimTask` with a new ID and can claim the root. |
-| All current tasks are `DONE` and no maintenance review is running | Return `COMPLETE` without waiting for the next maintenance period. The Slave keeps polling until shutdown or an unrecoverable error. |
+| A Slave receives `COMPLETE` on an empty project, then the agent adds a root | The Master binds the root to the waiting Slave and sends `ASSIGNED`. The Slave retrieves the assignment with the same request ID. |
+| All current tasks are `DONE` and no maintenance review is running | Send `COMPLETE` once. Keep the stream open without writing idle receipts or repeating the notification. |
 | Renew several times and restart after the initial deadline but before the last committed deadline | Preserve the original lease. A rolled-back renewal produces no success receipt or extended deadline. |
 | A heartbeat races expiry reclamation | Serialize both operations. At the deadline or later, an expired lease cannot be revived. |
 | A renewal reply is lost and the same heartbeat is retried | Return the live deadline without another extension or version increment. |
 | A new claim ID reuses an active lease, the response is lost and the request is replayed after restart | Return the original assignment while live. After expiry return `LEASE_LOST` even with another task ready. |
 | Retry a rejected deletion after its blocking successor is removed | Return the recorded refusal. Only a new request ID can obtain a new decision. |
-| Retry a `WAIT` response after work becomes ready | Replay `WAIT`. A fresh poll can claim the work. |
+| Retry a standalone `ClaimTask` that returned `WAIT` before work became ready | Replay `WAIT`. A fresh claim can take the work. |
 | Reuse a request ID with different content, or retry after a transient failure before commit | Reject changed content under a recorded key with `REQUEST_CONFLICT`. An uncommitted request can be retried unchanged. |
 
 ### 5.4 Failed tasks and human intervention
@@ -849,7 +862,7 @@ No agent session needs to survive a restart. Restored work must still pass the v
 | An ordinary failure, an expiry and a write conflict consume three allowed attempts | Requeue twice, then list the final failure. An administrator may retry after an external fix without supplying guidance. |
 | A Slave or an administrator from another project tries to list or retry failures | Deny access without exposing details or changing the task. |
 | An administrator retries an explicit help request without an answer | Reject the retry. Keep the question open and the budget unchanged. |
-| All Slaves received `BLOCKED` before the administrator replied | Replaying an old claim still returns `BLOCKED`. A fresh poll can claim the reopened task without restarting a Slave. |
+| All Slaves received `BLOCKED` before the administrator replied | The Master dispatches the reopened task to one waiting Slave. Replaying an old standalone claim still returns `BLOCKED`. |
 | The administrator answers, the Master restarts and the next attempt encounters a transient error | Preserve the reply and original inputs. Issue fresh leases, update `last_failure` and keep the guidance available. Release `writer` once only after `pick` succeeds and `count` is done. |
 | Two administrators answer the same version, or an answer races deletion of a failed leaf | Commit at most one action. Never duplicate a ready entry or delete the reopened task using the old version. |
 | The task fails again before an old reply arrives | Reject a new request against the old version with `STALE_FAILURE`. Replaying a committed request returns its receipt and leaves the new failure open. |

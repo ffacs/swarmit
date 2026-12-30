@@ -2,6 +2,7 @@
 //! The same gateway and Store operations are available to the Web UI.
 use std::{num::NonZeroU16, sync::Arc};
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, metadata::MetadataMap};
 
 use crate::{
@@ -33,6 +34,7 @@ pub struct Master {
     uploads: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     response_limit: usize,
+    shutdown: CancellationToken,
 }
 
 fn credential(metadata: &MetadataMap) -> Result<Credential, AccessError> {
@@ -67,6 +69,7 @@ impl Master {
             uploads: Arc::new(Semaphore::new(64)),
             reads: Arc::new(Semaphore::new(64)),
             response_limit: DEFAULT_RESPONSE_BYTES.get() as usize,
+            shutdown: CancellationToken::new(),
         }
     }
 

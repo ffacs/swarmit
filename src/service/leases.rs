@@ -1,8 +1,107 @@
 use super::*;
 use prost::Message;
-use rpc::claim_task_response::Result as Poll;
+use rpc::{claim_task_response::Result as Poll, wait_for_task_response::Result as Event};
+use tokio::sync::watch;
+use tonic::codegen::BoxStream;
+
+struct DispatchStream {
+    auth: Authorized,
+    access: watch::Receiver<()>,
+    shutdown: CancellationToken,
+    limit: usize,
+    last: Option<Event>,
+    idle: Option<store::Idle>,
+}
+
+impl DispatchStream {
+    async fn next(mut self) -> Result<Option<(rpc::WaitForTaskResponse, Self)>, Status> {
+        loop {
+            if self.last.is_some() {
+                let Some(mut idle) = self.idle.take() else {
+                    // The ID now has a receipt, including when preparation
+                    // failed because the assignment exceeded the limit.
+                    return Ok(None);
+                };
+                let expiry = async {
+                    match idle.expiry {
+                        Some(end) => tokio::time::sleep_until(end.into()).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = self.shutdown.cancelled() => return Err(Status::unavailable("Master stopping")),
+                    _ = self.access.changed() => self.auth.check()?,
+                    result = idle.changes.changed() => result.map_err(|_| Status::unavailable("writer stopped"))?,
+                    _ = expiry => (),
+                }
+            }
+            let limit = self.limit;
+            let (claim, idle) = self
+                .auth
+                .execute(move |s, c| s.dispatch(c, |s| claim_response(s, c, limit)))
+                .await?;
+            self.idle = idle;
+            let event = match claim {
+                store::Claim::Assigned(reply) => {
+                    let Some(Poll::Assigned(task)) = reply.result else {
+                        unreachable!()
+                    };
+                    Event::Assigned(rpc::Dispatch {
+                        task_id: task.task_id,
+                        lease_id: task.lease_id,
+                    })
+                }
+                store::Claim::Wait { .. } => Event::Wait(rpc::Wait::default()),
+                store::Claim::Complete => Event::Complete(rpc::Complete {}),
+                store::Claim::Blocked { blockers, .. } => Event::Blocked(rpc::Blocked {
+                    blockers: blockers.into_iter().map(Into::into).collect(),
+                    retry_after_ms: 0,
+                }),
+            };
+            if self.last.as_ref() != Some(&event) {
+                self.auth.check()?;
+                self.last = Some(event.clone());
+                return Ok(Some((
+                    rpc::WaitForTaskResponse {
+                        result: Some(event),
+                    },
+                    self,
+                )));
+            }
+        }
+    }
+}
 
 impl Master {
+    pub async fn wait_for_task(
+        &self,
+        request: Request<rpc::WaitForTaskRequest>,
+    ) -> Result<Response<BoxStream<rpc::WaitForTaskResponse>>, Status> {
+        self.wait_with_capacity(request, Ok(self.response_limit))
+    }
+
+    pub(super) fn wait_with_capacity(
+        &self,
+        request: Request<rpc::WaitForTaskRequest>,
+        capacity: Result<usize, Status>,
+    ) -> Result<Response<BoxStream<rpc::WaitForTaskResponse>>, Status> {
+        let (auth, _) = self.request(request, Role::Slave, |r| (&r.project_id, &r.request_id))?;
+        self.require_capacity(capacity)?;
+        let stream = DispatchStream {
+            access: auth.access_changes(),
+            auth,
+            shutdown: self.shutdown.clone(),
+            limit: self.response_limit,
+            last: None,
+            idle: None,
+        };
+        Ok(Response::new(Box::pin(futures_util::stream::try_unfold(
+            stream,
+            DispatchStream::next,
+        ))))
+    }
+
     pub async fn claim_task(
         &self,
         request: Request<rpc::ClaimTaskRequest>,
@@ -33,13 +132,7 @@ impl Master {
                 blockers,
                 retry_after_ms,
             } => Poll::Blocked(rpc::Blocked {
-                blockers: blockers
-                    .into_iter()
-                    .map(|b| rpc::Blocker {
-                        task_id: b.task_id,
-                        reason: b.reason,
-                    })
-                    .collect(),
+                blockers: blockers.into_iter().map(Into::into).collect(),
                 retry_after_ms,
             }),
         };
@@ -67,6 +160,15 @@ impl Master {
             expires_at: lease.expires_at,
             observed_at,
         }))
+    }
+}
+
+impl From<store::Blocker> for rpc::Blocker {
+    fn from(blocker: store::Blocker) -> Self {
+        Self {
+            task_id: blocker.task_id,
+            reason: blocker.reason,
+        }
     }
 }
 

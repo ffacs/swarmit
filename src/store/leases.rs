@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -65,6 +66,11 @@ pub enum Claim<T = Assignment> {
     Complete,
 }
 
+pub(crate) struct Idle {
+    pub changes: watch::Receiver<()>,
+    pub expiry: Option<Instant>,
+}
+
 impl Store {
     /// Settle due timers before taking a live status snapshot. A normal
     /// refresh with no expired attempts performs only reads.
@@ -90,12 +96,56 @@ impl Store {
         for update in expired {
             update.publish(project, schedule);
         }
+        self.notify_waiters(project);
         self.try_cleanup_uploads(project);
         Ok(now)
     }
 
     pub fn claim_task(&mut self, call: Call<'_>) -> Result<Claim> {
         self.claim_with(call, usize::MAX, |task, _| Ok(task))
+    }
+
+    /// Check, subscribe or commit the assignment in one writer operation.
+    /// Only a real claim consumes the ID. A reconnect must replay the same
+    /// receipt even if its lease has since expired or been delivered.
+    pub(crate) fn dispatch<T>(
+        &mut self,
+        call: Call<'_>,
+        claim: impl FnOnce(&mut Self) -> Result<Claim<T>>,
+    ) -> Result<(Claim<T>, Option<Idle>)> {
+        call.authorize(Role::Slave)?;
+        let start = Instant::now();
+        let now = self.reclaim_due(call.project)?;
+        if self
+            .schedule(call.project)
+            .is_some_and(|s| s.next_ready().is_some())
+            || self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM attempts
+                 WHERE project_id=?1 AND holder=?2 AND ended_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM receipts WHERE project_id=?1 AND caller_id=?2
+                 AND method='ClaimTask' AND request_id=?3)",
+                [call.project, call.caller, call.request_id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok((claim(self)?, None));
+        }
+        let expires_at: Option<i64> = self.db.query_row(
+            "SELECT min(expires_at) FROM attempts WHERE project_id=?1 AND ended_at IS NULL",
+            [call.project],
+            |r| r.get(0),
+        )?;
+        let expiry =
+            expires_at.and_then(|end| start.checked_add(Duration::from_millis(end.abs_diff(now))));
+        let changes = self
+            .dispatch_changes
+            .entry(call.project.into())
+            .or_default()
+            .subscribe();
+        Ok((
+            empty_queue(&self.db, call.project)?,
+            Some(Idle { changes, expiry }),
+        ))
     }
 
     /// Only the Master's own hard limit can fail a fresh attempt during
@@ -367,7 +417,7 @@ pub(super) fn expire(db: &Connection, project: &str, now: i64) -> Result<Vec<fai
     Ok(updates)
 }
 
-fn empty_queue(db: &Connection, project: &str) -> Result<Claim<Binding>> {
+fn empty_queue<T>(db: &Connection, project: &str) -> Result<Claim<T>> {
     let running = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM attempts WHERE project_id=?1 AND ended_at IS NULL)
          OR EXISTS(SELECT 1 FROM maintenance_runs WHERE project_id=?1 AND result IS NULL)",

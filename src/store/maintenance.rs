@@ -127,6 +127,7 @@ impl Store {
             executions,
         };
         tx.commit()?;
+        self.notify_waiters(project);
         Ok(Some(MaintenanceJob {
             invocation_id,
             input,
@@ -194,6 +195,7 @@ impl Store {
         if let Some(next) = publication {
             *schedule = next;
         }
+        self.notify_waiters(project);
         self.try_cleanup_uploads(project);
         Ok(result)
     }

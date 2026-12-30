@@ -9,6 +9,7 @@ use std::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::sync::watch;
 use tracing::Instrument;
 
 use crate::{
@@ -128,6 +129,7 @@ type Users = HashMap<Credential, Principal>;
 pub struct Authority {
     projects: Arc<HashSet<String>>,
     users: Arc<RwLock<Users>>,
+    changes: watch::Sender<()>,
 }
 
 impl Authority {
@@ -144,6 +146,7 @@ impl Authority {
         let authority = Self {
             projects: Arc::new(names),
             users: Arc::default(),
+            changes: watch::Sender::default(),
         };
         authority.replace(config)?;
         Ok(authority)
@@ -196,6 +199,7 @@ impl Authority {
             users,
         );
         drop(previous);
+        self.changes.send_replace(());
         Ok(())
     }
 
@@ -286,6 +290,10 @@ pub struct Authorized {
 }
 
 impl Authorized {
+    pub(crate) fn access_changes(&self) -> watch::Receiver<()> {
+        self.gateway.authority.changes.subscribe()
+    }
+
     fn call(&self) -> Call<'_> {
         Call {
             caller: &self.caller,

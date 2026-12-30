@@ -49,7 +49,12 @@ pub struct Connection {
 impl Connection {
     pub fn client(self) -> Result<Client> {
         let uri = address(&self.master)?;
-        let mut endpoint = Endpoint::from(uri.clone()).connect_timeout(Duration::from_secs(10));
+        // An idle Slave may have only a pending WaitForTask stream. Detect
+        // broken connections without issuing application-level requests.
+        let mut endpoint = Endpoint::from(uri.clone())
+            .connect_timeout(Duration::from_secs(10))
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(10));
         if uri.scheme_str() == Some("https") {
             let tls = ClientTlsConfig::new();
             let tls = match self.ca_cert {

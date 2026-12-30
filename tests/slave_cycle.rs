@@ -19,7 +19,10 @@ use std::{
 };
 use swarmit::{
     agent::{AgentResult, AgentRole},
-    rpc::{ClaimTaskRequest, ClaimTaskResponse, claim_task_response::Result as Outcome},
+    rpc::{
+        ClaimTaskRequest, ClaimTaskResponse, Dispatch, WaitForTaskRequest, WaitForTaskResponse,
+        claim_task_response::Result as Claim, wait_for_task_response::Result as Outcome,
+    },
     service::Master,
     slave::{Error, Runner},
     store::{LeasePolicy, Store},
@@ -28,27 +31,37 @@ use tokio::{
     sync::mpsc,
     time::{self, Instant},
 };
+use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tonic::{
     Request, Response,
     body::Body,
-    codegen::{BoxFuture, Service, http},
-    server::{NamedService, UnaryService},
+    codegen::{BoxFuture, BoxStream, Service, http},
+    server::{NamedService, ServerStreamingService, UnaryService},
 };
 
 fn reply(bytes: &[u8]) -> AgentResult {
     AgentResult::parse(AgentRole::Worker, bytes).unwrap()
 }
 
+#[derive(Debug)]
 struct Seen {
     at: Instant,
     key: String,
     outcome: Outcome,
 }
 
+#[derive(Debug)]
+enum Event {
+    Open(String),
+    Notice(Seen),
+    Claim(String),
+    Assignment(Dispatch),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
-    DropWait,
+    DropDispatch,
     LoseRenewal,
     LostRejection,
     FirstRejectionLost,
@@ -74,7 +87,7 @@ struct Observer {
     recovered: CancellationToken,
     renewed: CancellationToken,
     expire_before_reclaim: Option<Arc<AtomicI64>>,
-    claims: mpsc::UnboundedSender<Seen>,
+    claims: mpsc::UnboundedSender<Event>,
 }
 
 impl NamedService for Observer {
@@ -91,6 +104,10 @@ impl Service<http::Request<Body>> for Observer {
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
         let proxy = self.clone();
         Box::pin(async move {
+            if request.uri().path().ends_with("/WaitForTask") {
+                let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                return Ok(grpc.server_streaming(proxy, request).await);
+            }
             if request.uri().path().ends_with("/ClaimTask") {
                 let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
                 return Ok(grpc.unary(proxy, request).await);
@@ -147,6 +164,48 @@ impl Service<http::Request<Body>> for Observer {
     }
 }
 
+impl ServerStreamingService<WaitForTaskRequest> for Observer {
+    type Response = WaitForTaskResponse;
+    type ResponseStream = BoxStream<WaitForTaskResponse>;
+    type Future = BoxFuture<Response<Self::ResponseStream>, tonic::Status>;
+    fn call(&mut self, request: Request<WaitForTaskRequest>) -> Self::Future {
+        let proxy = self.clone();
+        Box::pin(async move {
+            let key = request.get_ref().request_id.clone();
+            proxy.claims.send(Event::Open(key.clone())).unwrap();
+            if proxy.recovered.is_cancelled()
+                && let Some(clock) = &proxy.expire_before_reclaim
+            {
+                clock.store(300_000, Ordering::SeqCst);
+            }
+            let reply = proxy.master.wait_for_task(request).await?;
+            Ok(reply.map(|stream| -> Self::ResponseStream {
+                Box::pin(stream.map(move |item| {
+                    let message = item?;
+                    let outcome = message.result.as_ref().expect("missing wait event");
+                    proxy
+                        .claims
+                        .send(Event::Notice(Seen {
+                            at: Instant::now(),
+                            key: key.clone(),
+                            outcome: outcome.clone(),
+                        }))
+                        .unwrap();
+                    if proxy.mode == Mode::DropDispatch
+                        && matches!(outcome, Outcome::Assigned(_))
+                        && !proxy.recovered.is_cancelled()
+                    {
+                        // Lose the stream after the Master committed the binding.
+                        proxy.recovered.cancel();
+                        return Err(tonic::Status::unavailable("lost dispatch"));
+                    }
+                    Ok(message)
+                }))
+            }))
+        })
+    }
+}
+
 impl UnaryService<ClaimTaskRequest> for Observer {
     type Response = ClaimTaskResponse;
     type Future = BoxFuture<Response<Self::Response>, tonic::Status>;
@@ -154,51 +213,81 @@ impl UnaryService<ClaimTaskRequest> for Observer {
         let proxy = self.clone();
         Box::pin(async move {
             let key = request.get_ref().request_id.clone();
-            if proxy.recovered.is_cancelled()
-                && let Some(clock) = &proxy.expire_before_reclaim
-            {
-                clock.store(300_000, Ordering::SeqCst);
-            }
+            proxy.claims.send(Event::Claim(key)).unwrap();
             let mut reply = proxy.master.claim_task(request).await?;
-            let outcome = reply.get_mut().result.as_mut().unwrap();
+            let Some(Claim::Assigned(task)) = reply.get_mut().result.as_mut() else {
+                panic!("ClaimTask must only replay an existing dispatch")
+            };
             let n = proxy.calls.fetch_add(1, Ordering::SeqCst);
-            match outcome {
-                Outcome::Wait(wait) if proxy.mode == Mode::DropWait => wait.retry_after_ms = 40,
-                Outcome::Blocked(blocked) => blocked.retry_after_ms = 100,
-                Outcome::Assigned(task) if proxy.mode == Mode::LoseRenewal && n < 2 => {
+            match proxy.mode {
+                Mode::LoseRenewal if n < 2 => {
                     task.expires_at = task.observed_at + if n == 0 { 800 } else { 400 };
                 }
-                Outcome::Assigned(task) if proxy.mode.loses_rejection() && n == 0 => {
+                mode if mode.loses_rejection() && n == 0 => {
                     task.expires_at = task.observed_at + 800;
                 }
-                Outcome::Assigned(task) if proxy.mode == Mode::FirstRejectionLost && n == 1 => {
+                Mode::FirstRejectionLost if n == 1 => {
                     task.expires_at = task.observed_at + 2000;
                 }
                 _ => (),
             }
             proxy
                 .claims
-                .send(Seen {
-                    at: Instant::now(),
-                    key,
-                    outcome: outcome.clone(),
-                })
+                .send(Event::Assignment(Dispatch {
+                    task_id: task.task_id.clone(),
+                    lease_id: task.lease_id.clone(),
+                }))
                 .unwrap();
-            if proxy.mode == Mode::DropWait && n < 3 {
-                return Err(tonic::Status::unavailable("lost poll"));
+            if proxy.mode == Mode::DropDispatch && n < 2 {
+                return Err(tonic::Status::unavailable("lost claim reply"));
             }
             Ok(reply)
         })
     }
 }
 
-struct Observations(mpsc::UnboundedReceiver<Seen>, CancellationToken);
+struct Observations(mpsc::UnboundedReceiver<Event>, CancellationToken);
 impl Observations {
-    async fn next(&mut self) -> Seen {
+    async fn event(&mut self) -> Event {
         time::timeout(Duration::from_secs(8), self.0.recv())
             .await
             .unwrap()
             .unwrap()
+    }
+
+    async fn next(&mut self) -> Seen {
+        let Event::Open(key) = self.event().await else {
+            panic!("expected a new wait stream")
+        };
+        self.update(&key).await
+    }
+
+    async fn update(&mut self, key: &str) -> Seen {
+        let Event::Notice(seen) = self.event().await else {
+            panic!("expected an update on the open stream")
+        };
+        assert_eq!(seen.key, key);
+        if let Outcome::Assigned(dispatch) = &seen.outcome {
+            self.fetch(key, dispatch).await;
+        }
+        seen
+    }
+
+    async fn fetch(&mut self, key: &str, dispatch: &Dispatch) {
+        let Event::Claim(replay) = self.event().await else {
+            panic!("expected a short ClaimTask to fetch the assignment")
+        };
+        assert_eq!(replay, key);
+        let Event::Assignment(binding) = self.event().await else {
+            panic!("expected the dispatched lease")
+        };
+        assert_eq!(&binding, dispatch);
+    }
+
+    async fn quiet(&mut self) {
+        if let Ok(event) = time::timeout(Duration::from_millis(1200), self.0.recv()).await {
+            panic!("unexpected activity while waiting for work: {event:?}");
+        }
     }
 }
 
@@ -263,17 +352,19 @@ async fn an_empty_project_accepts_successive_batches_without_restarting_the_slav
     let signal = stop.clone();
     let job = tokio::spawn(async move { runner.run(&signal).await });
 
+    let mut previous = None;
     for name in ["first", "second"] {
         let idle = claims.next().await;
         assert!(matches!(idle.outcome, Outcome::Complete(_)));
+        assert_ne!(previous.as_ref(), Some(&idle.key));
+        claims.quiet().await;
         assert!(calls.none());
         let id = writer
             .call(move |s| Ok(common::add(s, name, b"null", &[])))
             .await
             .unwrap();
-        let assigned = claims.next().await;
-        assert_ne!(assigned.key, idle.key);
-        assert!(assigned.at - idle.at >= Duration::from_secs(1));
+        let assigned = claims.update(&idle.key).await;
+        previous = Some(idle.key);
         let Outcome::Assigned(task) = assigned.outcome else {
             panic!("expected the newly added task")
         };
@@ -283,7 +374,9 @@ async fn an_empty_project_accepts_successive_batches_without_restarting_the_slav
             .await
             .send(reply(br#"{"outcome":"SUCCESS","outputs":null}"#));
     }
-    assert!(matches!(claims.next().await.outcome, Outcome::Complete(_)));
+    let idle = claims.next().await;
+    assert!(matches!(idle.outcome, Outcome::Complete(_)));
+    assert_ne!(previous.as_ref(), Some(&idle.key));
     time::sleep(Duration::from_millis(15)).await;
     cancel_idle(stop, job).await;
     assert!(calls.none());
@@ -292,7 +385,7 @@ async fn an_empty_project_accepts_successive_batches_without_restarting_the_slav
 }
 
 #[tokio::test]
-async fn wait_replays_one_claim_then_blocked_polls_resume_with_admin_guidance() {
+async fn a_lost_dispatch_replays_the_lease_and_a_blocked_stream_resumes_with_admin_guidance() {
     let (master, _, writer, thread) = support::setup(|| {
         let mut s = Store::open(":memory:")?;
         let input = common::add(&mut s, "input", b"null", &[]);
@@ -304,7 +397,7 @@ async fn wait_replays_one_claim_then_blocked_polls_resume_with_admin_guidance() 
         .call(|s| Ok(common::claim(s, "next", "peer")))
         .await
         .unwrap();
-    let (live, mut claims) = observe(master, Mode::DropWait).await;
+    let (live, mut claims) = observe(master, Mode::DropDispatch).await;
     let scratch = tempfile::tempdir().unwrap();
     let (agent, mut calls) = agent::agent();
     let runner = Runner::new(
@@ -318,26 +411,29 @@ async fn wait_replays_one_claim_then_blocked_polls_resume_with_admin_guidance() 
     let job = tokio::spawn(async move { runner.run(&signal).await });
     let wait = claims.next().await;
     assert!(matches!(wait.outcome, Outcome::Wait(_)));
+    claims.quiet().await;
     writer
         .call(move |s| Ok(common::success(s, "next", "finish", &first, b"42")))
         .await
         .unwrap();
 
-    // Even though work is now available, the lost WAIT receipt must be
-    // recovered with its old ID before a new poll can see the assignment.
-    let mut last = wait.at;
-    for _ in 0..3 {
-        let seen = claims.next().await;
-        assert_eq!(seen.key, wait.key);
-        assert!(matches!(seen.outcome, Outcome::Wait(_)));
-        last = seen.at;
-    }
+    // The first dispatch was committed but never reached the Slave.
+    let Event::Notice(lost) = claims.event().await else {
+        panic!("expected a dispatch on the original stream")
+    };
+    assert_eq!(lost.key, wait.key);
+    assert!(matches!(lost.outcome, Outcome::Assigned(_)));
+    assert!(calls.none());
     let assigned = claims.next().await;
-    assert!(assigned.at - last >= Duration::from_millis(40));
-    assert_ne!(assigned.key, wait.key);
+    assert_eq!(assigned.key, wait.key);
+    assert_eq!(assigned.outcome, lost.outcome);
     let Outcome::Assigned(task) = assigned.outcome else {
         panic!()
     };
+    // Two lost ClaimTask responses must replay the very same dispatch.
+    for _ in 0..2 {
+        claims.fetch(&wait.key, &task).await;
+    }
     let first = calls.next().await;
     let ctx: serde_json::Value = serde_json::from_str(&first.request.context).unwrap();
     assert_eq!(ctx["task_id"], task.task_id);
@@ -345,15 +441,13 @@ async fn wait_replays_one_claim_then_blocked_polls_resume_with_admin_guidance() 
         br#"{"outcome":"FAILURE","reason":"consent unknown","help_request":"Approved IDs?"}"#,
     ));
     let blocked = claims.next().await;
-    let again = claims.next().await;
-    assert!(again.at - blocked.at >= Duration::from_millis(100));
-    assert_ne!(blocked.key, again.key);
-    assert_eq!(again.outcome, blocked.outcome);
+    assert_ne!(blocked.key, assigned.key);
     let Outcome::Blocked(details) = blocked.outcome else {
         panic!()
     };
     assert_eq!(details.blockers[0].task_id, task.task_id);
     assert_eq!(details.blockers[0].reason, "consent unknown");
+    claims.quiet().await;
     assert!(calls.none());
 
     writer
@@ -368,12 +462,12 @@ async fn wait_replays_one_claim_then_blocked_polls_resume_with_admin_guidance() 
         })
         .await
         .unwrap();
+    let Outcome::Assigned(resumed) = claims.update(&blocked.key).await.outcome else {
+        panic!("expected a new dispatch after retry")
+    };
+    assert_eq!(resumed.task_id, task.task_id);
+    assert_ne!(resumed.lease_id, task.lease_id);
     let second = calls.next().await;
-    let mut resumed = claims.next().await;
-    while matches!(resumed.outcome, Outcome::Blocked(_)) {
-        resumed = claims.next().await;
-    }
-    assert!(matches!(resumed.outcome, Outcome::Assigned(_)));
     let ctx: serde_json::Value = serde_json::from_str(&second.request.context).unwrap();
     assert_eq!(ctx["guidance"], "Use r42");
     assert_eq!(ctx["last_failure"]["help_request"], "Approved IDs?");
@@ -555,7 +649,7 @@ async fn delayed_rejection(mode: Mode, expire: Expiry) {
 }
 
 #[tokio::test]
-async fn cancellation_interrupts_an_idle_poll_without_starting_a_worker() {
+async fn cancellation_interrupts_an_idle_stream_without_starting_a_worker() {
     let (master, _, _, thread) = support::setup(|| {
         let mut s = Store::open(":memory:")?;
         common::add(&mut s, "job", b"null", &[]);

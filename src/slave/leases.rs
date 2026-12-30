@@ -2,7 +2,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::*;
-use rpc::claim_task_response::Result as Poll;
+use rpc::{claim_task_response::Result as Poll, wait_for_task_response::Result as Event};
 use store::Claim;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +33,45 @@ fn deadline(sent: Instant, observed: i64, expires: i64) -> Result<Instant> {
 }
 
 impl Remote {
+    /// The stream can outlive a lease by any amount. Only the short
+    /// exchange fetching the committed assignment counts toward its TTL.
+    pub(super) async fn wait_for_task(&self, request_id: &str) -> Result<Option<Lease>> {
+        let request = rpc::WaitForTaskRequest {
+            project_id: self.project.clone(),
+            request_id: request_id.into(),
+        };
+        let mut stream = self
+            .client
+            .stream()
+            .wait_for_task(request)
+            .await?
+            .into_inner();
+        let project_id = self.project();
+        while let Some(event) = stream.message().await? {
+            match event.result {
+                Some(Event::Assigned(dispatch)) => {
+                    let Claim::Assigned(lease) = self.claim(request_id).await? else {
+                        return Err(Error::InvalidReply("missing dispatched lease"));
+                    };
+                    let binding = &lease.task.binding;
+                    if binding.task_id != dispatch.task_id || binding.lease_id != dispatch.lease_id
+                    {
+                        return Err(Error::InvalidReply("mismatched dispatched lease"));
+                    }
+                    return Ok(Some(*lease));
+                }
+                Some(Event::Complete(_)) => tracing::info!(project_id, "project complete"),
+                Some(Event::Blocked(blocked)) => {
+                    tracing::warn!(project_id, tasks = ?blocked.blockers, "project blocked");
+                }
+                Some(Event::Wait(_)) => (),
+                None => return Err(Error::InvalidReply("missing dispatch event")),
+            }
+        }
+        // A failed preparation consumes this ID without issuing a lease.
+        Ok(None)
+    }
+
     /// Keep the same ID while recovering a lost reply. WAIT, BLOCKED and
     /// COMPLETE are receipts too. A new poll needs a fresh ID.
     pub async fn claim(&self, request_id: &str) -> Result<Claim<Box<Lease>>> {
