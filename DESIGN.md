@@ -540,6 +540,8 @@ For a dispatch or a fresh standalone claim, use the first matching result in thi
 
 `COMPLETE` describes the current project state. A new task can arrive immediately, including between two `AddTask` calls from the user's agent. Shutdown interrupts the wait. Standalone `ClaimTask` calls still return immediately and include `retry_after_ms` for `WAIT` and `BLOCKED`.
 
+If the full blocker list exceeds the response limit, both calls set `truncated` and send the leading complete entries that fit. A single large reason can leave this list empty. The stream stays open for new work. Administrators can still inspect each full failure in the task's execution history.
+
 #### RenewLease
 
 The Slave calls `RenewLease` while it is responsible for an active attempt. A five-minute lease renewed once per minute is one example. A brief disconnect leaves the lease intact until its deadline. After reconnecting, the same Slave can renew directly with its task and lease IDs.

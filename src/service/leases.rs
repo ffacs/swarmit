@@ -71,10 +71,9 @@ impl DispatchStream {
                 }
                 store::Claim::Wait { .. } => Event::Wait(rpc::Wait::default()),
                 store::Claim::Complete => Event::Complete(rpc::Complete {}),
-                store::Claim::Blocked { blockers, .. } => Event::Blocked(rpc::Blocked {
-                    blockers: blockers.into_iter().map(Into::into).collect(),
-                    retry_after_ms: 0,
-                }),
+                store::Claim::Blocked { blockers, .. } => {
+                    Event::Blocked(blocked(blockers, 0, limit))
+                }
             };
             if self.last.as_ref() != Some(&event) {
                 self.auth.check()?;
@@ -152,10 +151,7 @@ impl Master {
             store::Claim::Blocked {
                 blockers,
                 retry_after_ms,
-            } => Poll::Blocked(rpc::Blocked {
-                blockers: blockers.into_iter().map(Into::into).collect(),
-                retry_after_ms,
-            }),
+            } => Poll::Blocked(blocked(blockers, retry_after_ms, limit)),
         };
         auth.check()?;
         Ok(Response::new(rpc::ClaimTaskResponse {
@@ -182,6 +178,36 @@ impl Master {
             observed_at,
         }))
     }
+}
+
+// Both response envelopes use field 3. Account for its length prefix as
+// well as each repeated message. Only shorten the wire view, never receipts.
+fn blocked(blockers: Vec<store::Blocker>, retry_after_ms: u32, limit: usize) -> rpc::Blocked {
+    use prost::encoding::{encoded_len_varint, message};
+
+    let mut reply = rpc::Blocked {
+        retry_after_ms,
+        ..Default::default()
+    };
+    let mut size = reply.encoded_len();
+    let count = blockers.len();
+    for blocker in blockers {
+        let item = blocker.into();
+        size += message::encoded_len(1, &item);
+        // Reserve the two bytes of truncated=true until the last entry.
+        let body = size
+            + if reply.blockers.len() + 1 < count {
+                2
+            } else {
+                0
+            };
+        if 1 + encoded_len_varint(body as u64) + body > limit {
+            reply.truncated = true;
+            break;
+        }
+        reply.blockers.push(item);
+    }
+    reply
 }
 
 impl From<store::Blocker> for rpc::Blocker {

@@ -470,6 +470,81 @@ async fn failed_preparation_ends_the_wait_and_a_fresh_id_gets_the_next_task() {
 }
 
 #[tokio::test]
+async fn blocked_replies_fit_even_when_a_single_reason_is_too_large_and_waiters_stay_live() {
+    use swarmit::service::ResponseLimit;
+    let (server, _, writer, thread) = setup(|| Store::open(":memory:")).await;
+    let mut live =
+        Running::start(server.with_response_limit(ResponseLimit::new(1024).unwrap())).await;
+    let client = &mut live.client;
+    let mut ids = vec![];
+    for (key, size) in [("first", 520), ("second", 520), ("large", 2048)] {
+        ids.push(add(client, key, b"null".to_vec(), vec![]).await);
+        let task = claim(client, "worker", key).await;
+        let mut failure = delivery(&task, key, Outcome::Failure);
+        failure.reason = Some("x".repeat(size));
+        failure.help_request = Some("Review?".into());
+        client
+            .deliver_task(request("worker", failure))
+            .await
+            .unwrap();
+    }
+    let mut stream = wait(client, "next", "idle").await;
+    let Event::Blocked(first) = event(&mut stream).await else {
+        panic!()
+    };
+    assert!(first.truncated);
+    assert_eq!(first.blockers.len(), 1);
+    assert_eq!(first.blockers[0].task_id, ids[0]);
+    assert_eq!(first.blockers[0].reason.len(), 520);
+    let poll = ClaimTaskRequest {
+        project_id: project(),
+        request_id: "poll".into(),
+    };
+    let Some(Poll::Blocked(snapshot)) = client
+        .claim_task(request("worker", poll.clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .result
+    else {
+        panic!()
+    };
+    assert!(snapshot.truncated && snapshot.retry_after_ms > 0);
+    assert_eq!(snapshot.blockers, first.blockers);
+    delete(client, "one", &ids[0], Some(3)).await;
+    let Event::Blocked(second) = event(&mut stream).await else {
+        panic!()
+    };
+    assert_eq!(second.blockers[0].task_id, ids[1]);
+    delete(client, "two", &ids[1], Some(3)).await;
+    let Event::Blocked(large) = event(&mut stream).await else {
+        panic!()
+    };
+    assert!(large.truncated && large.blockers.is_empty());
+    let failures = writer
+        .call(|s| s.list_failed_tasks(common::admin("details")))
+        .await
+        .unwrap();
+    assert_eq!(failures[0].failure.reason.len(), 2048);
+    assert_eq!(
+        client
+            .claim_task(request("worker", poll))
+            .await
+            .unwrap()
+            .into_inner()
+            .result,
+        Some(Poll::Blocked(snapshot))
+    );
+    let fresh = add(client, "fresh", b"true".to_vec(), vec![]).await;
+    let Event::Assigned(dispatch) = event(&mut stream).await else {
+        panic!()
+    };
+    assert_eq!(dispatch.task_id, fresh);
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_idle_stream_reports_a_blocker_and_receives_new_work_after_deletion() {
     let (server, _, _, thread) = setup(|| Store::open(":memory:")).await;
     let mut live = Running::start(server).await;

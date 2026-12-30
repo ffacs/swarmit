@@ -70,7 +70,7 @@ impl Remote {
                 }
                 Some(Event::Complete(_)) => tracing::info!(project_id, "project complete"),
                 Some(Event::Blocked(blocked)) => {
-                    tracing::warn!(project_id, tasks = ?blocked.blockers, "project blocked");
+                    tracing::warn!(project_id, tasks = ?blocked.blockers, truncated = blocked.truncated, "project blocked");
                 }
                 Some(Event::Wait(_)) => (),
                 None => return Err(Error::InvalidReply("missing dispatch event")),

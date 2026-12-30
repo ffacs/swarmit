@@ -304,6 +304,9 @@ message Blocked {
   repeated Blocker blockers = 1;
   reserved 2, 3;
   uint32 retry_after_ms = 4;
+  // Only the leading complete entries that fit the response are included.
+  // Even an empty list with truncated=true means the project is blocked.
+  bool truncated = 5;
 }
 
 message Blocker {
