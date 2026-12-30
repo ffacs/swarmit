@@ -514,7 +514,7 @@ export const TOOL_DEFINITIONS = [
     name: "swarmit_task_result",
     readOnly: true,
     description:
-      "Inspect a completed (DONE) task's JSON outputs, delivery ID, published attachment descriptors, integration snapshot, and published artifact revisions (requires admin role).",
+      "Inspect a completed (DONE) task's JSON outputs, delivery ID, published attachment descriptors, integration snapshot, and published artifact revisions (requires admin role). Pass max_output_bytes to truncate very large outputs.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -527,6 +527,42 @@ export const TOOL_DEFINITIONS = [
       required: ["task_id"],
       properties: {
         task_id: { type: "string", description: "Completed task ID." },
+        max_output_bytes: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional cap in bytes; when outputs exceed this size, returns outputs_preview + outputs_truncated=true instead of full outputs.",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
+    name: "swarmit_task_read_attachment",
+    readOnly: true,
+    description:
+      "Read a SHA-256-verified UTF-8 text preview of one published attachment from a completed task without writing to disk (requires admin role). Reports encoding=\"binary\" for binary files.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_id", "attachment"],
+      properties: {
+        task_id: { type: "string", description: "Completed task ID." },
+        attachment: {
+          type: "string",
+          description: "Attachment filename or attachment_id from swarmit_task_result.",
+        },
+        max_bytes: {
+          type: "integer",
+          minimum: 1,
+          maximum: 1048576,
+          description: "Maximum UTF-8 bytes to return (default 65536, max 1048576).",
+        },
         request_id: REQUEST_ID_PROP,
       },
     },
@@ -950,7 +986,38 @@ export function buildCliInvocation(toolName, rawArgs, config) {
 
     case "swarmit_task_result": {
       const taskId = assertNonBlankString(args.task_id, "task_id");
-      return { argv: ["task", "result", ...common, "--", taskId], stdin: undefined };
+      const argv = ["task", "result"];
+      if (args.max_output_bytes !== undefined) {
+        if (
+          typeof args.max_output_bytes !== "number" ||
+          !Number.isSafeInteger(args.max_output_bytes) ||
+          args.max_output_bytes < 1
+        ) {
+          throw new ValidationError("max_output_bytes must be a positive safe integer");
+        }
+        argv.push("--max-output-bytes", String(args.max_output_bytes));
+      }
+      argv.push(...common, "--", taskId);
+      return { argv, stdin: undefined };
+    }
+
+    case "swarmit_task_read_attachment": {
+      const taskId = assertNonBlankString(args.task_id, "task_id");
+      const attachment = assertNonBlankString(args.attachment, "attachment");
+      const argv = ["task", "read-attachment"];
+      if (args.max_bytes !== undefined) {
+        if (
+          typeof args.max_bytes !== "number" ||
+          !Number.isSafeInteger(args.max_bytes) ||
+          args.max_bytes < 1 ||
+          args.max_bytes > 1_048_576
+        ) {
+          throw new ValidationError("max_bytes must be an integer between 1 and 1048576");
+        }
+        argv.push("--max-bytes", String(args.max_bytes));
+      }
+      argv.push(...common, "--", taskId, attachment);
+      return { argv, stdin: undefined };
     }
 
     case "swarmit_task_add": {

@@ -262,3 +262,89 @@ async fn downloading_pages_works_when_neither_the_result_nor_the_full_manifest_f
     live.close().await;
     f.thread.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn result_supports_output_truncation_and_read_attachment_previews_text_and_binary() {
+    let f = fixture().await;
+    let text_bytes = "第一行报告\n第二行详细内容\n".as_bytes();
+    let bin_bytes = [0u8, 159, 146, 150, 255];
+    let mut report_header = header(&f.a, "brief", text_bytes);
+    report_header.name = "brief.txt".into();
+    let report = upload(&f.server, "worker", &report_header, &[text_bytes])
+        .await
+        .unwrap();
+    let binary = upload(
+        &f.server,
+        "worker",
+        &header(&f.a, "raw", &bin_bytes),
+        &[&bin_bytes],
+    )
+    .await
+    .unwrap();
+    let big_outputs = format!(r#"{{"summary":"{}"}}"#, "x".repeat(200));
+    let id = f.a.task_id.as_str();
+    f.server
+        .deliver_task(request(
+            "worker",
+            DeliverTaskRequest {
+                task_id: id.into(),
+                lease_id: f.a.lease_id.clone(),
+                project_id: "survey".into(),
+                request_id: "save".into(),
+                outcome: Outcome::Success.into(),
+                outputs: Some(big_outputs.clone().into_bytes()),
+                attachment_ids: vec![report.attachment_id.clone(), binary.attachment_id.clone()],
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+
+    let live = grpc::Running::start(f.server.clone()).await;
+    let dir = f.dir.path();
+    let owner = || cli::client(dir, &live.endpoint, "owner");
+
+    // --max-output-bytes truncates large outputs cleanly
+    let truncated =
+        cli::json(owner().args(["task", "result", id, "--max-output-bytes", "24"])).await;
+    assert_eq!(truncated["outputs_truncated"], true);
+    assert_eq!(truncated["outputs_total_bytes"], big_outputs.len());
+    assert_eq!(truncated["outputs_preview"].as_str().unwrap().len(), 24);
+    assert!(truncated.get("outputs").is_none());
+
+    // Read full UTF-8 attachment by filename
+    let full_text = cli::json(owner().args(["task", "read-attachment", id, "brief.txt"])).await;
+    assert_eq!(full_text["encoding"], "utf-8");
+    assert_eq!(full_text["truncated"], false);
+    assert_eq!(full_text["content"], "第一行报告\n第二行详细内容\n");
+
+    // Read truncated UTF-8 attachment without splitting multi-byte characters
+    let partial = cli::json(owner().args([
+        "task",
+        "read-attachment",
+        id,
+        &report.attachment_id,
+        "--max-bytes",
+        "7",
+    ]))
+    .await;
+    assert_eq!(partial["encoding"], "utf-8");
+    assert_eq!(partial["truncated"], true);
+    assert_eq!(partial["content"], "第一");
+    assert_eq!(partial["bytes_returned"], 6);
+
+    // Binary attachment is safely detected without dumping garbage
+    let bin = cli::json(owner().args(["task", "read-attachment", id, "raw.bin"])).await;
+    assert_eq!(bin["encoding"], "binary");
+    assert!(bin["content"].is_null());
+
+    // Missing attachment returns clear structured error
+    cli::failure(
+        owner().args(["task", "read-attachment", id, "missing.txt"]),
+        "UNAVAILABLE_ATTACHMENT",
+    )
+    .await;
+
+    live.close().await;
+    f.thread.shutdown().await.unwrap();
+}

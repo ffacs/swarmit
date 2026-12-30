@@ -53,7 +53,9 @@ pub enum Command {
         project: Project,
     },
     /// Inspect a completed task's JSON outputs, files and published revisions.
-    Result(result::Task),
+    Result(result::ResultArgs),
+    /// Read a bounded UTF-8 text preview of one published attachment without writing to disk.
+    ReadAttachment(result::ReadAttachment),
     /// Download all published attachments without overwriting existing files.
     Download {
         #[command(flatten)]
@@ -74,7 +76,9 @@ impl Command {
             Self::PatchRebuild(args) => args.project.json,
             Self::Delete(args) => args.project.json,
             Self::Cancel(args) => args.project.json,
-            Self::Result(task) | Self::Download { task, .. } => task.project.json,
+            Self::Result(args) => args.task.project.json,
+            Self::ReadAttachment(args) => args.project.json,
+            Self::Download { task, .. } => task.project.json,
             Self::Show { project, .. }
             | Self::History { project, .. }
             | Self::Export { project, .. }
@@ -90,7 +94,8 @@ impl Command {
             Self::PatchRebuild(args) => args.run().await,
             Self::Delete(args) => args.run().await,
             Self::Cancel(args) => args.run().await,
-            Self::Result(task) => task.run(None).await,
+            Self::Result(args) => args.run().await,
+            Self::ReadAttachment(args) => args.run().await,
             Self::Download { task, output } => task.run(Some(output)).await,
             Self::Show { task_id, project } => {
                 let s = project.open()?;

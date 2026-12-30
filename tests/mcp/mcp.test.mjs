@@ -227,8 +227,8 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
   const all = listTools({ readOnly: false });
   const ro = listTools({ readOnly: true });
   assert.equal(all.length, TOOL_DEFINITIONS.length);
-  assert.equal(all.length, 17);
-  assert.equal(ro.length, 10);
+  assert.equal(all.length, 18);
+  assert.equal(ro.length, 11);
   assert.deepEqual(
     ro.map((t) => t.name),
     [
@@ -242,6 +242,7 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
       "swarmit_task_failures",
       "swarmit_task_export",
       "swarmit_task_result",
+      "swarmit_task_read_attachment",
     ],
   );
 
@@ -315,7 +316,7 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
 
     // 2. List tools
     const listed = await client.request(4, "tools/list");
-    assert.equal(listed.result.tools.length, 17);
+    assert.equal(listed.result.tools.length, 18);
 
     // 3. Status & metrics
     const statusRes = await client.request(5, "tools/call", {
@@ -427,10 +428,19 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     const resultOut = JSON.parse(
       (await client.request(10, "tools/call", {
         name: "swarmit_task_result",
-        arguments: { task_id: "done-1" },
+        arguments: { task_id: "done-1", max_output_bytes: 2048 },
       })).result.content[0].text,
     );
-    assert.deepEqual(resultOut.argv.slice(0, 2), ["task", "result"]);
+    assert.deepEqual(resultOut.argv.slice(0, 4), ["task", "result", "--max-output-bytes", "2048"]);
+
+    const readAttOut = JSON.parse(
+      (await client.request("10b", "tools/call", {
+        name: "swarmit_task_read_attachment",
+        arguments: { task_id: "done-1", attachment: "brief.txt", max_bytes: 4096 },
+      })).result.content[0].text,
+    );
+    assert.deepEqual(readAttOut.argv.slice(0, 4), ["task", "read-attachment", "--max-bytes", "4096"]);
+    assert.deepEqual(readAttOut.argv.slice(-3), ["--", "done-1", "brief.txt"]);
 
     // 6. task_add with payload_json preserving >2^53 integer, depends_on, and scope
     const addRes = await client.request(11, "tools/call", {
@@ -625,7 +635,7 @@ test("MCP server reports missing startup config as isError and honors --read-onl
   });
 
   const listed = await client.request(1, "tools/list");
-  assert.equal(listed.result.tools.length, 10);
+  assert.equal(listed.result.tools.length, 11);
 
   const denied = await client.request(2, "tools/call", {
     name: "swarmit_task_delete",
