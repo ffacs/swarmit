@@ -183,9 +183,16 @@ impl Master {
     }
 }
 
+struct LeaseGuard {
+    binding: store::Binding,
+    expires_at: i64,
+    changes: tokio::sync::watch::Receiver<u64>,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+}
+
 struct Outgoing {
     auth: Authorized,
-    binding: Option<store::Binding>,
+    lease: Option<LeaseGuard>,
     reads: Arc<Semaphore>,
     reader: Option<store::DownloadReader>,
 }
@@ -207,9 +214,21 @@ impl Outgoing {
         // A busy writer must not turn finished reads into an unbounded queue.
         let result = file_io(move || Ok((reader.next()?, slot))).await;
         // A client can pause before polling or lose its lease during disk I/O.
-        // Check the live binding immediately before releasing each chunk.
-        if let Some(binding) = &self.binding {
-            check_transfer(&self.auth, binding, false).await?;
+        // Only round-trip to the Writer when project state changed or the
+        // observed lease deadline has been reached.
+        if let Some(guard) = &mut self.lease {
+            let changed = guard.changes.has_changed().unwrap_or(true);
+            let now = (guard.clock)();
+            if changed || now >= guard.expires_at {
+                let _ = guard.changes.borrow_and_update();
+                let binding = guard.binding.clone();
+                guard.expires_at = self
+                    .auth
+                    .execute(move |s, c| s.check_transfer_expiry(c, &binding))
+                    .await?;
+            } else {
+                self.auth.check()?;
+            }
         } else {
             self.auth.check()?;
         }
@@ -233,10 +252,25 @@ impl Master {
             lease_id: body.lease_id,
         };
         let key = binding.clone();
-        let download = auth
-            .execute(move |s, c| s.download_attachment(c, &key, &body.attachment_id))
+        let (download, expires_at, changes, clock) = auth
+            .execute(move |s, c| {
+                let (download, expires_at) =
+                    s.download_attachment_with_expiry(c, &key, &body.attachment_id)?;
+                Ok((
+                    download,
+                    expires_at,
+                    s.subscribe_status(c.project),
+                    s.clock(),
+                ))
+            })
             .await?;
-        Ok(self.stream_file(auth, Some(binding), download, available))
+        let lease = LeaseGuard {
+            binding,
+            expires_at,
+            changes,
+            clock,
+        };
+        Ok(self.stream_file(auth, Some(lease), download, available))
     }
 
     pub async fn download_task_attachment(
@@ -256,13 +290,13 @@ impl Master {
     fn stream_file(
         &self,
         auth: Authorized,
-        binding: Option<store::Binding>,
+        lease: Option<LeaseGuard>,
         download: store::Download,
         available: usize,
     ) -> Response<tonic::codegen::BoxStream<rpc::AttachmentChunk>> {
         let stream = Outgoing {
             auth,
-            binding,
+            lease,
             reads: self.reads.clone(),
             reader: Some(download.reader(available)),
         };

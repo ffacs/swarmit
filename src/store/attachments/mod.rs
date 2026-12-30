@@ -191,10 +191,17 @@ impl Store {
     /// Preflight and in-flight checks are not renewals. Observing a deadline
     /// must still fence the old lease if the Master clock is later corrected.
     pub fn check_transfer(&mut self, call: Call<'_>, binding: &Binding) -> Result<()> {
+        self.check_transfer_expiry(call, binding).map(|_| ())
+    }
+
+    pub(crate) fn check_transfer_expiry(
+        &mut self,
+        call: Call<'_>,
+        binding: &Binding,
+    ) -> Result<i64> {
         call.authorize(Role::Slave)?;
         let now = self.reclaim_due(call.project)?;
-        leases::live_expiry(&self.db, call, binding, now)?;
-        Ok(())
+        leases::live_expiry(&self.db, call, binding, now)
     }
 }
 

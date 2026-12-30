@@ -227,7 +227,7 @@ pub struct Store {
     status_changes: HashMap<String, tokio::sync::watch::Sender<u64>>,
     maintenance_timers: HashMap<String, std::sync::Weak<()>>,
     maintenance_inputs: HashMap<String, std::sync::Arc<MaintenanceInput>>,
-    clock: Box<dyn Fn() -> i64 + Send + Sync>,
+    clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
     observed_at: i64,
     policy: LeasePolicy,
     storage: Option<std::sync::Arc<attachments::Storage>>,
@@ -468,13 +468,17 @@ impl Store {
             maintenance_timers: HashMap::new(),
             maintenance_inputs: HashMap::new(),
             policy,
-            clock: Box::new(clock),
+            clock: std::sync::Arc::new(clock),
             observed_at,
         })
     }
 
     pub fn schedule(&self, project: &str) -> Option<&Schedule> {
         self.schedules.get(project)
+    }
+
+    pub(crate) fn clock(&self) -> std::sync::Arc<dyn Fn() -> i64 + Send + Sync> {
+        self.clock.clone()
     }
 
     /// Read in the same writer operation as a successful claim or renewal.

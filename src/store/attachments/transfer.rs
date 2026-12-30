@@ -115,8 +115,7 @@ pub(in crate::store) fn inputs(
 /// Returned to the transport, which opens and streams the file off the
 /// writer thread and calls check_transfer while the download is active.
 pub struct Download {
-    storage: Arc<Storage>,
-    key: String,
+    path: PathBuf,
     descriptor: Attachment,
 }
 
@@ -181,9 +180,13 @@ impl Download {
     }
 
     fn open_checked(&self) -> Result<File> {
-        let path = self
-            .storage
-            .checked_path(&self.key, self.descriptor.size_bytes)?;
+        #[cfg(not(unix))]
+        {
+            let meta = fs::symlink_metadata(&self.path).map_err(file_error)?;
+            if !meta.is_file() || meta.len() != self.descriptor.size_bytes {
+                return Err(Error::InconsistentStorage);
+            }
+        }
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -191,7 +194,7 @@ impl Download {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let file = options.open(path).map_err(file_error)?;
+        let file = options.open(&self.path).map_err(file_error)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.len() != self.descriptor.size_bytes {
             return Err(Error::InconsistentStorage);
@@ -228,16 +231,19 @@ fn authorized_file(
     binding: &Binding,
     id: &str,
     now: i64,
-) -> Result<(Attachment, String)> {
-    leases::live_expiry(db, call, binding, now)?;
-    db.query_row(
-        "SELECT attachment_id,name,size_bytes,sha256,storage_key FROM current_input_files
-         WHERE project_id=?1 AND consumer_id=?2 AND attachment_id=?3",
-        [call.project, &binding.task_id, id],
-        |row| Ok((descriptor(row)?, row.get(4)?)),
-    )
-    .optional()?
-    .ok_or_else(|| Rejection::UnavailableAttachment.into())
+) -> Result<(Attachment, String, i64)> {
+    let expires_at = leases::live_expiry(db, call, binding, now)?;
+    let (file, key) = db
+        .prepare_cached(
+            "SELECT attachment_id,name,size_bytes,sha256,storage_key FROM current_input_files
+             WHERE project_id=?1 AND consumer_id=?2 AND attachment_id=?3",
+        )?
+        .query_row([call.project, &binding.task_id, id], |row| {
+            Ok((descriptor(row)?, row.get(4)?))
+        })
+        .optional()?
+        .ok_or(Rejection::UnavailableAttachment)?;
+    Ok((file, key, expires_at))
 }
 
 impl Store {
@@ -270,26 +276,38 @@ impl Store {
         binding: &Binding,
         id: &str,
     ) -> Result<Download> {
+        self.download_attachment_with_expiry(call, binding, id)
+            .map(|(download, _)| download)
+    }
+
+    pub(crate) fn download_attachment_with_expiry(
+        &mut self,
+        call: Call<'_>,
+        binding: &Binding,
+        id: &str,
+    ) -> Result<(Download, i64)> {
         call.authorize(Role::Slave)?;
         let storage = self.storage.clone().ok_or(Error::StorageUnavailable)?;
+        let mut fresh = None;
         let reference = self.write(
             call,
             Role::Slave,
             "DownloadAttachment",
             &(binding, id),
             |db, _, now| {
-                let (file, _) = authorized_file(db, call, binding, id, now)?;
-                Ok((file.attachment_id, |_: &mut Schedule| {}))
+                let (file, key, expires_at) = authorized_file(db, call, binding, id, now)?;
+                let attachment_id = file.attachment_id.clone();
+                fresh = Some((file, key, expires_at));
+                Ok((attachment_id, |_: &mut Schedule| {}))
             },
         )?;
         // A successful receipt is a reference, never a reusable grant.
-        let (descriptor, key) =
-            authorized_file(&self.db, call, binding, &reference, self.observed_at)?;
-        Ok(Download {
-            storage,
-            key,
-            descriptor,
-        })
+        let (descriptor, key, expires_at) = match fresh {
+            Some(found) => found,
+            None => authorized_file(&self.db, call, binding, &reference, self.observed_at)?,
+        };
+        let path = storage.path(&key)?;
+        Ok((Download { path, descriptor }, expires_at))
     }
 
     pub fn download_task_attachment(
@@ -299,24 +317,23 @@ impl Store {
         id: &str,
     ) -> Result<Download> {
         call.authorize(Role::Admin)?;
-        let (descriptor, key) = self
+        let storage = self.storage.as_ref().ok_or(Error::StorageUnavailable)?;
+        let (descriptor, key): (Attachment, String) = self
             .db
-            .query_row(
+            .prepare_cached(
                 "SELECT f.attachment_id,f.name,f.size_bytes,f.sha256,f.storage_key
                  FROM deliveries d JOIN delivery_attachments a USING(project_id,delivery_id)
                  JOIN attachments f USING(project_id,attachment_id)
                  WHERE d.project_id=?1 AND d.task_id=?2 AND d.status='DONE'
                    AND f.attachment_id=?3 AND f.task_id=d.task_id AND f.lease_id=d.lease_id",
-                [call.project, task, id],
-                |row| Ok((descriptor(row)?, row.get(4)?)),
-            )
+            )?
+            .query_row([call.project, task, id], |row| {
+                Ok((descriptor(row)?, row.get(4)?))
+            })
             .optional()?
             .ok_or(Rejection::UnavailableAttachment)?;
-        Ok(Download {
-            storage: self.storage.clone().ok_or(Error::StorageUnavailable)?,
-            key,
-            descriptor,
-        })
+        let path = storage.path(&key)?;
+        Ok(Download { path, descriptor })
     }
 
     pub(in crate::store) fn try_cleanup_uploads(&mut self, project: &str) {
