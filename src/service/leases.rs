@@ -56,13 +56,22 @@ impl DispatchStream {
                         None => std::future::pending().await,
                     }
                 };
-                tokio::select! {
-                    biased;
-                    _ = self.shutdown.cancelled() => return Err(Status::unavailable("Master stopping")),
-                    _ = self.access.changed() => self.auth.check()?,
-                    result = idle.changes.changed() => result.map_err(|_| Status::unavailable("writer stopped"))?,
-                    _ = idle.ready.notified() => wake.0 = Some(idle.ready.clone()),
-                    _ = expiry => (),
+                tokio::pin!(expiry);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = self.shutdown.cancelled() => return Err(Status::unavailable("Master stopping")),
+                        _ = self.access.changed() => self.auth.check()?,
+                        result = idle.changes.changed() => {
+                            result.map_err(|_| Status::unavailable("writer stopped"))?;
+                            break;
+                        }
+                        _ = idle.ready.notified() => {
+                            wake.0 = Some(idle.ready.clone());
+                            break;
+                        }
+                        _ = &mut expiry => break,
+                    }
                 }
             }
             let limit = self.limit;

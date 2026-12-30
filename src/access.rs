@@ -3,7 +3,10 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use russh::keys::{Algorithm, PublicKey};
@@ -57,7 +60,7 @@ pub enum ConfigError {
 
 /// Fingerprint of the public key whose signature the SSH transport verified.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct Credential(String);
+pub struct Credential(Arc<str>);
 
 impl fmt::Debug for Credential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -67,7 +70,7 @@ impl fmt::Debug for Credential {
 
 impl Credential {
     pub fn from_key(key: &PublicKey) -> Self {
-        Self(crate::ssh::fingerprint(key))
+        Self(crate::ssh::fingerprint(key).into())
     }
 
     pub fn sha256(&self) -> &str {
@@ -94,6 +97,7 @@ struct Membership {
     role: String,
 }
 
+#[derive(PartialEq, Eq)]
 struct Principal {
     id: Arc<str>,
     roles: Option<HashMap<String, Role>>,
@@ -106,6 +110,7 @@ type Users = HashMap<Credential, Principal>;
 pub struct Authority {
     projects: Arc<HashSet<String>>,
     users: Arc<RwLock<Users>>,
+    generation: Arc<AtomicU64>,
     changes: watch::Sender<()>,
 }
 
@@ -176,6 +181,7 @@ impl Authority {
         Ok(Self {
             projects: Arc::new(names),
             users: Arc::default(),
+            generation: Arc::new(AtomicU64::new(0)),
             changes: watch::Sender::default(),
         })
     }
@@ -210,7 +216,7 @@ impl Authority {
                     return Err(ConfigError::Invalid);
                 }
             }
-            let key = Credential(account.key_sha256);
+            let key = Credential(account.key_sha256.into());
             if users
                 .insert(
                     key,
@@ -228,10 +234,13 @@ impl Authority {
     }
 
     fn publish(&self, users: Users) -> Result<(), ConfigError> {
-        let previous = std::mem::replace(
-            &mut *self.users.write().map_err(|_| ConfigError::Unavailable)?,
-            users,
-        );
+        let mut guard = self.users.write().map_err(|_| ConfigError::Unavailable)?;
+        if *guard == users {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut *guard, users);
+        self.generation.fetch_add(1, Ordering::Release);
+        drop(guard);
         drop(previous);
         self.changes.send_replace(());
         Ok(())
@@ -242,7 +251,7 @@ impl Authority {
         credential: &Credential,
         project: &str,
         operation: Role,
-    ) -> Result<(Arc<str>, Role), AccessError> {
+    ) -> Result<(Arc<str>, Role, u64), AccessError> {
         let users = self.users.read().map_err(|_| AccessError::Forbidden)?;
         let principal = users.get(credential).ok_or(AccessError::Unauthenticated)?;
         if project.trim().is_empty() {
@@ -254,7 +263,8 @@ impl Authority {
             None if operation == Role::Slave => Role::Slave,
             None => Role::Admin,
         };
-        Ok((principal.id.clone(), role))
+        let generation = self.generation.load(Ordering::Acquire);
+        Ok((principal.id.clone(), role, generation))
     }
 }
 
@@ -300,7 +310,7 @@ impl Gateway {
         request_id: &str,
         required: Role,
     ) -> Result<Authorized, AccessError> {
-        let (caller, role) = self.authority.resolve(credential, project, required)?;
+        let (caller, role, verified_gen) = self.authority.resolve(credential, project, required)?;
         let request = Authorized {
             gateway: self.clone(),
             credential: credential.clone(),
@@ -308,6 +318,7 @@ impl Gateway {
             role,
             project: project.into(),
             request_id: request_id.into(),
+            verified_gen,
         };
         request
             .call()
@@ -327,6 +338,7 @@ pub struct Authorized {
     role: Role,
     project: Arc<str>,
     request_id: Arc<str>,
+    verified_gen: u64,
 }
 
 impl Authorized {
@@ -353,7 +365,10 @@ impl Authorized {
     }
 
     pub fn check(&self) -> Result<(), AccessError> {
-        let (caller, role) =
+        if self.gateway.authority.generation.load(Ordering::Acquire) == self.verified_gen {
+            return Ok(());
+        }
+        let (caller, role, _) =
             self.gateway
                 .authority
                 .resolve(&self.credential, &self.project, self.role)?;

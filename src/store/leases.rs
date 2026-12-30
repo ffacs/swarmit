@@ -142,13 +142,13 @@ impl Store {
         if waiters.holders.is_empty() {
             return;
         }
-        // Notify one consumer. Each successful claim passes the signal on
-        // while work remains.
-        if self
-            .schedule(project)
-            .is_some_and(|s| s.next_ready().is_some())
-        {
-            waiters.ready.notify_one();
+        // Wake one idle consumer per ready task, capped at the active waiter count.
+        let ready = self.schedule(project).map_or(0, Schedule::ready_count);
+        if ready > 0 {
+            let wake = ready.min(waiters.count().max(1) as usize);
+            for _ in 0..wake {
+                waiters.ready.notify_one();
+            }
             return;
         }
         // A delayed deadline can use the earlier timer. Only transitions
@@ -218,25 +218,33 @@ impl Store {
         if self
             .schedule(call.project)
             .is_some_and(|s| s.next_ready().is_some())
-            || self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM attempts
+            || self
+                .db
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM attempts
                  WHERE project_id=?1 AND holder=?2 AND ended_at IS NULL)
                  OR EXISTS(SELECT 1 FROM receipts WHERE project_id=?1 AND caller_id=?2
                  AND method='ClaimTask' AND request_id=?3)",
-                [call.project, call.caller, call.request_id],
-                |r| r.get::<_, bool>(0),
-            )?
+                )?
+                .query_row([call.project, call.caller, call.request_id], |r| {
+                    r.get::<_, bool>(0)
+                })?
         {
             return Ok((claim(self)?, None));
         }
         let expires_at = self.earliest_expiry(call.project)?;
-        let expiry =
-            expires_at.and_then(|end| start.checked_add(Duration::from_millis(end.abs_diff(now))));
+        let expiry = expires_at.and_then(|end| {
+            let delta = u64::try_from(end.saturating_sub(now)).unwrap_or(0);
+            start.checked_add(Duration::from_millis(delta))
+        });
         let claim = empty_queue(&self.db, call.project)?;
         let waiters = self
             .dispatch_changes
             .entry(call.project.into())
             .or_default();
+        if waiters.holders.len() > 64 {
+            waiters.holders.retain(|_, tx| tx.receiver_count() > 0);
+        }
         waiters.earliest = expires_at;
         let changes = waiters
             .holders

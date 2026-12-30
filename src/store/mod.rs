@@ -612,7 +612,14 @@ impl Store {
                 self.notify_status(call.project);
             }
         }
-        self.try_cleanup_uploads(call.project);
+        if changed
+            && !matches!(
+                method,
+                "AddTask" | "AddTasks" | "RenewLease" | "UploadAttachment" | "DownloadAttachment"
+            )
+        {
+            self.try_cleanup_uploads(call.project);
+        }
         outcome.map_err(Error::from)
     }
 }

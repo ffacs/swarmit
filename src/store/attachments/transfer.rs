@@ -330,16 +330,15 @@ impl Store {
 }
 
 fn discard_staging(db: &mut Connection, project: &str, storage: &Storage) -> Result<()> {
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM attachment_cleanup WHERE project_id=?1)",
-        [project],
-        |r| r.get::<_, bool>(0),
-    )? {
+    if !db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM attachment_cleanup WHERE project_id=?1)")?
+        .query_row([project], |r| r.get::<_, bool>(0))?
+    {
         return Ok(());
     }
     let tx = db.transaction()?;
     let keys = tx
-        .prepare(
+        .prepare_cached(
             "DELETE FROM attachments AS f WHERE project_id=?1
          AND lease_id IN (SELECT lease_id FROM attachment_cleanup WHERE project_id=?1)
          AND NOT EXISTS(SELECT 1 FROM delivery_attachments d
@@ -348,10 +347,8 @@ fn discard_staging(db: &mut Connection, project: &str, storage: &Storage) -> Res
         )?
         .query_map([project], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    tx.execute(
-        "DELETE FROM attachment_cleanup WHERE project_id=?1",
-        [project],
-    )?;
+    tx.prepare_cached("DELETE FROM attachment_cleanup WHERE project_id=?1")?
+        .execute([project])?;
     tx.commit()?;
     // No file I/O inside the write transaction. A crash or unlink failure
     // here leaves only an orphan that startup recovery can remove safely.
