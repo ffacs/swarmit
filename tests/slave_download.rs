@@ -89,14 +89,10 @@ impl Batch {
 
     async fn narrow(&self) -> Remote {
         use swarmit::service::{Client, ResponseLimit};
-        let channel = tonic::transport::Channel::from_shared(self.live.endpoint.clone())
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let channel = self.live.channel("next").await;
         Remote::new(
             "survey",
-            Client::new(channel, ResponseLimit::new(1024).unwrap(), "test-next").unwrap(),
+            Client::new(channel, ResponseLimit::new(1024).unwrap()),
         )
         .unwrap()
     }

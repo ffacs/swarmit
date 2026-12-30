@@ -32,24 +32,29 @@ temporary file cleanup outside the attempt workspace.
 Prerequisites: Node.js 22+, `codex` CLI authenticated in your environment, and
 a built `swarmit` binary (`cargo build --locked --bin swarmit`).
 
-### 1. Prepare tokens and access list
+### 1. Prepare SSH keys
 
-Run from the repository root:
+Run once from the repository root. The local example uses `ssh-keygen` to put
+the two public keys in the Master's `authorized_keys` and pin the host fingerprint
+in the Slave configuration. Keep each private key on its own machine when
+deploying remotely.
 
 ```sh
-mkdir -p .swarmit/codex
-admin=$(./target/debug/swarmit token create --out .swarmit/codex/admin.swarmit-token)
-member=$(./target/debug/swarmit token create --out .swarmit/codex/member.swarmit-token)
-slave=$(./target/debug/swarmit token create --out .swarmit/codex/slave.swarmit-token)
-cat > .swarmit/codex/access.json <<EOF
-{
-  "principals": [
-    {"id":"owner","token_sha256":"$admin","grants":[{"project_id":"demo","role":"admin"}]},
-    {"id":"viewer","token_sha256":"$member","grants":[{"project_id":"demo","role":"member"}]},
-    {"id":"codex-slave","token_sha256":"$slave","grants":[{"project_id":"demo","role":"slave"}]}
-  ]
-}
-EOF
+set -eu
+umask 077
+mkdir -p .swarmit
+mkdir .swarmit/codex
+cd .swarmit/codex
+mkdir state
+for key in state/host_ed25519 cli_ed25519 slave_ed25519; do
+  ssh-keygen -q -t ed25519 -N '' -f "$key"
+done
+cat cli_ed25519.pub slave_ed25519.pub > authorized_keys
+pin=$(ssh-keygen -lf state/host_ed25519.pub -E sha256 | awk '{print $2}')
+sed -e "s|MASTER_FINGERPRINT|$pin|" \
+    -e 's|../swarmit-agent.mjs|../../adapters/swarmit-agent.mjs|' \
+    ../../adapters/examples/slave.json > slave.json
+cd ../..
 ./target/debug/swarmit check --config adapters/examples/master.json
 ```
 
@@ -64,12 +69,11 @@ Terminal 1 (Master with `noop` Maintainer by default):
 Terminal 2 (Codex Worker Slave):
 
 ```sh
-./target/debug/swarmit slave --config adapters/examples/slave.json
+./target/debug/swarmit slave --config .swarmit/codex/slave.json
 ```
 
-The [Slave configuration](examples/slave.json) points to the local Master and the
-`demo` project's Slave token created in step 1. Token and CA certificate paths
-resolve relative to this JSON file.
+The generated [Slave configuration](examples/slave.json) connects to the local
+Master with the separate `slave_ed25519` identity next to the JSON file.
 
 To enable an AI-driven Maintainer as well, change `maintainer` in
 `adapters/examples/master.json` to `"args": ["--backend", "codex"]` and pass the
@@ -79,7 +83,9 @@ The Maintainer defaults to `--sandbox read-only`.
 ### 3. Submit a task
 
 ```sh
-./target/debug/swarmit login --project demo --token-file .swarmit/codex/admin.swarmit-token
+./target/debug/swarmit login --master ssh://127.0.0.1:7331 --project demo \
+  --identity .swarmit/codex/cli_ed25519 \
+  --host-key "$(ssh-keygen -lf .swarmit/codex/state/host_ed25519.pub -E sha256 | awk '{print $2}')"
 ./target/debug/swarmit task add --name "Analyze data" \
   --payload '"Summarize the numbers [12, 18, 30] and return mean and total in outputs."'
 ./target/debug/swarmit status

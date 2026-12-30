@@ -1,13 +1,14 @@
 mod artifact;
 mod connect;
 mod daemon;
+mod keys;
 mod logging;
 mod login;
 mod master;
 mod slave;
 mod status;
 mod task;
-mod token;
+mod web;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -25,7 +26,7 @@ enum Command {
     /// Prepare local shared storage and print an artifact for the Master configuration.
     #[command(subcommand)]
     Artifact(artifact::Command),
-    /// Validate a Master configuration, access list and initial artifacts offline.
+    /// Validate a Master configuration, SSH keys and initial artifacts offline.
     Check(master::Check),
     /// Verify and save a connection, or switch the saved project.
     Login(login::Login),
@@ -38,9 +39,8 @@ enum Command {
     /// Review and administer project tasks.
     #[command(subcommand)]
     Task(task::Command),
-    /// Prepare bearer credentials for the Master's access list.
-    #[command(subcommand)]
-    Token(token::Command),
+    /// Forward the authenticated Web UI to this machine.
+    Web(web::Web),
 }
 
 impl Command {
@@ -51,7 +51,7 @@ impl Command {
             Self::Status(s) => s.wants_json(),
             Self::Task(t) => t.wants_json(),
             Self::Artifact(a) => a.wants_json(),
-            Self::Master(_) | Self::Slave(_) | Self::Token(_) => false,
+            Self::Master(_) | Self::Slave(_) | Self::Web(_) => false,
         }
     }
 }
@@ -69,7 +69,9 @@ pub fn run() -> Result<std::process::ExitCode> {
             .map(|()| std::process::ExitCode::SUCCESS),
         Command::Master(command) => command.run(),
         Command::Artifact(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
-        Command::Token(command) => command.run().map(|()| std::process::ExitCode::SUCCESS),
+        Command::Web(command) => tokio::runtime::Runtime::new()?
+            .block_on(command.run())
+            .map(|()| std::process::ExitCode::SUCCESS),
         Command::Slave(command) => logging::run(command.run()),
         Command::Status(command) => tokio::runtime::Runtime::new()?
             .block_on(command.run())

@@ -1,5 +1,4 @@
-// One client belongs to a single sign-in on a single project. Only this
-// module handles bearer tokens. Receipt retries reuse the exact request body.
+// The local SSH forward supplies the identity. Retries reuse the exact request body.
 export class ApiError extends Error {
   constructor(code, status = 0, related = []) {
     super(code);
@@ -103,28 +102,26 @@ function failure(status, body) {
 }
 
 export class ProjectApi {
-  #token;
+  #closed = false;
   #project;
   #caller;
   #transport;
   #timeoutMs;
   #pending = new Set();
 
-  constructor(project, token, { transport = globalThis.fetch, timeoutMs = 20_000 } = {}) {
+  constructor(project, { transport = globalThis.fetch, timeoutMs = 20_000 } = {}) {
     if (!project.trim()) throw new ApiError("PROJECT_REQUIRED");
-    if (!/^[A-Za-z0-9._~+/-]+=*$/.test(token.trim())) throw new ApiError("INVALID_TOKEN");
     this.#project = project;
-    this.#token = token.trim();
     this.#transport = transport.bind(globalThis);
     this.#timeoutMs = timeoutMs;
   }
 
   get closed() {
-    return !this.#token;
+    return this.#closed;
   }
 
   close() {
-    this.#token = "";
+    this.#closed = true;
     this.#caller = undefined;
     for (const request of this.#pending) request.abort();
     this.#pending.clear();
@@ -165,7 +162,6 @@ export class ProjectApi {
         // Send only the origin, never the page path or query string.
         referrerPolicy: "strict-origin",
         headers: {
-          Authorization: "Bearer " + this.#token,
           "Content-Type": "application/json",
         },
         body,

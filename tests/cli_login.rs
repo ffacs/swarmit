@@ -11,24 +11,77 @@ use std::fs;
 use swarmit::store::Store;
 
 #[tokio::test]
+async fn login_json_distinguishes_ssh_refusal_from_a_temporary_outage() {
+    let (master, _, _, thread) = support::setup(|| Store::open(":memory:")).await;
+    let live = grpc::Running::start(master).await;
+    let endpoint = live.endpoint.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let login = |pin: Option<&str>| {
+        let mut cmd = app(dir.path());
+        cmd.args([
+            "login",
+            "--json",
+            "--master",
+            &endpoint,
+            "--project",
+            "survey",
+        ]);
+        if let Some(pin) = pin {
+            cmd.args(["--host-key", pin]);
+        }
+        cmd
+    };
+    let pin = support::credential("host");
+    for (host, message) in [
+        (support::credential("wrong"), "host key mismatch"),
+        (pin.clone(), "SSH authentication rejected"),
+    ] {
+        let err = failure(&mut login(Some(host.sha256())), message).await;
+        let reply: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(reply["error"]["code"], "Unauthenticated");
+        assert_eq!(reply["error"]["retryable"], false);
+    }
+    live.close().await;
+    for host in [Some(pin.sha256()), None] {
+        let err = failure(&mut login(host), "Unavailable").await;
+        let reply: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(reply["error"]["code"], "Unavailable");
+        assert_eq!(reply["error"]["retryable"], true);
+    }
+    assert!(!dir.path().join(".swarmit/config.json").exists());
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn login_verifies_access_then_switches_the_default_only_on_success() {
     let (master, auth, _, thread) = support::setup(|| Store::open(":memory:")).await;
     let live = grpc::Running::start(master).await;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let config = home.join(".swarmit/config.json");
-    let source = home.join("original.swarmit-token");
-    fs::write(&source, "test-owner\n").unwrap();
+    let source = support::identity(home, "owner");
+    let pin = support::credential("host");
     let login = |project: &str| {
         let mut cmd = app(home);
         cmd.args(["login", "--project", project]);
         cmd
     };
 
-    failure(&mut login("survey"), "--token-file").await;
+    failure(
+        login("survey").args(["--master", &live.endpoint]),
+        "--host-key",
+    )
+    .await;
+    assert!(!config.exists());
     let receipt = json(
         login("survey")
-            .args(["--master", &live.endpoint, "--token-file"])
+            .args([
+                "--master",
+                &live.endpoint,
+                "--host-key",
+                pin.sha256(),
+                "--identity",
+            ])
             .arg(&source),
     )
     .await;
@@ -36,19 +89,20 @@ async fn login_verifies_access_then_switches_the_default_only_on_success() {
     let original = fs::read_to_string(&config).unwrap();
     assert!(!original.contains("test-owner"));
     let saved: Value = serde_json::from_str(&original).unwrap();
-    let copy = home
-        .join(".swarmit")
-        .join(saved["token_file"].as_str().unwrap());
-    assert_ne!(copy, source);
-    assert_eq!(fs::read(&source).unwrap(), fs::read(&copy).unwrap());
+    assert_eq!(saved["identity"], json!(source));
+    assert_eq!(saved["host_key"], pin.sha256());
+    assert!(!original.contains("PRIVATE KEY"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for path in [&config, &copy, &home.join(".swarmit/credentials")] {
+        for path in [
+            &config,
+            &home.join(".swarmit/id_ed25519"),
+            &home.join(".swarmit"),
+        ] {
             assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
         }
     }
-    fs::remove_file(&source).unwrap();
     assert_eq!(json(app(home).arg("status")).await["project_id"], "survey");
 
     let error = failure(login("library").arg("--json"), "PermissionDenied").await;
@@ -78,7 +132,7 @@ async fn login_verifies_access_then_switches_the_default_only_on_success() {
     failure(app(home).args(["task", "failures"]), "PermissionDenied").await;
     json(app(home).args(["task", "failures", "--project", "survey"])).await;
     assert_eq!(json(app(home).arg("status")).await["project_id"], "library");
-    assert!(copy.exists());
+    assert!(source.exists());
     live.close().await;
     thread.shutdown().await.unwrap();
 }
@@ -90,60 +144,58 @@ async fn changing_masters_requires_fresh_credentials_and_cannot_damage_a_working
     let second = grpc::Running::start(master).await;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
-    let root = home.join(".swarmit");
-    let original = home.join("owner");
-    fs::write(&original, "test-owner").unwrap();
-    fs::write(home.join("member"), "test-member").unwrap();
-    fs::write(home.join("bad"), "never-print-this-token").unwrap();
-    let login = |master: &str| {
+    for who in ["owner", "member", "unknown"] {
+        support::identity(home, who);
+    }
+    let pin = support::credential("host");
+    let login = |address: &str| {
         let mut cmd = app(home);
-        cmd.args(["login", "--project", "survey", "--master", master]);
+        cmd.args(["login", "--master", address, "--project", "survey"]);
         cmd
     };
-    let rejected = failure(
-        login(&first.endpoint).args(["--token-file", "bad"]),
-        "Unauthenticated",
+    let config = home.join(".swarmit/config.json");
+    let verify = |address: &str, who: &str| {
+        let mut cmd = login(address);
+        cmd.args(["--host-key", pin.sha256(), "--identity", who]);
+        cmd
+    };
+    failure(
+        &mut verify(&first.endpoint, "id-unknown"),
+        "SSH authentication rejected",
     )
     .await;
-    assert!(!rejected.contains("never-print-this-token"));
-    assert!(!root.exists());
-    json(login(&first.endpoint).args(["--token-file", "owner"])).await;
-    let previous = fs::read_to_string(root.join("config.json")).unwrap();
-
-    failure(&mut login(&second.endpoint), "--token-file").await;
+    assert!(!config.exists());
+    json(&mut verify(&first.endpoint, "id-owner")).await;
+    let previous = fs::read(&config).unwrap();
+    failure(&mut login(&second.endpoint), "--host-key").await;
     failure(
         app(home).args(["status", "--master", &second.endpoint]),
-        "--token-file",
+        "a different Master",
     )
     .await;
     failure(
-        login(&second.endpoint).args(["--token-file", "bad"]),
-        "Unauthenticated",
+        &mut verify(&second.endpoint, "id-unknown"),
+        "SSH authentication rejected",
     )
     .await;
-    json(app(home).args([
-        "status",
-        "--master",
-        &second.endpoint,
-        "--project",
-        "survey",
-        "--token-file",
-        "member",
-    ]))
+    failure(
+        login(&first.endpoint).args(["--host-key", support::credential("wrong").sha256()]),
+        "host key mismatch",
+    )
     .await;
-    assert_eq!(
-        fs::read_to_string(root.join("config.json")).unwrap(),
-        previous
-    );
+    assert_eq!(fs::read(&config).unwrap(), previous);
     json(app(home).args(["task", "failures"])).await;
-
-    let saved = json(login(&second.endpoint).args(["--token-file", "member"])).await;
+    let saved = json(&mut verify(&second.endpoint, "id-member")).await;
     assert_eq!(saved["master"], second.endpoint);
     first.close().await;
     json(app(home).arg("status")).await;
     failure(app(home).args(["task", "failures"]), "PermissionDenied").await;
-    assert_eq!(fs::read_to_string(original).unwrap(), "test-owner");
-    assert_eq!(fs::read_dir(root.join("credentials")).unwrap().count(), 1);
+    assert_eq!(
+        swarmit::ssh::read_key(&home.join("id-owner"))
+            .unwrap()
+            .public_key(),
+        support::key("owner").public_key()
+    );
     second.close().await;
     thread.shutdown().await.unwrap();
 }
@@ -154,7 +206,7 @@ async fn cli_ignores_connection_environment_even_without_a_saved_login() {
     let live = grpc::Running::start(master).await;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
-    fs::write(home.join("owner"), "test-owner").unwrap();
+    support::identity(home, "owner");
     let legacy = || {
         let mut cmd = app(home);
         cmd.env("SWARMIT_MASTER", &live.endpoint)
@@ -163,10 +215,14 @@ async fn cli_ignores_connection_environment_even_without_a_saved_login() {
         cmd
     };
     failure(legacy().arg("status"), "swarmit login").await;
-    failure(legacy().args(["token", "digest"]), "--token-file").await;
+    failure(
+        legacy().args(["token", "digest"]),
+        "unrecognized subcommand",
+    )
+    .await;
     fs::write(
         home.join("slave.json"),
-        json!({"worker":{"program":"unused"},"token_file":"owner"}).to_string(),
+        json!({"worker":{"program":"unused"}}).to_string(),
     )
     .unwrap();
     failure(
@@ -202,8 +258,10 @@ async fn cli_ignores_connection_environment_even_without_a_saved_login() {
         &live.endpoint,
         "--project",
         "survey",
-        "--token-file",
-        "owner",
+        "--host-key",
+        support::credential("host").sha256(),
+        "--identity",
+        "id-owner",
     ]))
     .await;
     assert_eq!(json(cmd().arg("status")).await["project_id"], "survey");
@@ -214,7 +272,7 @@ async fn cli_ignores_connection_environment_even_without_a_saved_login() {
     .unwrap();
     failure(
         legacy().args(["slave", "--config", "slave.json"]),
-        "missing field `token_file`",
+        "missing field `host_key`",
     )
     .await;
     live.close().await;

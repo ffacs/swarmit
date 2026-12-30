@@ -5,15 +5,9 @@ use swarmit::{
     slave::{Lease, Remote},
     store::Claim,
 };
-use tonic::transport::Channel;
 
 pub async fn remote(live: &Running, who: &str) -> Remote {
-    let channel = Channel::from_shared(live.endpoint.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let client = Client::new(channel, DEFAULT_RESPONSE_BYTES, &format!("test-{who}")).unwrap();
+    let client = Client::new(live.channel(who).await, DEFAULT_RESPONSE_BYTES);
     Remote::new("survey", client).unwrap()
 }
 

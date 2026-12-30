@@ -1,8 +1,8 @@
 {
-  "grpc": "127.0.0.1:7331",
-  "web": "127.0.0.1:7330",
+  "ssh": "127.0.0.1:7331",
+  "web": true,
   "state_dir": "../.swarmit/survey/state",
-  "access_file": "../.swarmit/survey/access.json",
+  "authorized_keys": "../.swarmit/survey/authorized_keys",
   "projects": [
     {
       "id": "survey",

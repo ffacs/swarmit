@@ -10,8 +10,7 @@ const labels = {
 };
 const errors = {
   PROJECT_REQUIRED: "请输入项目 ID。",
-  INVALID_TOKEN: "请检查访问令牌的格式。",
-  UNAUTHENTICATED: "令牌无效或已失效，请重新连接。",
+  UNAUTHENTICATED: "SSH 授权已失效，请重新连接。",
   PERMISSION_DENIED: "无权查看此项目，请检查项目 ID 和访问权限。",
   RESPONSE_TOO_LARGE: "数据超出 Master 的响应大小限制。",
   INVALID_RESPONSE: "Master 返回的数据不完整。",
@@ -66,8 +65,7 @@ function disconnect(error) {
   byId("login").hidden = false;
   byId("login-error").textContent = error ? message(error) : "";
   byId("open").disabled = false;
-  byId("token").value = "";
-  byId("token").focus();
+  byId("project").focus();
 }
 
 function scheduleRefresh() {
@@ -157,9 +155,8 @@ byId("connect").onsubmit = event => {
   event.preventDefault();
   if (api) return;
   try {
-    api = new ProjectApi(byId("project").value, byId("token").value);
+    api = new ProjectApi(byId("project").value);
     byId("login-error").textContent = "";
-    byId("token").value = "";
     byId("open").disabled = true;
     refresh();
   } catch (error) {
@@ -936,4 +933,11 @@ function showFailure(task) {
       note.textContent = "无法访问剪贴板，请手动复制问题信息。";
     }
   };
+}
+
+
+const initialProject = new URL(location.href).searchParams.get("project");
+if (initialProject) {
+  byId("project").value = initialProject;
+  byId("connect").requestSubmit();
 }

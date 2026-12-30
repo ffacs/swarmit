@@ -267,11 +267,7 @@ async fn cancellation_does_not_wait_for_a_stalled_peer_or_for_the_idle_timeout()
     let channel = tonic::transport::Channel::from_shared(endpoint)
         .unwrap()
         .connect_lazy();
-    let remote = Remote::new(
-        "survey",
-        Client::new(channel, DEFAULT_RESPONSE_BYTES, "test-worker").unwrap(),
-    )
-    .unwrap();
+    let remote = Remote::new("survey", Client::new(channel, DEFAULT_RESPONSE_BYTES)).unwrap();
     let root = tempfile::tempdir().unwrap();
     let work = Arc::new(Workspace::create(root.path()).unwrap());
     fs::write(work.path().join("data"), vec![2; 1024 * 1024]).unwrap();

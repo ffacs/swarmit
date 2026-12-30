@@ -1,42 +1,54 @@
-//! A single saved connection for interactive project commands. Slaves always
-//! use their own explicit enrollment.
-use std::{
-    fs::{self, File},
-    io::{self, Write},
-    path::{Path, PathBuf},
+//! Only a verified connection becomes the default. Slaves do not read it.
+use super::{
+    connect::{diagnostic, json, socket, text},
+    keys,
 };
-
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use swarmit::{ConfigObject, rpc::GetProjectActivityRequest, service::Client};
+use std::{
+    fs::{self, File},
+    io::{self, IsTerminal, Write},
+    path::{Path, PathBuf},
+};
+use swarmit::{
+    ConfigObject,
+    rpc::GetProjectActivityRequest,
+    service::{Client, DEFAULT_RESPONSE_BYTES, ResponseLimit},
+    ssh,
+};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use super::{
-    connect::{Server, address, diagnostic, json, text},
-    token::TokenFile,
-};
-
 #[derive(Args)]
 pub struct Login {
-    /// Project to verify and save as the default.
+    /// Project to verify and save.
     #[arg(long)]
     project: String,
     #[command(flatten)]
     connection: Options,
-    /// Print the verified Master and project as JSON.
+    /// Verified SHA256 fingerprint printed by the Master. Required on first noninteractive login.
+    #[arg(long)]
+    host_key: Option<String>,
+    /// Existing OpenSSH Ed25519 private key. Default ~/.swarmit/id_ed25519.
+    #[arg(long)]
+    identity: Option<PathBuf>,
     #[arg(long)]
     pub json: bool,
 }
 
 #[derive(Args)]
 pub(super) struct Options {
-    #[command(flatten)]
-    server: Server,
-    /// Bearer token file. Required for the first login or a different Master.
+    /// SSH Master URL (default ssh://127.0.0.1:7331).
     #[arg(long)]
-    token_file: Option<PathBuf>,
+    master: Option<String>,
+    /// Maximum response bytes.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_RESPONSE_BYTES.get(),
+        value_parser = clap::value_parser!(u32).range(1024..)
+    )]
+    response_bytes: u32,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -44,21 +56,16 @@ pub(super) struct Options {
 struct Saved {
     master: String,
     project: String,
-    token_file: PathBuf,
-    ca_cert: Option<PathBuf>,
+    host_key: String,
+    identity: PathBuf,
 }
 
 fn root() -> Result<PathBuf> {
     Ok(std::env::home_dir()
-        .filter(|path| path.is_absolute())
+        .filter(|p| p.is_absolute())
         .context("cannot locate home directory for swarmit login")?
         .join(".swarmit"))
 }
-
-fn credential_path(id: Uuid) -> PathBuf {
-    Path::new("credentials").join(format!("{id}.swarmit-token"))
-}
-
 impl Saved {
     fn load(root: &Path) -> Result<Option<Self>> {
         let bytes = match fs::read(root.join("config.json")) {
@@ -67,25 +74,58 @@ impl Saved {
             Err(e) => return Err(e).context("cannot read Swarmit login"),
         };
         let ConfigObject(saved) = serde_json::from_slice::<ConfigObject<Self>>(&bytes)
-            .context("invalid Swarmit login configuration")?;
-        // Only a credential created here may be read or retired as a saved token.
-        let id = saved
-            .token_file
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| Uuid::parse_str(s).ok());
-        ensure!(
-            id.is_some_and(|id| credential_path(id) == saved.token_file),
-            "invalid saved credential path"
-        );
-        ensure!(
-            saved.ca_cert.as_ref().is_none_or(|path| path.is_absolute()),
-            "expected an absolute saved CA certificate path"
-        );
+            .context("invalid SSH login configuration. Move the old ~/.swarmit/config.json aside and run swarmit login")?;
+        ensure!(saved.identity.is_absolute(), "invalid saved SSH identity");
         Ok(Some(saved))
     }
+    fn save(&self, root: &Path) -> Result<()> {
+        let mut config = NamedTempFile::new_in(root)?;
+        serde_json::to_writer_pretty(&mut config, self)?;
+        writeln!(config)?;
+        config.as_file().sync_all()?;
+        config
+            .persist(root.join("config.json"))
+            .context("cannot save Swarmit login")?;
+        Ok(())
+    }
+    fn target(self) -> Result<ssh::Target> {
+        ssh::Target::new(
+            socket(&self.master)?,
+            ssh::read_key(&self.identity)?,
+            self.host_key,
+        )
+    }
+}
 
-    fn save(&self, root: &Path, new_token: Option<&str>) -> Result<()> {
+pub(super) fn saved_target(
+    master: Option<&str>,
+    project: Option<String>,
+) -> Result<(ssh::Target, String)> {
+    let saved =
+        Saved::load(&root()?)?.context("no saved login, run swarmit login --project <id>")?;
+    if let Some(master) = master {
+        ensure!(
+            socket(master)? == socket(&saved.master)?,
+            "a different Master requires swarmit login"
+        );
+    }
+    let project = project.unwrap_or_else(|| saved.project.clone());
+    ensure!(!project.trim().is_empty(), "project must not be blank");
+    Ok((saved.target()?, project))
+}
+
+impl Options {
+    pub fn open(self, project: Option<String>) -> Result<(Client, String)> {
+        let (target, project) = saved_target(self.master.as_deref(), project)?;
+        let limit = ResponseLimit::new(self.response_bytes).context("invalid response bytes")?;
+        Ok((Client::new(target.channel(), limit), project))
+    }
+}
+
+impl Login {
+    pub async fn run(self) -> Result<()> {
+        ensure!(!self.project.trim().is_empty(), "project must not be blank");
+        let root = root()?;
         let mut dirs = fs::DirBuilder::new();
         dirs.recursive(true);
         #[cfg(unix)]
@@ -93,13 +133,7 @@ impl Saved {
             use std::os::unix::fs::DirBuilderExt;
             dirs.mode(0o700);
         }
-        let credentials = root.join("credentials");
-        dirs.create(&credentials)
-            .context("cannot create login directory")?;
-        ensure!(
-            credentials.symlink_metadata()?.is_dir(),
-            "expected a credentials directory"
-        );
+        dirs.create(&root)?;
         let lock = File::options()
             .create(true)
             .truncate(false)
@@ -107,84 +141,53 @@ impl Saved {
             .open(root.join("login.lock"))?;
         lock.try_lock()
             .context("another login is updating the saved connection")?;
-        let previous = Self::load(root)?;
-        let mut config = NamedTempFile::new_in(root)?;
-        serde_json::to_writer_pretty(&mut config, self)?;
-        writeln!(config)?;
-        config.as_file().sync_all()?;
-
-        // Publish the credential first under a fresh name. The config rename
-        // commits the pair, so a failed update never changes the old login.
-        let target = root.join(&self.token_file);
-        if let Some(token) = new_token {
-            let mut copy = NamedTempFile::new_in(&credentials)?;
-            writeln!(copy, "{token}")?;
-            copy.as_file().sync_all()?;
-            copy.persist_noclobber(&target)?;
-        } else {
-            ensure!(
-                previous
-                    .as_ref()
-                    .is_some_and(|old| old.token_file == self.token_file),
-                "login changed while verifying the project, retry the switch"
-            );
-        }
-        if let Err(e) = config.persist(root.join("config.json")) {
-            if new_token.is_some() {
-                let _ = fs::remove_file(target);
-            }
-            return Err(e.error).context("cannot save Swarmit login");
-        }
-        if let Some(old) = previous
-            && old.token_file != self.token_file
+        let previous = Saved::load(&root)?;
+        let master = self
+            .connection
+            .master
+            .or_else(|| previous.as_ref().map(|s| s.master.clone()))
+            .unwrap_or_else(|| "ssh://127.0.0.1:7331".into());
+        let address = socket(&master)?;
+        let same = previous.filter(|s| socket(&s.master).is_ok_and(|a| a == address));
+        let (identity, key) = if let Some(path) = self
+            .identity
+            .or_else(|| same.as_ref().map(|s| s.identity.clone()))
         {
-            let _ = fs::remove_file(root.join(old.token_file));
-        }
-        Ok(())
-    }
-}
-
-impl Options {
-    fn resolve(&mut self, project: Option<String>) -> Result<(String, TokenFile)> {
-        // An explicit token and project remain a standalone connection, including
-        // the original loopback default for scripts that omit --master.
-        let (project, token_file) = if let Some(path) = self.token_file.take() {
-            (project.context("--token-file requires --project")?, path)
+            let key = ssh::read_key(&path)?;
+            (fs::canonicalize(path)?, key)
         } else {
-            let root = root()?;
-            let saved = Saved::load(&root)?
-                .context("no saved login, run swarmit login --project <id> --token-file <path>")?;
-            if let Some(master) = &self.server.master {
-                ensure!(
-                    address(master)? == address(&saved.master)?,
-                    "a different Master requires --token-file"
+            let path = root.join("id_ed25519");
+            let key = keys::load_or_generate(&path)?;
+            (path, key)
+        };
+        let host_key = if let Some(pin) = self.host_key.or_else(|| same.map(|s| s.host_key)) {
+            pin
+        } else {
+            let pin = ssh::discover(&address)
+                .await
+                .map_err(|error| diagnostic(tonic::Status::unavailable(format!("{error:#}"))))?;
+            if !io::stdin().is_terminal() || self.json {
+                bail!(
+                    "verify the Master's SSH fingerprint and retry with --host-key {pin}; add {} to authorized_keys",
+                    key.public_key().to_openssh()?
                 );
             }
-            self.server.master = Some(saved.master);
-            self.server.ca_cert = self.server.ca_cert.take().or(saved.ca_cert);
-            (
-                project.unwrap_or(saved.project),
-                root.join(saved.token_file),
-            )
+            eprint!(
+                "Master {} SSH fingerprint {}\nMatches the Master log? [yes/no] ",
+                text(&master),
+                pin
+            );
+            io::stderr().flush()?;
+            let mut reply = String::new();
+            io::stdin().read_line(&mut reply)?;
+            ensure!(reply.trim() == "yes", "SSH host key not confirmed");
+            pin
         };
-        ensure!(!project.trim().is_empty(), "project must not be blank");
-        Ok((project, TokenFile { token_file }))
-    }
-
-    pub fn open(mut self, project: Option<String>) -> Result<(Client, String)> {
-        let (project, file) = self.resolve(project)?;
-        Ok((self.server.client(&file.read()?)?, project))
-    }
-}
-
-impl Login {
-    pub async fn run(self) -> Result<()> {
-        let mut options = self.connection;
-        let replace_token = options.token_file.is_some();
-        let (project, file) = options.resolve(Some(self.project))?;
-        let token = file.read()?;
-        let server = options.server;
-        let client = server.client(&token)?;
+        let target = ssh::Target::new(address, key, host_key.clone())?;
+        let limit =
+            ResponseLimit::new(self.connection.response_bytes).context("invalid response bytes")?;
+        let client = Client::new(target.channel(), limit);
+        let project = self.project;
         let request = GetProjectActivityRequest {
             project_id: project.clone(),
             request_id: Uuid::new_v4().to_string(),
@@ -200,25 +203,17 @@ impl Login {
             reply.body.project_id == project,
             "unexpected project in login response"
         );
-
-        let root = root()?;
         let saved = Saved {
-            master: server.master().to_owned(),
+            master,
             project,
-            token_file: if replace_token {
-                credential_path(Uuid::new_v4())
-            } else {
-                file.token_file.strip_prefix(&root)?.to_owned()
-            },
-            ca_cert: server.ca_cert.map(fs::canonicalize).transpose()?,
+            host_key,
+            identity,
         };
-        saved.save(&root, replace_token.then_some(token.as_str()))?;
+        saved.save(&root)?;
         if self.json {
             json(
                 &mut io::stdout().lock(),
-                serde_json::json!({
-                    "master": saved.master, "project": saved.project
-                }),
+                serde_json::json!({"master":saved.master,"project":saved.project}),
             )
         } else {
             writeln!(

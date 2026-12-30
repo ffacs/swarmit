@@ -298,14 +298,7 @@ fn exactly_one_payload_source_is_required() {
         vec!["--payload", "null", "--payload-file", "task.json"],
     ] {
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_swarmit"))
-            .args([
-                "task",
-                "add",
-                "--token-file",
-                "unused",
-                "--project",
-                "survey",
-            ])
+            .args(["task", "add", "--project", "survey"])
             .args(args)
             .output()
             .unwrap();
@@ -327,7 +320,7 @@ async fn enforce_both_input_and_encoded_request_limits_before_transmission() {
     for (bytes, message) in [(limit, "request exceeds"), (limit + 1, "payload exceeds")] {
         file.set_len(bytes).unwrap();
         failure(
-            client(dir.path(), "http://127.0.0.1:1", "owner").args([
+            client(dir.path(), "ssh://127.0.0.1:1", "owner").args([
                 "task",
                 "add",
                 "--payload-file",

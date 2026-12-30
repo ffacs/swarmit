@@ -52,6 +52,7 @@ impl Endpoint {
         let stop = CancellationToken::new();
         let handle = tokio::spawn(
             Server::builder()
+                .layer(axum::Extension(crate::support::credential("worker")))
                 .add_service(Interrupted(master, trace.clone(), fault))
                 .serve_with_incoming_shutdown(
                     TcpIncoming::from(listener),
@@ -59,11 +60,9 @@ impl Endpoint {
                 ),
         );
         let channel = Channel::from_shared(url).unwrap().connect().await.unwrap();
-        let remote = swarmit::slave::Remote::new(
-            "survey",
-            Client::new(channel, DEFAULT_RESPONSE_BYTES, "test-worker").unwrap(),
-        )
-        .unwrap();
+        let remote =
+            swarmit::slave::Remote::new("survey", Client::new(channel, DEFAULT_RESPONSE_BYTES))
+                .unwrap();
         Self {
             remote,
             trace,

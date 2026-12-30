@@ -50,7 +50,7 @@ flowchart LR
 - **DAG scheduling & dynamic splits** — Dispatch independent branches in parallel; any Worker can [replace its claimed task with a subgraph](DESIGN.md#24-replacing-a-claimed-task-with-a-subgraph).
 - **Deterministic handoffs** — Automatically wire prerequisite JSON `outputs`, verified [attachments](DESIGN.md#output-attachments), and pinned shared file/Git revisions into downstream `inputs`.
 - **Leases & crash recovery** — Single-transaction `DONE` publication, heartbeat leases, automatic retries, and atomic subgraph rebuilds (`task export` / `task rebuild`).
-- **Built-in Web dashboard** — Live dependency graph, history search, Slave lease monitor, and one-click failure context export at `http://127.0.0.1:7330`.
+- **Built-in Web dashboard** — Live dependency graph, history search, Slave lease monitor, and one-click failure context export through `swarmit web`.
 
 ## Quick start
 
@@ -58,7 +58,9 @@ Run the local [survey example](examples/survey.rs) without any AI provider.
 
 **Prerequisites:** Rust (edition 2024), Cargo, native build toolchain, and `protoc` (set `PROTOC` if outside `PATH`).
 
-**1. Start the Master** (generates local tokens in `.swarmit/survey/` via [examples/setup.sh](examples/setup.sh)):
+**1. Start the Master**
+
+The local [setup script](examples/setup.sh) uses OpenSSH’s `ssh-keygen` to create separate host, CLI and Slave keys under `.swarmit/survey/`. It registers only the two client public keys and writes the Slave configuration with the host fingerprint.
 
 ```sh
 cargo build --locked --bin swarmit --example survey
@@ -66,19 +68,21 @@ sh examples/setup.sh
 ./target/debug/swarmit master --config examples/master.json
 ```
 
-**2. Start a Slave** in a second terminal:
+**2. Start a Slave** in a second terminal.
 
 ```sh
-./target/debug/swarmit slave --config examples/slave.json
+./target/debug/swarmit slave --config .swarmit/survey/slave.json
 ```
 
-Each Slave reads its own `project`, `token_file` and `worker` from [slave.json](examples/slave.json), independently of the CLI login. Relative paths resolve from the configuration file's directory. For a remote Master, set `master` to its HTTPS URL and `ca_cert` to the PEM file if you use a private CA. See [deployment and access](DESIGN.md#17-deployment-and-access) for connection defaults.
+Each Slave reads its own [configuration](examples/slave.json). Keep a unique private key for each parallel Slave. Relative paths resolve from the configuration file's directory.
 
 **3. Log in, submit tasks and download results** in a third terminal. A successful login replaces your saved CLI connection.
 
 ```sh
 export PATH="$PWD/target/debug:$PATH"
-swarmit login --project survey --token-file .swarmit/survey/admin.swarmit-token
+swarmit login --master ssh://127.0.0.1:7331 --project survey \
+  --identity .swarmit/survey/cli_ed25519 \
+  --host-key "$(ssh-keygen -lf .swarmit/survey/state/host_ed25519.pub -E sha256 | awk '{print $2}')"
 
 count=$(swarmit task add --payload '{"action":"count","responses":[["r1","email"],["r1","email"],["r2","email"],["r1","password"]]}')
 count_id=${count%% *}
@@ -89,20 +93,28 @@ swarmit status
 swarmit task download "$brief_id" --output ./results && cat ./results/brief.txt
 ```
 
-Open [http://127.0.0.1:7330](http://127.0.0.1:7330) with project `survey` and `.swarmit/survey/member.swarmit-token` (or `admin.swarmit-token` for execution details).
+Run `swarmit web` and open the printed local URL in your browser or Agent. Keep the command running while using the dashboard. Anyone with access to that local port can act as the logged-in key.
 
-### CLI login and project selection
+### SSH login and project selection
 
-The CLI verifies access before saving one connection in `~/.swarmit/config.json` and a private token copy in `~/.swarmit/credentials/`. A failed login leaves your previous connection intact. For a remote Master, use HTTPS and add `--ca-cert <path>` for a private CA.
+The Master has one SSH listener, default `127.0.0.1:7331`. For remote access, set `ssh` in [master.json](examples/master.json) to the intended interface (for example `0.0.0.0:7331`). Create the configured `authorized_keys` file before starting the Master. An empty file denies all clients. The Master generates its host key on first startup and logs the public fingerprint.
+
+1. Run `swarmit login --master ssh://swarmit.example.com:7331 --project demo`. The first run generates `~/.swarmit/id_ed25519` and its `.pub` file. You can also pass `--identity` with an existing unencrypted Ed25519 private key.
+2. Verify the displayed host fingerprint against the Master log through a trusted channel. For unattended login, pass the verified fingerprint as `--host-key SHA256:...`.
+3. If the key is unregistered, add the **public** line from `id_ed25519.pub` to the Master's `authorized_keys`. Reload with `SIGHUP` on Unix or restart the Master. Repeat login.
+
+Every registered key can administer all configured projects and claim work. Keep private keys on their originating machines. To revoke a key, remove its line and reload. See [deployment and access](DESIGN.md#17-deployment-and-access) for the Slave settings.
 
 ```sh
-swarmit login --master https://swarmit.example.com:7331 --project demo --token-file ./admin.swarmit-token
 swarmit status --json
-swarmit status --project reports --json  # This command only
-swarmit login --project reports          # Save a new default on the same Master
+swarmit status --project reports --json  # Only this command
+swarmit login --project reports          # Verify and save a new default
+swarmit web                              # Local Web forward, default port 7330
 ```
 
-`status`, `task` and `artifact list` use the saved login across sessions. To run a command independently, pass `--project` and `--token-file` together, plus `--master` for a remote server. The Rust CLI no longer reads `SWARMIT_*` connection variables. The MCP server retains its own startup settings.
+The CLI saves one verified Master, host fingerprint, project and identity path in `~/.swarmit/config.json`. A failed login leaves the prior configuration intact. MCP reuses this login. The Rust CLI ignores `SWARMIT_*` connection variables.
+
+**Migration** — Replace legacy access lists, token paths and TLS listener settings with the SSH configuration. Move any old token-based `~/.swarmit/config.json` aside before logging in. Old token files are no longer used.
 
 ## Architecture
 
@@ -112,10 +124,10 @@ Packaged as a single native `swarmit` binary built on [Rust](https://www.rust-la
 | --- | --- |
 | **Your agent** | Breaks goals into tasks (`task add` / `task add-batch`) and revises failed subgraphs (`task export` / `task rebuild`). |
 | **Master** | Owns SQLite state and the in-memory DAG, dispatches ready work, enforces leases, and serves the Web dashboard. |
-| **Slave** | Claims assignments over gRPC, prepares scoped file/Git workspaces, transfers attachments, and renews leases. |
+| **Slave** | Claims assignments through SSH-protected gRPC, prepares scoped file/Git workspaces, transfers attachments, and renews leases. |
 | **Worker** | Stateless process that executes a task, splits it into a DAG, or asks for human help on failure. |
 | **Maintainer** | Stateless observer that detects missing, duplicate, or obsolete tasks and proposes graph edits. |
-| **Web UI** | Read-only live dashboard for progress tracking, DAG inspection, Slave status, and result downloads. |
+| **Web UI** | Local SSH dashboard for progress tracking, DAG inspection, Slave status, and result downloads. |
 
 ## Development
 

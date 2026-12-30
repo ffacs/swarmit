@@ -12,7 +12,7 @@ const signedIn = (role = "admin") => Response.json({
 
 async function open(transport) {
   let first = true;
-  const api = new ProjectApi("survey", "test-token", {
+  const api = new ProjectApi("survey", {
     transport(...args) {
       if (!first) return transport(...args);
       first = false;

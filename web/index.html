@@ -62,9 +62,7 @@
         <h2>连接项目</h2>
         <label for="project">项目 ID</label>
         <input id="project" required spellcheck="false" autocapitalize="off" placeholder="输入项目 ID" autofocus>
-        <label for="token">访问令牌</label>
-        <input id="token" type="password" required autocomplete="off" placeholder="输入访问令牌">
-        <p class="note">令牌仅用于本次连接，刷新页面后需重新输入。</p>
+        <p class="note">此连接使用本机的 Swarmit SSH 身份。</p>
         <p id="login-error" role="alert"></p>
         <button class="primary" id="open">打开看板 <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></button>
         <noscript>请启用 JavaScript 以查看项目。</noscript>
@@ -78,7 +76,7 @@
         <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Swarmit</div>
         <span class="bar-title">项目看板</span>
         <span id="caller"></span><span id="role"></span>
-        <button id="disconnect"><svg class="icon" aria-hidden="true"><use href="#exit"/></svg>退出</button>
+        <button id="disconnect"><svg class="icon" aria-hidden="true"><use href="#exit"/></svg>切换项目</button>
       </div>
     </header>
     <main class="wrap">

@@ -7,9 +7,8 @@ mod grpc;
 mod support;
 
 use cli::*;
-use std::fs;
+
 use swarmit::store::{Outcome, Store};
-use tokio_util::sync::CancellationToken;
 
 fn needs_help() -> swarmit::store::Result<Store> {
     let mut s = Store::open(":memory:")?;
@@ -294,45 +293,34 @@ async fn review_and_delete_use_the_exact_failed_version_and_request_identity() {
 }
 
 #[tokio::test]
-async fn a_private_tls_master_requires_the_matching_trust_anchor() {
-    use tonic::transport::{Identity, Server, ServerTlsConfig, server::TcpIncoming};
+async fn a_private_ssh_master_requires_the_matching_host_key() {
     let (master, _, _, thread) = support::setup(needs_help).await;
+    let live = grpc::Running::start(master).await;
     let dir = tempfile::tempdir().unwrap();
-    let issue = || rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-    let cert = issue();
-    fs::write(dir.path().join("ca.pem"), cert.cert.pem()).unwrap();
-    fs::write(dir.path().join("wrong.pem"), issue().cert.pem()).unwrap();
-    let tls = ServerTlsConfig::new().identity(Identity::from_pem(
-        cert.cert.pem(),
-        cert.signing_key.serialize_pem(),
-    ));
-    let mut server = Server::builder().tls_config(tls).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("https://{}", listener.local_addr().unwrap());
-    let stop = CancellationToken::new();
-    let serving = tokio::spawn(
-        server
-            .add_service(master.grpc_service())
-            .serve_with_incoming_shutdown(
-                TcpIncoming::from(listener),
-                stop.clone().cancelled_owned(),
-            ),
-    );
-    let read = |file: &str| {
-        let mut cmd = client(dir.path(), &endpoint, "owner");
-        cmd.args(["task", "failures", "--ca-cert", file]);
-        cmd
-    };
-    let listed = json(&mut read("ca.pem")).await;
+    let listed = json(client(dir.path(), &live.endpoint, "owner").args(["task", "failures"])).await;
     assert_eq!(
         listed["tasks"][0]["failure"]["help_request"],
         "哪些引文可以用？"
     );
-    let err = failure(&mut read("wrong.pem"), "request").await;
-    assert!(!err.contains("test-owner"));
-    assert!(err.to_lowercase().contains("certificate"), "{err}");
-    stop.cancel();
-    serving.await.unwrap().unwrap();
+    let key = support::identity(dir.path(), "owner");
+    let err = failure(
+        app(dir.path())
+            .args([
+                "login",
+                "--master",
+                &live.endpoint,
+                "--project",
+                "survey",
+                "--host-key",
+                support::credential("wrong").sha256(),
+                "--identity",
+            ])
+            .arg(key),
+        "host key mismatch",
+    )
+    .await;
+    assert!(!err.contains("PRIVATE KEY"));
+    live.close().await;
     thread.shutdown().await.unwrap();
 }
 

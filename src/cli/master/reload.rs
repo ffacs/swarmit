@@ -25,15 +25,15 @@ pub(super) async fn run(
         let authority = authority.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<()> {
             let bytes = read_access(&path)?;
-            authority.replace(&bytes)?;
+            authority.replace_keys(&bytes)?;
             Ok(())
         })
         .await
         .context("access reload task failed")?;
         match result {
-            Ok(()) => tracing::info!("Access list reloaded"),
+            Ok(()) => tracing::info!("SSH keys reloaded"),
             Err(error) => {
-                tracing::warn!(error=%format_args!("{error:#}"), "Access reload failed, keeping previous list")
+                tracing::warn!(error=%format_args!("{error:#}"), "SSH key reload failed, keeping previous list")
             }
         }
     }

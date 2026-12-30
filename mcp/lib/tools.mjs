@@ -918,25 +918,13 @@ function resolveProject(args, config) {
       `Missing required argument "project" (allowed: ${config.allowedProjects.join(", ")})`,
     );
   }
-  throw new ConfigError("Missing Swarmit project: set --project or SWARMIT_PROJECT");
+  return undefined; // Use the saved login project.
 }
 
 function buildCommonFlags(config, project, requestId) {
-  if (!config.tokenFile || config.tokenFile.trim().length === 0) {
-    throw new ConfigError("Missing Swarmit token file: set --token-file or SWARMIT_TOKEN_FILE");
-  }
-  const flags = [
-    "--project",
-    project,
-    "--token-file",
-    config.tokenFile,
-    "--json",
-  ];
+  const flags = project ? ["--project", project, "--json"] : ["--json"];
   if (config.master) {
     flags.push("--master", config.master);
-  }
-  if (config.caCert) {
-    flags.push("--ca-cert", config.caCert);
   }
   if (config.responseBytes !== undefined) {
     flags.push("--response-bytes", String(config.responseBytes));

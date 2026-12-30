@@ -21,7 +21,7 @@ async fn the_check_verifies_project_and_storage_without_opening_a_live_database(
         summary.contains("projects 1")
             && summary.contains("artifacts 0")
             && summary.contains("127.0.0.1:7331")
-            && summary.contains("Web http://127.0.0.1:7330")
+            && summary.contains("Web enabled")
     );
     assert!(!home.state().exists());
 
@@ -36,7 +36,7 @@ async fn the_check_verifies_project_and_storage_without_opening_a_live_database(
     cfg["projects"][0]["artifacts"] = json!([dataset,{"id":"brief","kind":"file"}]);
     failure(&mut home.command("check", &cfg), "shared directory").await;
     cfg["shared"] = json!("volume");
-    cfg["grpc"] = json!("[::1]:0");
+    cfg["ssh"] = json!("[::1]:0");
     let mut other = home.settings()["projects"][0].clone();
     other["id"] = json!("library");
     cfg["projects"].as_array_mut().unwrap().push(other);
@@ -100,11 +100,10 @@ async fn a_missing_parent_can_be_created_but_a_dangling_link_cannot() {
 async fn network_storage_and_clock_settings_fail_fast() {
     let home = Home::new();
     for (key, value, message) in [
-        ("grpc", json!("0.0.0.0:7331"), "loopback"),
-        ("grpc", json!("[::]:7331"), "loopback"),
-        ("web", json!("0.0.0.0:7330"), "loopback"),
-        ("web", json!("[::]:7330"), "loopback"),
-        ("web", json!("127.0.0.1:7331"), "distinct addresses"),
+        ("grpc", json!("0.0.0.0:7331"), "grpc"),
+        ("ssh", json!("bad"), "invalid"),
+        ("web", json!("127.0.0.1:7330"), "invalid"),
+        ("tls", json!({}), "tls"),
         ("response_bytes", json!(1023), "response_bytes"),
         (
             "max_attachment_bytes",
@@ -119,9 +118,9 @@ async fn network_storage_and_clock_settings_fail_fast() {
         ("shared", json!(""), "shared directory"),
         ("shared", json!("missing"), "shared directory"),
         ("state_dir", json!(""), "state_dir"),
-        ("state_dir", json!("access.json"), "state_dir"),
-        ("access_file", json!("."), "access_file"),
-        ("acess_file", json!("access.json"), "acess_file"),
+        ("state_dir", json!("authorized_keys"), "state_dir"),
+        ("authorized_keys", json!("."), "authorized_keys"),
+        ("acess_file", json!("authorized_keys"), "acess_file"),
         ("projects", json!([]), "at least one project"),
     ] {
         let mut cfg = home.settings();
@@ -134,19 +133,19 @@ async fn network_storage_and_clock_settings_fail_fast() {
 #[tokio::test]
 async fn access_errors_do_not_expose_principals_or_token_fields() {
     let home = Home::new();
-    let access = home.config().join("access.json");
+    let access = home.config().join("authorized_keys");
     let cfg = home.settings();
     fs::write(
         &access,
         br#"{"principals":[{"id":"user-321","token_sha256":"private-text","grants":[]}]}"#,
     )
     .unwrap();
-    let message = failure(&mut home.command("check", &cfg), "invalid access list").await;
+    let message = failure(&mut home.command("check", &cfg), "invalid authorized_keys").await;
     assert!(!message.contains("user-321") && !message.contains("private-text"));
-    fs::write(&access, support::config("admin")).unwrap();
+    fs::write(&access, support::keys(&["owner"])).unwrap();
     let mut cfg = cfg;
     cfg["projects"][0]["id"] = json!("other");
-    failure(&mut home.command("check", &cfg), "unconfigured project").await;
+    success(&mut home.command("check", &cfg)).await;
     assert!(!home.state().exists());
 }
 
@@ -222,9 +221,12 @@ async fn check_json_emits_structured_success_and_error_objects() {
     assert_eq!(ok["projects"], 1);
     assert_eq!(ok["project_ids"], json!(["survey"]));
     assert_eq!(ok["artifacts"], 0);
-    assert_eq!(ok["tls"], false);
+    assert_eq!(ok["ssh"], "127.0.0.1:7331");
+    assert_eq!(ok["web"], true);
 
-    cfg["grpc"] = json!("0.0.0.0:7331");
+    cfg["ssh"] = json!("0.0.0.0:7331");
+    success(&mut home.command("check", &cfg)).await;
+    cfg["authorized_keys"] = json!("");
     let failed = output(home.command("check", &cfg).arg("--json")).await;
     assert!(!failed.status.success());
     assert!(failed.stdout.is_empty());
@@ -235,6 +237,6 @@ async fn check_json_emits_structured_success_and_error_objects() {
         err["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("loopback")
+            .contains("authorized_keys")
     );
 }

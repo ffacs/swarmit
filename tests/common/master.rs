@@ -15,8 +15,8 @@ impl Home {
         let home = Self(tempfile::tempdir().unwrap());
         fs::create_dir(home.config()).unwrap();
         fs::write(
-            home.config().join("access.json"),
-            super::support::config("admin"),
+            home.config().join("authorized_keys"),
+            super::support::keys(&["owner", "worker", "other"]),
         )
         .unwrap();
         home
@@ -36,7 +36,7 @@ impl Home {
         let bin = std::env::current_exe().unwrap();
         json!({
             "state_dir":"data",
-            "access_file":"access.json",
+            "authorized_keys":"authorized_keys",
             "projects":[{"id":"survey",
                 "maintainer":{"program":bin}
             }]
@@ -52,15 +52,4 @@ impl Home {
         cmd.args([name, "--config", "conf/master.json"]);
         cmd
     }
-}
-
-pub fn configure_tls(home: &Home, settings: &mut Value) {
-    let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    fs::write(home.config().join("cert.pem"), pair.cert.pem()).unwrap();
-    fs::write(
-        home.config().join("key.pem"),
-        pair.signing_key.serialize_pem(),
-    )
-    .unwrap();
-    settings["tls"] = json!({"cert_file":"cert.pem","key_file":"key.pem"});
 }

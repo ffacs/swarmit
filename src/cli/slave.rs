@@ -7,15 +7,15 @@ use swarmit::{
     ConfigObject,
     artifact::Shared,
     process::Process,
-    service::DEFAULT_RESPONSE_BYTES,
+    service::{Client, DEFAULT_RESPONSE_BYTES, ResponseLimit},
     slave::{self, Remote, Runner, Workspace},
+    ssh,
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    connect::{Server, diagnostic, text},
-    daemon,
-    token::TokenFile,
+    connect::{diagnostic, socket, text},
+    daemon, keys,
 };
 
 #[derive(Args)]
@@ -29,9 +29,9 @@ pub struct Slave {
 #[serde(deny_unknown_fields)]
 struct Config {
     project: String,
-    token_file: PathBuf,
+    host_key: String,
     master: Option<String>,
-    ca_cert: Option<PathBuf>,
+    identity: Option<PathBuf>,
     #[serde(default = "default_response")]
     response_bytes: u32,
     worker: ConfigObject<Process>,
@@ -67,19 +67,15 @@ impl Slave {
             .map(Shared::open)
             .transpose()
             .context("invalid shared storage directory")?;
-        let token = TokenFile {
-            token_file: daemon::resolve(&base, &config.token_file).context("invalid token_file")?,
+        let key = match config.identity {
+            Some(path) => ssh::read_key(&daemon::resolve(&base, &path)?)?,
+            None => keys::load_or_generate(&base.join("slave_ed25519"))?,
         };
-        let server = Server {
-            master: config.master,
-            ca_cert: config
-                .ca_cert
-                .map(|path| daemon::resolve(&base, &path))
-                .transpose()
-                .context("invalid ca_cert")?,
-            response_bytes: config.response_bytes,
-        };
-        let client = server.client(&token.read()?)?;
+        let address = socket(config.master.as_deref().unwrap_or("ssh://127.0.0.1:7331"))?;
+        let target = ssh::Target::new(address, key, config.host_key)?;
+        let limit = ResponseLimit::new(config.response_bytes)
+            .context("response_bytes must be at least 1024")?;
+        let client = Client::new(target.channel(), limit);
         let remote = Remote::new(&config.project, client)?;
         let signal = daemon::stop_signal().context("cannot register shutdown signals")?;
         let stop = CancellationToken::new();

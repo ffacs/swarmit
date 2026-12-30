@@ -1,4 +1,4 @@
-//! Shared request boundary for gRPC and HTTP. Credentials identify callers.
+//! Both transports receive the verified SSH key from the connection, never the request.
 //! Only the current project membership can supply a role to the writer.
 use std::{
     collections::{HashMap, HashSet},
@@ -6,8 +6,8 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use russh::keys::{Algorithm, PublicKey};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::watch;
 use tracing::Instrument;
@@ -45,7 +45,9 @@ impl From<WriterError> for AccessError {
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("invalid access list, expected unique caller IDs, token digests and project roles")]
+    #[error(
+        "invalid access list, expected unique caller IDs, SSH key fingerprints and project roles"
+    )]
     Invalid,
     #[error("access list refers to an unconfigured project")]
     Project,
@@ -53,8 +55,7 @@ pub enum ConfigError {
     Unavailable,
 }
 
-/// Only keep a digest of the opaque bearer credential. Tokens must be
-/// randomly generated secrets. Never use a password as a token.
+/// Fingerprint of the public key whose signature the SSH transport verified.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Credential(String);
 
@@ -65,32 +66,8 @@ impl fmt::Debug for Credential {
 }
 
 impl Credential {
-    pub fn from_token(token: &str) -> Result<Self, AccessError> {
-        let body = token.trim_end_matches('=');
-        if body.is_empty()
-            || !body
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
-        {
-            return Err(AccessError::Unauthenticated);
-        }
-        Ok(Self(crate::hex(&Sha256::digest(token.as_bytes()))))
-    }
-
-    /// Exactly one Authorization field. Reject ambiguous or combined values.
-    pub fn from_headers<'a>(
-        values: impl IntoIterator<Item = &'a [u8]>,
-    ) -> Result<Self, AccessError> {
-        let mut values = values.into_iter();
-        let (scheme, token) = values
-            .next()
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .and_then(|s| s.split_once(' '))
-            .ok_or(AccessError::Unauthenticated)?;
-        if !scheme.eq_ignore_ascii_case("Bearer") || values.next().is_some() {
-            return Err(AccessError::Unauthenticated);
-        }
-        Self::from_token(token.trim_start_matches(' '))
+    pub fn from_key(key: &PublicKey) -> Self {
+        Self(crate::ssh::fingerprint(key))
     }
 
     pub fn sha256(&self) -> &str {
@@ -107,7 +84,7 @@ struct Config {
 #[serde(deny_unknown_fields)]
 struct Account {
     id: String,
-    token_sha256: String,
+    key_sha256: String,
     grants: Vec<Object<Membership>>,
 }
 #[derive(Deserialize)]
@@ -119,11 +96,11 @@ struct Membership {
 
 struct Principal {
     id: Arc<str>,
-    roles: HashMap<String, Role>,
+    roles: Option<HashMap<String, Role>>,
 }
 type Users = HashMap<Credential, Principal>;
 
-/// Replace the whole access list atomically. Parsing never exposes a token
+/// Replace the whole access list atomically. Parsing never exposes a key
 /// or file contents in errors. An empty principals list revokes all access.
 #[derive(Clone)]
 pub struct Authority {
@@ -133,23 +110,74 @@ pub struct Authority {
 }
 
 impl Authority {
+    /// Plain OpenSSH keys are trusted on every configured project. Comments
+    /// are labels only; changing one must never rename a lease holder.
+    pub fn from_keys(
+        projects: impl IntoIterator<Item = String>,
+        bytes: &[u8],
+    ) -> Result<Self, ConfigError> {
+        let authority = Self::empty(projects)?;
+        authority.replace_keys(bytes)?;
+        Ok(authority)
+    }
+
+    pub fn replace_keys(&self, bytes: &[u8]) -> Result<(), ConfigError> {
+        let mut users = Users::new();
+        for line in std::str::from_utf8(bytes)
+            .map_err(|_| ConfigError::Invalid)?
+            .lines()
+            .map(str::trim)
+        {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let key = PublicKey::from_openssh(line).map_err(|_| ConfigError::Invalid)?;
+            if key.algorithm() != Algorithm::Ed25519 {
+                return Err(ConfigError::Invalid);
+            }
+            let key = Credential::from_key(&key);
+            let principal = Principal {
+                id: key.sha256().into(),
+                roles: None,
+            };
+            if users.insert(key, principal).is_some() {
+                return Err(ConfigError::Invalid);
+            }
+        }
+        self.publish(users)
+    }
+
+    pub(crate) fn contains(&self, key: &Credential) -> bool {
+        self.users.read().is_ok_and(|users| users.contains_key(key))
+    }
+
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    /// Embedded services can restrict the projects and roles of individual
+    /// SSH fingerprints. The standalone Master uses plain authorized_keys.
     pub fn new(
         projects: impl IntoIterator<Item = String>,
         config: &[u8],
     ) -> Result<Self, ConfigError> {
+        let authority = Self::empty(projects)?;
+        authority.replace(config)?;
+        Ok(authority)
+    }
+
+    fn empty(projects: impl IntoIterator<Item = String>) -> Result<Self, ConfigError> {
         let mut names = HashSet::new();
         for project in projects {
             if project.trim().is_empty() || !names.insert(project) {
                 return Err(ConfigError::Invalid);
             }
         }
-        let authority = Self {
+        Ok(Self {
             projects: Arc::new(names),
             users: Arc::default(),
             changes: watch::Sender::default(),
-        };
-        authority.replace(config)?;
-        Ok(authority)
+        })
     }
 
     pub fn replace(&self, config: &[u8]) -> Result<(), ConfigError> {
@@ -160,8 +188,10 @@ impl Authority {
         for Object(account) in config.principals {
             if account.id.trim().is_empty()
                 || !identities.insert(account.id.clone())
-                || account.token_sha256.len() != 64
-                || !account.token_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                || !matches!(
+                    account.key_sha256.parse(),
+                    Ok(russh::keys::ssh_key::Fingerprint::Sha256(_))
+                )
             {
                 return Err(ConfigError::Invalid);
             }
@@ -180,13 +210,13 @@ impl Authority {
                     return Err(ConfigError::Invalid);
                 }
             }
-            let key = Credential(account.token_sha256.to_ascii_lowercase());
+            let key = Credential(account.key_sha256);
             if users
                 .insert(
                     key,
                     Principal {
                         id: account.id.into(),
-                        roles,
+                        roles: Some(roles),
                     },
                 )
                 .is_some()
@@ -194,6 +224,10 @@ impl Authority {
                 return Err(ConfigError::Invalid);
             }
         }
+        self.publish(users)
+    }
+
+    fn publish(&self, users: Users) -> Result<(), ConfigError> {
         let previous = std::mem::replace(
             &mut *self.users.write().map_err(|_| ConfigError::Unavailable)?,
             users,
@@ -207,17 +241,19 @@ impl Authority {
         &self,
         credential: &Credential,
         project: &str,
+        operation: Role,
     ) -> Result<(Arc<str>, Role), AccessError> {
         let users = self.users.read().map_err(|_| AccessError::Forbidden)?;
         let principal = users.get(credential).ok_or(AccessError::Unauthenticated)?;
         if project.trim().is_empty() {
             return Err(AccessError::InvalidIdentity);
         }
-        let role = principal
-            .roles
-            .get(project)
-            .copied()
-            .ok_or(AccessError::Forbidden)?;
+        let role = match &principal.roles {
+            Some(roles) => *roles.get(project).ok_or(AccessError::Forbidden)?,
+            None if !self.projects.contains(project) => return Err(AccessError::Forbidden),
+            None if operation == Role::Slave => Role::Slave,
+            None => Role::Admin,
+        };
         Ok((principal.id.clone(), role))
     }
 }
@@ -225,7 +261,7 @@ impl Authority {
 #[derive(Clone)]
 pub struct Gateway {
     writer: Writer,
-    authority: Authority,
+    pub(crate) authority: Authority,
 }
 
 impl Gateway {
@@ -233,7 +269,7 @@ impl Gateway {
         Self { writer, authority }
     }
 
-    /// Reject unknown bearer tokens before reading a potentially large HTTP
+    /// Reject unregistered SSH keys before reading a potentially large HTTP
     /// request. The operation still needs a fresh project authorization.
     pub(crate) fn authenticate_web(
         &self,
@@ -247,8 +283,12 @@ impl Gateway {
         let account = users.get(credential).ok_or(AccessError::Unauthenticated)?;
         account
             .roles
-            .values()
-            .any(|role| matches!(role, Role::Member | Role::Admin))
+            .as_ref()
+            .is_none_or(|roles| {
+                roles
+                    .values()
+                    .any(|role| matches!(role, Role::Member | Role::Admin))
+            })
             .then(|| account.id.clone())
             .ok_or(AccessError::Forbidden)
     }
@@ -260,7 +300,7 @@ impl Gateway {
         request_id: &str,
         required: Role,
     ) -> Result<Authorized, AccessError> {
-        let (caller, role) = self.authority.resolve(credential, project)?;
+        let (caller, role) = self.authority.resolve(credential, project, required)?;
         let request = Authorized {
             gateway: self.clone(),
             credential: credential.clone(),
@@ -313,10 +353,10 @@ impl Authorized {
     }
 
     pub fn check(&self) -> Result<(), AccessError> {
-        let (caller, role) = self
-            .gateway
-            .authority
-            .resolve(&self.credential, &self.project)?;
+        let (caller, role) =
+            self.gateway
+                .authority
+                .resolve(&self.credential, &self.project, self.role)?;
         // Promotion preserves all member rights. The admitted request
         // retains its original, narrower role when calling the store.
         let promoted = self.role == Role::Member && role == Role::Admin;

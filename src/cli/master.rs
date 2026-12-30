@@ -3,7 +3,7 @@ mod config;
 mod reload;
 mod state;
 
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use swarmit::{
@@ -11,11 +11,11 @@ use swarmit::{
     access::Gateway,
     runtime::{RuntimeError, start_maintainer},
     service::{Master, ResponseLimit},
+    ssh,
 };
 use tokio::{
     net::TcpListener,
     task::{JoinHandle, JoinSet},
-    time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -46,12 +46,15 @@ impl MasterFile {
         #[cfg(unix)]
         let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
             .context("cannot register access reload signal")?;
-        let (config, authority, server) = self.load()?;
-        let (listener, http) = bind(config.grpc, config.web).await?;
+        let (config, authority) = self.load()?;
+        let listener = TcpListener::bind(config.ssh)
+            .await
+            .context("cannot bind SSH listener")?;
         let address = listener.local_addr()?;
-        let web_address = http.as_ref().map(TcpListener::local_addr).transpose()?;
         let limit = ResponseLimit::new(config.response_bytes).context("invalid response size")?;
         let state = guard.insert(State::acquire(&config.state_dir)?);
+        let host_key = super::keys::load_or_generate(&config.state_dir.join("host_ed25519"))?;
+        let fingerprint = ssh::fingerprint(host_key.public_key());
         let signal = daemon::stop_signal().context("cannot register shutdown signals")?;
         tokio::pin!(signal);
         let stop = CancellationToken::new();
@@ -59,7 +62,7 @@ impl MasterFile {
         #[cfg(unix)]
         jobs.spawn(reload::run(
             hangup,
-            config.access_file.clone(),
+            config.authorized_keys.clone(),
             authority.clone(),
             stop.clone(),
         ));
@@ -111,24 +114,21 @@ impl MasterFile {
             supervise(&mut jobs, "Maintainer", &id, maintainer, &stop);
         }
         let gateway = Gateway::new(writer, authority);
-        if let Some(http) = http {
-            let app = swarmit::web::router_with_shutdown(gateway.clone(), limit, stop.clone());
-            let service =
-                axum::serve(http, app).with_graceful_shutdown(stop.clone().cancelled_owned());
-            jobs.spawn(frontend("Web", service, stop.clone()));
-        }
+        let web = config
+            .web
+            .then(|| swarmit::web::router_with_shutdown(gateway.clone(), limit, stop.clone()));
         let master = Master::new(gateway).with_response_limit(limit);
-        let shutdown = stop.clone();
-        let service = async move { master.serve_grpc_with(server, listener, shutdown).await };
-        jobs.spawn(frontend("gRPC", service, stop.clone()));
-        tracing::info!(grpc = %address, tls=config.tls.is_some(),
-            web=web_address.map(tracing::field::display), projects = count, "Master ready");
+        jobs.spawn(ssh::serve(listener, host_key, master, web, stop.clone()));
+        tracing::info!(
+            ssh = %address, host_key = %fingerprint, web = config.web,
+            projects = count, "Master ready"
+        );
 
         let mut result = tokio::select! {
             biased;
             _ = signal => Ok(()),
             first = jobs.join_next() => {
-                let exit = first.expect("started gRPC service");
+                let exit = first.expect("started SSH service");
                 exit.map_err(anyhow::Error::from).flatten()
                     .and_then(|_| Err(anyhow!("a Master component exited unexpectedly")))
             }
@@ -174,59 +174,4 @@ fn supervise(
         ensure!(stop.is_cancelled(), "{name} exited unexpectedly");
         Ok(())
     });
-}
-
-/// Bind both sockets before touching durable state. Reserve a fixed port
-/// before letting the OS choose an ephemeral one for the other service.
-async fn bind(
-    grpc: SocketAddr,
-    web: Option<SocketAddr>,
-) -> Result<(TcpListener, Option<TcpListener>)> {
-    let bind_grpc = async {
-        TcpListener::bind(grpc)
-            .await
-            .context("cannot bind gRPC listener")
-    };
-    let bind_web = async {
-        match web {
-            Some(address) => TcpListener::bind(address)
-                .await
-                .map(Some)
-                .context("cannot bind Web listener"),
-            None => Ok(None),
-        }
-    };
-    if grpc.port() == 0 {
-        let http = bind_web.await?;
-        Ok((bind_grpc.await?, http))
-    } else {
-        Ok((bind_grpc.await?, bind_web.await?))
-    }
-}
-
-async fn frontend<E: std::error::Error + Send + Sync + 'static>(
-    name: &'static str,
-    service: impl IntoFuture<Output = std::result::Result<(), E>>,
-    stop: CancellationToken,
-) -> Result<()> {
-    let service = service.into_future();
-    tokio::pin!(service);
-    tokio::select! {
-        result = &mut service => {
-            result.with_context(||format!("{name} service stopped"))?;
-            ensure!(stop.is_cancelled(), "{name} service exited unexpectedly");
-            Ok(())
-        },
-        _ = stop.cancelled() => {
-            // Idle streams or incomplete HTTP bodies must not prevent exit.
-            // The writer still drains admitted transactions on shutdown.
-            match timeout(Duration::from_secs(3), service).await {
-                Ok(result) => result.with_context(||format!("{name} shutdown")),
-                Err(_) => {
-                    tracing::warn!("closing remaining {name} streams");
-                    Ok(())
-                }
-            }
-        }
-    }
 }

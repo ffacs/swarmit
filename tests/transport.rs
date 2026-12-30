@@ -29,7 +29,7 @@ fn read() -> GetProjectStatusRequest {
 }
 
 #[tokio::test]
-async fn metadata_selects_current_identity_and_prevents_cross_project_and_slave_access() {
+async fn connection_identity_prevents_cross_project_and_slave_access() {
     let (server, _, _, owner) = setup(|| Store::open(":memory:")).await;
     let missing = server
         .get_project_status(Request::new(read()))
@@ -806,7 +806,7 @@ async fn streamed_bytes_and_large_inline_values_reach_a_different_slave() {
         TaskState::Done
     );
     let mut consumer = swarmit::service::grpc_client(
-        tonic::transport::Channel::from_shared(live.endpoint.clone())
+        tonic::transport::Channel::from_shared(live.raw_endpoint.clone())
             .unwrap()
             .connect()
             .await
@@ -892,13 +892,32 @@ async fn a_cancelled_http2_upload_can_restart_under_the_same_request_id() {
 
 #[tokio::test]
 async fn graceful_shutdown_closes_the_listener_and_drains_an_in_flight_stream() {
+    drain_upload(false).await;
+}
+
+#[tokio::test]
+async fn ssh_shutdown_keeps_an_admitted_upload_alive_until_its_receipt() {
+    drain_upload(true).await;
+}
+
+async fn drain_upload(ssh: bool) {
     use std::time::Duration;
     use tokio_stream::wrappers::ReceiverStream;
     use upload_attachment_request::Part;
     let f = stream::fixture().await;
     let live = Running::start(f.server.clone()).await;
     let (tx, rx) = tokio::sync::mpsc::channel(2);
-    let mut client = live.client.clone();
+    let (mut client, address) = if ssh {
+        (
+            swarmit::service::grpc_client(live.channel("worker").await),
+            live.endpoint.strip_prefix("ssh://").unwrap(),
+        )
+    } else {
+        (
+            live.client.clone(),
+            live.raw_endpoint.strip_prefix("http://").unwrap(),
+        )
+    };
     let pending = tokio::spawn(async move {
         client
             .upload_attachment(request("worker", ReceiverStream::new(rx)))
@@ -914,7 +933,6 @@ async fn graceful_shutdown_closes_the_listener_and_drains_an_in_flight_stream() 
     }
     f.blobs(1).await;
     live.stop.cancel();
-    let address = live.endpoint.strip_prefix("http://").unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while tokio::net::TcpStream::connect(address).await.is_ok() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -950,7 +968,7 @@ async fn a_narrow_receiver_cannot_reserve_or_fail_the_queue_head() {
         .unwrap();
     let tiny = ResponseLimit::new(1024).unwrap();
     let mut live = Running::start(f.server.clone()).await;
-    let channel = tonic::transport::Channel::from_shared(live.endpoint.clone())
+    let channel = tonic::transport::Channel::from_shared(live.raw_endpoint.clone())
         .unwrap()
         .connect()
         .await
@@ -1102,7 +1120,7 @@ async fn downloads_fit_the_smaller_limit_including_the_protobuf_envelope() {
     let normal = swarmit::service::DEFAULT_RESPONSE_BYTES;
     for (master, receiver) in [(small, normal), (normal, small)] {
         let mut live = Running::start(f.server.clone().with_response_limit(master)).await;
-        let channel = tonic::transport::Channel::from_shared(live.endpoint.clone())
+        let channel = tonic::transport::Channel::from_shared(live.raw_endpoint.clone())
             .unwrap()
             .connect()
             .await
@@ -1138,7 +1156,7 @@ async fn invalid_limits_never_precede_authorization_or_expose_capacity() {
     assert!(ResponseLimit::new(1023).is_none());
     let (server, _, _, thread) = setup(|| Store::open(":memory:")).await;
     let live = Running::start(server).await;
-    let channel = tonic::transport::Channel::from_shared(live.endpoint.clone())
+    let channel = tonic::transport::Channel::from_shared(live.raw_endpoint.clone())
         .unwrap()
         .connect()
         .await

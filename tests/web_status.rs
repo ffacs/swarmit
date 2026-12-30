@@ -281,13 +281,26 @@ async fn only_unambiguous_same_origin_authenticated_requests_reach_project_data(
     let op = json!({"method":"GetProjectStatus"});
     let read = || request("owner", "poll", op.clone());
     let mut none = read();
-    none.headers_mut().remove(header::AUTHORIZATION);
+    none.extensions_mut()
+        .remove::<swarmit::access::Credential>();
     run(&app, none, 401).await;
     let mut duplicate = read();
     duplicate
         .headers_mut()
         .append(header::AUTHORIZATION, "Bearer test-owner".parse().unwrap());
     run(&app, duplicate, 401).await;
+    let mut missing_origin = read();
+    missing_origin.headers_mut().remove(header::ORIGIN);
+    run(&app, missing_origin, 403).await;
+    let mut remote = read();
+    remote
+        .headers_mut()
+        .insert(header::HOST, "elsewhere.test:7330".parse().unwrap());
+    remote.headers_mut().insert(
+        header::ORIGIN,
+        "http://elsewhere.test:7330".parse().unwrap(),
+    );
+    run(&app, remote, 403).await;
     let mut local = read();
     local
         .headers_mut()
@@ -456,7 +469,7 @@ async fn shutdown_stops_new_calls_and_aborts_incomplete_bodies_before_the_writer
 }
 
 #[tokio::test]
-async fn reassigning_a_token_cannot_replay_a_browser_action_as_another_caller() {
+async fn reassigning_a_key_cannot_replay_a_browser_action_as_another_caller() {
     let (_, auth, writer, thread) = support::setup(|| Store::open(":memory:")).await;
     let app = api(&auth, &writer);
     let who = status(&app, "owner").await["caller_id"].clone();

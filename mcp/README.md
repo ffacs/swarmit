@@ -7,11 +7,11 @@ outputs and attachments from a Swarmit Master.
 
 ## Security model
 
-- **Credentials stay out of tool arguments.** Master URL, project ID, CA
-  certificate, and bearer token file path are bound once at server startup via
-  CLI flags or environment variables (`SWARMIT_MASTER`, `SWARMIT_PROJECT`,
-  `SWARMIT_TOKEN_FILE`, `SWARMIT_CA_CERT`). The model never sees token contents
-  and cannot redirect requests to arbitrary hosts or token files.
+- **SSH identity.** Run `swarmit login` under the operating system account that
+  launches MCP. Each tool uses the CLI's saved SSH identity and pinned host.
+  Tool arguments cannot select a private key or a different Master. Set
+  `--master` to require a specific saved address and `--project` to pin the
+  project. Otherwise a later CLI login also changes the next tool call.
 - **No shell execution.** Every tool invokes the `swarmit` binary directly via
   `spawn(..., { shell: false })` with explicit `--` argument separation and
   stdin piping for JSON payloads, batch graphs, and rebuild snapshots.
@@ -25,32 +25,32 @@ outputs and attachments from a Swarmit Master.
 
 ### Read-only tools (always available)
 
-| Tool | Swarmit CLI equivalent | Role needed |
-| --- | --- | --- |
-| `swarmit_status` | `swarmit status [--current-only] [--since <cursor>] --json` | member or admin |
-| `swarmit_wait` | `swarmit status --wait ... --json` | member or admin |
-| `swarmit_metrics` | `swarmit status --metrics --json` | member or admin |
-| `swarmit_activity` | `swarmit status --activity [--details] --json` | member (`--details`: admin) |
-| `swarmit_artifacts` | `swarmit artifact list --json` | member or admin |
-| `swarmit_task_show` | `swarmit task show <id> --json` | admin |
-| `swarmit_task_history` | `swarmit task history <id> --json` | admin |
-| `swarmit_task_failures` | `swarmit task failures --json` | admin |
-| `swarmit_task_export` | `swarmit task export <id> --json` | admin |
-| `swarmit_task_result` | `swarmit task result <id> [--max-output-bytes <n>] --json` | admin |
-| `swarmit_task_results` | `swarmit task results <id>... [--max-output-bytes <n>] --json` | admin |
-| `swarmit_task_read_attachment` | `swarmit task read-attachment <id> <name-or-id> [--max-bytes <n>] --json` | admin |
+| Tool | Swarmit CLI equivalent |
+| --- | --- |
+| `swarmit_status` | `swarmit status [--current-only] [--since <cursor>] --json` |
+| `swarmit_wait` | `swarmit status --wait ... --json` |
+| `swarmit_metrics` | `swarmit status --metrics --json` |
+| `swarmit_activity` | `swarmit status --activity [--details] --json` |
+| `swarmit_artifacts` | `swarmit artifact list --json` |
+| `swarmit_task_show` | `swarmit task show <id> --json` |
+| `swarmit_task_history` | `swarmit task history <id> --json` |
+| `swarmit_task_failures` | `swarmit task failures --json` |
+| `swarmit_task_export` | `swarmit task export <id> --json` |
+| `swarmit_task_result` | `swarmit task result <id> [--max-output-bytes <n>] --json` |
+| `swarmit_task_results` | `swarmit task results <id>... [--max-output-bytes <n>] --json` |
+| `swarmit_task_read_attachment` | `swarmit task read-attachment <id> <name-or-id> [--max-bytes <n>] --json` |
 
 ### Mutation and download tools (disabled with `--read-only`)
 
-| Tool | Swarmit CLI equivalent | Role needed |
-| --- | --- | --- |
-| `swarmit_task_add` | `swarmit task add --payload-file - --json` | admin |
-| `swarmit_task_add_batch` | `swarmit task add-batch --file - --json` | admin |
-| `swarmit_task_patch_rebuild` | `swarmit task patch-rebuild <id> --file - --json` | admin |
-| `swarmit_task_rebuild` | `swarmit task rebuild --file - --json` | admin |
-| `swarmit_task_cancel` | `swarmit task cancel <id> [--reason <text>] --json` | admin |
-| `swarmit_task_delete` | `swarmit task delete <id> --json` | admin |
-| `swarmit_task_download` | `swarmit task download <id> --output <dir> --json` | admin |
+| Tool | Swarmit CLI equivalent |
+| --- | --- |
+| `swarmit_task_add` | `swarmit task add --payload-file - --json` |
+| `swarmit_task_add_batch` | `swarmit task add-batch --file - --json` |
+| `swarmit_task_patch_rebuild` | `swarmit task patch-rebuild <id> --file - --json` |
+| `swarmit_task_rebuild` | `swarmit task rebuild --file - --json` |
+| `swarmit_task_cancel` | `swarmit task cancel <id> [--reason <text>] --json` |
+| `swarmit_task_delete` | `swarmit task delete <id> --json` |
+| `swarmit_task_download` | `swarmit task download <id> --output <dir> --json` |
 
 For `swarmit_task_add`, `swarmit_task_add_batch`, `swarmit_task_patch_rebuild`,
 and `swarmit_task_rebuild`, exact JSON strings (`payload_json` / `export_json`)
@@ -78,9 +78,8 @@ Prerequisites: Node.js 22+ and a built `swarmit` binary
       ],
       "env": {
         "SWARMIT_BIN": "/ABSOLUTE/PATH/TO/swarmit/target/debug/swarmit",
-        "SWARMIT_MASTER": "http://127.0.0.1:7331",
-        "SWARMIT_PROJECT": "demo",
-        "SWARMIT_TOKEN_FILE": "/ABSOLUTE/PATH/TO/admin.swarmit-token"
+        "SWARMIT_MASTER": "ssh://127.0.0.1:7331",
+        "SWARMIT_PROJECT": "demo"
       }
     }
   }
@@ -100,15 +99,14 @@ args = [
 
 [mcp_servers.swarmit.env]
 SWARMIT_BIN = "/ABSOLUTE/PATH/TO/swarmit/target/debug/swarmit"
-SWARMIT_MASTER = "http://127.0.0.1:7331"
+SWARMIT_MASTER = "ssh://127.0.0.1:7331"
 SWARMIT_PROJECT = "demo"
-SWARMIT_TOKEN_FILE = "/ABSOLUTE/PATH/TO/admin.swarmit-token"
 ```
 
 ### Read-only observer mode
 
-Pair a member token with `--read-only` to give an agent safe progress visibility
-without write access:
+Use `--read-only` to limit the tools this MCP server exposes. The underlying
+SSH key still has administrative access through the CLI.
 
 ```json
 {
@@ -119,8 +117,7 @@ without write access:
   ],
   "env": {
     "SWARMIT_BIN": "/ABSOLUTE/PATH/TO/swarmit/target/debug/swarmit",
-    "SWARMIT_PROJECT": "demo",
-    "SWARMIT_TOKEN_FILE": "/ABSOLUTE/PATH/TO/member.swarmit-token"
+    "SWARMIT_PROJECT": "demo"
   }
 }
 ```
@@ -131,11 +128,9 @@ Run `node mcp/swarmit-mcp.mjs --help` to see all supported flags and environment
 variables:
 
 - `--swarmit-bin <path>` (`SWARMIT_BIN`, default `swarmit`)
-- `--master <url>` (`SWARMIT_MASTER`, defaults to `swarmit` CLI's `http://127.0.0.1:7331`)
+- `--master <url>` (`SWARMIT_MASTER`, defaults to the saved CLI Master)
 - `--project <id>` (`SWARMIT_PROJECT`)
 - `--projects <id1,id2,...>` (`SWARMIT_PROJECTS`, allowlist enabling per-call `project` selection)
-- `--token-file <path>` (`SWARMIT_TOKEN_FILE`)
-- `--ca-cert <path>` (`SWARMIT_CA_CERT`)
 - `--response-bytes <n>` (`SWARMIT_RESPONSE_BYTES`)
 - `--download-root <dir>` (`SWARMIT_DOWNLOAD_ROOT`)
 - `--timeout-ms <ms>` (`SWARMIT_MCP_TIMEOUT_MS`, default `60000`)

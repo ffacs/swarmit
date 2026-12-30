@@ -12,7 +12,6 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
-use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::Deserialize;
 use swarmit::{
     ConfigObject,
@@ -23,7 +22,6 @@ use swarmit::{
     store::{Artifact, LeasePolicy, Store},
 };
 use tokio_util::sync::CancellationToken;
-use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 use crate::cli::{connect::text, daemon};
 
@@ -47,13 +45,12 @@ pub struct Check {
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     pub state_dir: PathBuf,
-    pub access_file: PathBuf,
+    pub authorized_keys: PathBuf,
     pub shared: Option<PathBuf>,
-    #[serde(default = "default_grpc")]
-    pub grpc: SocketAddr,
+    #[serde(default = "default_ssh")]
+    pub ssh: SocketAddr,
     #[serde(default = "default_web")]
-    pub web: Option<SocketAddr>,
-    pub tls: Option<ConfigObject<Tls>>,
+    pub web: bool,
     #[serde(default = "default_response")]
     pub response_bytes: u32,
     #[serde(default = "default_attachment")]
@@ -67,39 +64,6 @@ pub(super) struct Config {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Tls {
-    cert_file: PathBuf,
-    key_file: PathBuf,
-}
-
-impl Tls {
-    fn server(&self, base: &Path) -> Result<Server> {
-        let cert_path = daemon::resolve(base, &self.cert_file).context("invalid tls.cert_file")?;
-        let key_path = daemon::resolve(base, &self.key_file).context("invalid tls.key_file")?;
-        let cert = read_operator_file(&cert_path, "tls.cert_file")?;
-        let key = read_operator_file(&key_path, "tls.key_file")?;
-        // Tonic checks the key pair. Also reject a server leaf outside its
-        // validity interval. Trust anchors and names depend on each client.
-        let der = CertificateDer::from_pem_slice(&cert)
-            .map_err(|_| anyhow!("invalid gRPC TLS certificate"))?;
-        let (rest, leaf) = x509_parser::parse_x509_certificate(&der)
-            .map_err(|_| anyhow!("invalid gRPC TLS certificate"))?;
-        ensure!(rest.is_empty(), "invalid gRPC TLS certificate");
-        ensure!(
-            leaf.validity().is_valid(),
-            "gRPC TLS certificate is expired or not yet valid"
-        );
-        let tls = ServerTlsConfig::new()
-            .identity(Identity::from_pem(cert, key))
-            .timeout(Duration::from_secs(10));
-        Server::builder()
-            .tls_config(tls)
-            .map_err(|_| anyhow!("invalid gRPC TLS certificate or private key"))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Project {
     pub id: String,
     pub maintainer: ConfigObject<Process>,
@@ -109,11 +73,11 @@ pub(super) struct Project {
     pub artifacts: Vec<ConfigObject<Artifact>>,
 }
 
-fn default_grpc() -> SocketAddr {
+fn default_ssh() -> SocketAddr {
     (Ipv4Addr::LOCALHOST, 7331).into()
 }
-fn default_web() -> Option<SocketAddr> {
-    Some((Ipv4Addr::LOCALHOST, 7330).into())
+fn default_web() -> bool {
+    true
 }
 fn default_response() -> u32 {
     DEFAULT_RESPONSE_BYTES.get()
@@ -132,14 +96,14 @@ fn default_period() -> u64 {
 }
 
 impl MasterFile {
-    pub(super) fn load(self) -> Result<(Config, Authority, Server)> {
+    pub(super) fn load(self) -> Result<(Config, Authority)> {
         let (base, mut config) = daemon::load::<Config>(&self.config)?;
         config.validate_limits()?;
         config.state_dir =
             daemon::resolve(&base, &config.state_dir).context("invalid state_dir")?;
         validate_state_dir(&config.state_dir).context("invalid state_dir")?;
-        config.access_file =
-            daemon::resolve(&base, &config.access_file).context("invalid access_file")?;
+        config.authorized_keys =
+            daemon::resolve(&base, &config.authorized_keys).context("invalid authorized_keys")?;
         config.shared = config
             .shared
             .map(|path| daemon::resolve(&base, &path))
@@ -168,20 +132,16 @@ impl MasterFile {
                 "project {id} needs a shared directory for its artifacts"
             );
         }
-        let authority = Authority::new(ids, &read_access(&config.access_file)?)?;
-        // Construct the exact server we will use before binding a socket
-        // or recovering SQLite. No second PEM read or plaintext fallback.
-        let server = match &config.tls {
-            Some(ConfigObject(tls)) => tls.server(&base)?,
-            None => Server::builder(),
-        };
-        Ok((config, authority, server))
+        let authority = Authority::from_keys(ids, &read_access(&config.authorized_keys)?).context(
+            "invalid authorized_keys (expected one unique ssh-ed25519 public key per line)",
+        )?;
+        Ok((config, authority))
     }
 
     /// Exercise the same registration and revision checks on an isolated
     /// SQLite database. Never touch the live state, bind a port or run an agent.
     pub fn check(self, machine: bool) -> Result<()> {
-        let (config, _, _) = self.load()?;
+        let (config, _) = self.load()?;
         let seeds = config.seeds();
         let result = if let Some(root) = &config.shared {
             let shared = Shared::open(root).context("invalid shared directory")?;
@@ -209,27 +169,19 @@ impl MasterFile {
                     "projects": seeds.len(),
                     "project_ids": project_ids,
                     "artifacts": count,
-                    "grpc": config.grpc.to_string(),
-                    "tls": config.tls.is_some(),
-                    "web": config.web.map(|addr| format!("http://{addr}")),
+                    "ssh": config.ssh.to_string(),
+                    "web": config.web,
                 }),
             )?;
             return Ok(());
         }
         writeln!(
             io::stdout().lock(),
-            "Configuration valid  projects {}  artifacts {}  gRPC {} ({})  Web {}",
+            "Configuration valid  projects {}  artifacts {}  SSH {}  Web {}",
             seeds.len(),
             count,
-            config.grpc,
-            if config.tls.is_some() {
-                "TLS"
-            } else {
-                "plaintext"
-            },
-            config
-                .web
-                .map_or_else(|| "disabled".into(), |addr| format!("http://{addr}")),
+            config.ssh,
+            if config.web { "enabled" } else { "disabled" }
         )?;
         Ok(())
     }
@@ -263,26 +215,6 @@ fn validate_state_dir(path: &Path) -> Result<()> {
 
 impl Config {
     fn validate_limits(&self) -> Result<()> {
-        ensure!(
-            self.tls.is_some() || self.grpc.ip().is_loopback(),
-            "plaintext gRPC requires a loopback address"
-        );
-        if let Some(web) = self.web {
-            ensure!(
-                web.ip().is_loopback(),
-                "Web HTTP requires a loopback address"
-            );
-            // Keep configurations portable to dual-stack hosts. The IPv6
-            // wildcard may also occupy IPv4, including loopback. Normalize
-            // IPv4-mapped addresses before comparing individual interfaces.
-            let grpc = self.grpc.ip().to_canonical();
-            let overlapping =
-                web.ip() == grpc || (grpc.is_unspecified() && (grpc.is_ipv6() || web.is_ipv4()));
-            ensure!(
-                web.port() == 0 || web.port() != self.grpc.port() || !overlapping,
-                "Web and gRPC listeners must use distinct addresses"
-            );
-        }
         ensure!(
             ResponseLimit::new(self.response_bytes).is_some(),
             "response_bytes must be at least 1024"
@@ -324,7 +256,7 @@ impl Config {
 }
 
 pub(super) fn read_access(path: &Path) -> Result<Vec<u8>> {
-    read_operator_file(path, "access_file")
+    read_operator_file(path, "authorized_keys")
 }
 
 fn read_operator_file(path: &Path, field: &str) -> Result<Vec<u8>> {

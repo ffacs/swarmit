@@ -31,7 +31,7 @@ pub fn raw(who: &str, body: impl Into<Body>) -> Request<Body> {
         .header(header::ORIGIN, "http://127.0.0.1:7330")
         .header("sec-fetch-site", "same-origin")
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-        .header(header::AUTHORIZATION, format!("Bearer test-{who}"))
+        .extension(crate::support::credential(who))
         .body(body.into())
         .unwrap()
 }

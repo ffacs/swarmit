@@ -19,7 +19,7 @@ const details = task => Response.json({ role: "admin", result: { tasks: [task] }
 function session(...replies) {
   const methods = [];
   const requests = [];
-  const api = new ProjectApi("survey", "test-token", {
+  const api = new ProjectApi("survey", {
     transport(_, init) {
       methods.push(JSON.parse(init.body).operation.method);
       requests.push(init.body);

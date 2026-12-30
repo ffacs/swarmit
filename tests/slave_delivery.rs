@@ -64,17 +64,10 @@ async fn split_and_success_replay_bind_the_original_input_bytes_and_child_mappin
     };
     // Reconnecting with an incompatible receive limit must not reserve
     // the split key or consume a live attempt.
-    let channel = tonic::transport::Channel::from_shared(live.endpoint.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
     let small = swarmit::service::Client::new(
-        channel,
+        live.channel("worker").await,
         swarmit::service::ResponseLimit::new(1024).unwrap(),
-        "test-worker",
-    )
-    .unwrap();
+    );
     let narrow = swarmit::slave::Remote::new("survey", small).unwrap();
     let err = narrow
         .delivery("split", &parent, plan(), vec![], vec![])

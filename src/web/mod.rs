@@ -149,24 +149,33 @@ fn same_origin(origin: &str, host: &str) -> bool {
         )
 }
 
-fn credential(headers: &HeaderMap) -> Result<Credential, Error> {
+fn credential(request: &Request) -> Result<Credential, Error> {
+    let headers = request.headers();
     // The local workspace is served over HTTP. Never infer a public
     // scheme from untrusted forwarding headers.
     if single(headers, "sec-fetch-site")?.is_some_and(|site| site != "same-origin") {
         return Err(Error::ORIGIN);
     }
-    if let Some(origin) = single(headers, "origin")? {
-        let host = single(headers, "host")?.ok_or(Error::ORIGIN)?;
-        if !same_origin(origin, host) {
-            return Err(Error::ORIGIN);
-        }
+    let host = single(headers, "host")?.ok_or(Error::ORIGIN)?;
+    let origin = single(headers, "origin")?.ok_or(Error::ORIGIN)?;
+    let name = host
+        .parse::<axum::http::uri::Authority>()
+        .map_err(|_| Error::ORIGIN)?;
+    if !matches!(
+        name.host().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]"
+    ) || !same_origin(origin, host)
+    {
+        return Err(Error::ORIGIN);
     }
-    let credential = Credential::from_headers(
-        headers
-            .get_all(header::AUTHORIZATION)
-            .iter()
-            .map(|v| v.as_bytes()),
-    )?;
+    if headers.contains_key(header::AUTHORIZATION) {
+        return Err(AccessError::Unauthenticated.into());
+    }
+    let credential = request
+        .extensions()
+        .get::<Credential>()
+        .cloned()
+        .ok_or(AccessError::Unauthenticated)?;
     if !single(headers, "content-type")?
         .and_then(|s| s.split(';').next())
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
@@ -180,8 +189,8 @@ async fn dispatch(State(api): State<Api>, request: Request) -> Result<Response, 
     if api.stop.is_cancelled() {
         return Err(Error::UNAVAILABLE);
     }
-    let token = credential(request.headers())?;
-    let caller = api.gateway.authenticate_web(&token)?;
+    let identity = credential(&request)?;
+    let caller = api.gateway.authenticate_web(&identity)?;
     let slot = api
         .slots
         .try_acquire_owned()
@@ -226,23 +235,24 @@ async fn dispatch(State(api): State<Api>, request: Request) -> Result<Response, 
     let operation = call.operation.0;
     // Recheck the identity after a slow upload, including when a new
     // account no longer has permission for this operation.
-    let auth =
-        match api
-            .gateway
-            .authorize(&token, &call.project_id, &call.request_id, operation.role())
+    let auth = match api.gateway.authorize(
+        &identity,
+        &call.project_id,
+        &call.request_id,
+        operation.role(),
+    ) {
+        Ok(auth) if auth.caller() == caller.as_ref() => auth,
+        Ok(_) => return Err(AccessError::Unauthenticated.into()),
+        Err(AccessError::Forbidden)
+            if api
+                .gateway
+                .authenticate_web(&identity)
+                .is_ok_and(|id| id != caller) =>
         {
-            Ok(auth) if auth.caller() == caller.as_ref() => auth,
-            Ok(_) => return Err(AccessError::Unauthenticated.into()),
-            Err(AccessError::Forbidden)
-                if api
-                    .gateway
-                    .authenticate_web(&token)
-                    .is_ok_and(|id| id != caller) =>
-            {
-                return Err(AccessError::Unauthenticated.into());
-            }
-            Err(error) => return Err(error.into()),
-        };
+            return Err(AccessError::Unauthenticated.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     // Status establishes the workspace identity. A committed write must
     // always fit in the minimum response limit, even for a long caller ID.
     let include_caller = matches!(operation, Operation::GetProjectStatus { .. });
@@ -364,8 +374,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_encoding_holds_a_slot_and_revocation_withholds_a_completed_body() {
-        let token = Credential::from_token("owner").unwrap();
-        let config = serde_json::json!({"principals":[{"id":"owner","token_sha256":token.sha256(),
+        let identity = Credential::from_key(crate::ssh::generate().unwrap().public_key());
+        let config = serde_json::json!({"principals":[{"id":"owner","key_sha256":identity.sha256(),
             "grants":[{"project_id":"survey","role":"admin"}]}]});
         let authority = Authority::new(["survey".into()], config.to_string().as_bytes()).unwrap();
         let (writer, thread) = Writer::start(|| store::Store::open(":memory:"))
@@ -375,7 +385,7 @@ mod tests {
         let slots = Arc::new(Semaphore::new(1));
         for cancel in [true, false] {
             let auth = gateway
-                .authorize(&token, "survey", "read", Role::Member)
+                .authorize(&identity, "survey", "read", Role::Member)
                 .unwrap();
             let session = Session {
                 auth,

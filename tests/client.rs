@@ -19,25 +19,16 @@ fn idle() -> Channel {
     Channel::from_static("http://127.0.0.1:1").connect_lazy()
 }
 
-async fn connect(live: &grpc::Running, token: &str) -> Client {
-    let channel = Channel::from_shared(live.endpoint.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    Client::new(channel, DEFAULT_RESPONSE_BYTES, token).unwrap()
+async fn connect(live: &grpc::Running, who: &str) -> Client {
+    Client::new(live.channel(who).await, DEFAULT_RESPONSE_BYTES)
 }
 
 #[tokio::test]
 async fn credentials_stay_at_the_transport_boundary_including_streams() {
     use upload_attachment_request::Part;
-    for invalid in ["", " test", "test\n", "test fail", "===", "a,b"] {
-        let error = Client::new(idle(), DEFAULT_RESPONSE_BYTES, invalid).unwrap_err();
-        assert_eq!(error.to_string(), "authentication required");
-    }
     let f = stream::fixture().await;
     let live = grpc::Running::start(f.server.clone()).await;
-    let client = connect(&live, "test-worker").await;
+    let client = connect(&live, "worker").await;
     assert!(!format!("{client:?}").contains("test-worker"));
     assert!(!format!("{:?}", client.stream()).contains("test-worker"));
     let header = stream::header(&f.a, "chart", b"abc");
@@ -50,18 +41,18 @@ async fn credentials_stay_at_the_transport_boundary_including_streams() {
         .unwrap()
         .into_inner();
     assert_eq!(descriptor.size_bytes, 3);
-    let conflicting = client
-        .stream()
-        .claim_task(support::request(
-            "next",
-            ClaimTaskRequest {
-                project_id: "survey".into(),
-                request_id: "bound".into(),
-            },
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(conflicting.code(), Code::InvalidArgument);
+    let mut conflict = support::request(
+        "next",
+        ClaimTaskRequest {
+            project_id: "survey".into(),
+            request_id: "bound".into(),
+        },
+    );
+    conflict
+        .metadata_mut()
+        .insert("authorization", "Bearer test-next".parse().unwrap());
+    let conflicting = client.stream().claim_task(conflict).await.unwrap_err();
+    assert_eq!(conflicting.code(), Code::Unauthenticated);
     live.close().await;
     f.thread.shutdown().await.unwrap();
 }
@@ -70,7 +61,7 @@ async fn credentials_stay_at_the_transport_boundary_including_streams() {
 async fn a_lost_response_after_commit_creates_one_task_and_reuses_the_receipt() {
     let (master, _, _, thread) = support::setup(|| Store::open(":memory:")).await;
     let live = grpc::Running::start(master).await;
-    let client = connect(&live, "test-owner").await;
+    let client = connect(&live, "owner").await;
     let add = AddTaskRequest {
         project_id: "survey".into(),
         request_id: "save".into(),
@@ -129,7 +120,7 @@ async fn a_lost_response_after_commit_creates_one_task_and_reuses_the_receipt() 
 
 #[tokio::test(start_paused = true)]
 async fn retry_uses_the_successful_send_time_and_stops_after_a_bounded_number_of_attempts() {
-    let client = Client::new(idle(), DEFAULT_RESPONSE_BYTES, "unused").unwrap();
+    let client = Client::new(idle(), DEFAULT_RESPONSE_BYTES);
     let start = Instant::now();
     let mut attempts = 0;
     let reply = client
@@ -185,7 +176,7 @@ async fn retry_uses_the_successful_send_time_and_stops_after_a_bounded_number_of
 
 #[tokio::test(start_paused = true)]
 async fn the_lease_deadline_caps_backoff_and_in_flight_time() {
-    let client = Client::new(idle(), DEFAULT_RESPONSE_BYTES, "unused").unwrap();
+    let client = Client::new(idle(), DEFAULT_RESPONSE_BYTES);
     for blocked in [false, true] {
         let end = Instant::now() + Duration::from_millis(100);
         let mut count = 0;

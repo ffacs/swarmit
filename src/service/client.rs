@@ -2,10 +2,9 @@
 use std::{future::Future, time::Duration};
 
 use tokio::time::{self, Instant};
-use tonic::{Code, Request, Response, Status, metadata::MetadataValue, transport::Channel};
+use tonic::{Code, Request, Response, Status, transport::Channel};
 
 use super::{GrpcClient, ResponseLimit, error::has_rejection, transport};
-use crate::access::{AccessError, Credential};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_MS: [u64; 2] = [250, 750];
@@ -41,17 +40,12 @@ pub fn retryable(status: &Status) -> bool {
 }
 
 impl Client {
-    /// The caller selects the trusted channel and how to protect it.
-    /// Bearer credentials are added only at the transport boundary.
-    pub fn new(channel: Channel, limit: ResponseLimit, token: &str) -> Result<Self, AccessError> {
-        Credential::from_token(token)?;
-        let mut authorization = MetadataValue::try_from(format!("Bearer {token}"))
-            .map_err(|_| AccessError::Unauthenticated)?;
-        authorization.set_sensitive(true);
-        Ok(Self {
-            stub: transport::with_headers(channel, limit, Some(authorization)),
+    /// Authentication belongs to the underlying SSH connection.
+    pub fn new(channel: Channel, limit: ResponseLimit) -> Self {
+        Self {
+            stub: transport::grpc_client_with_limit(channel, limit),
             limit,
-        })
+        }
     }
 
     /// A cheap authenticated handle for one stream. Stream retries must

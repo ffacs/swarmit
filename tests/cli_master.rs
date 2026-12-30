@@ -41,12 +41,6 @@ async fn real_processes_pass_files_between_tasks_while_the_timer_runs() {
     let library_timer = home.root().join("other-maintained");
     track_timer(&mut other, &library_timer);
     cfg["projects"].as_array_mut().unwrap().push(other);
-    let mut access: serde_json::Value = serde_json::from_slice(&support::config("admin")).unwrap();
-    access["principals"][0]["grants"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"project_id":"library","role":"admin"}));
-    fs::write(home.config().join("access.json"), access.to_string()).unwrap();
     let live = Running::start(&home, &cfg).await;
     assert_eq!(live.ready["projects"], 2);
     let first = json(
@@ -196,7 +190,7 @@ async fn crash_recovery_replays_the_committed_renewal_and_lease() {
             },
         )
     };
-    let mut rpc = live.rpc().await;
+    let mut rpc = swarmit::service::grpc_client(live.target("worker").connect().await.unwrap());
     let Poll::Assigned(first) = rpc
         .claim_task(claim())
         .await
@@ -229,7 +223,7 @@ async fn crash_recovery_replays_the_committed_renewal_and_lease() {
     assert!(expiry > first.expires_at);
     live.crash().await;
     let live = Running::start(&home, &cfg).await;
-    let mut rpc = live.rpc().await;
+    let mut rpc = swarmit::service::grpc_client(live.target("worker").connect().await.unwrap());
     let Poll::Assigned(resumed) = rpc
         .claim_task(claim())
         .await
@@ -286,7 +280,7 @@ async fn shutdown_does_not_wait_for_an_idle_upload_header() {
     let home = Home::new();
     let cfg = config(&home);
     let live = Running::start(&home, &cfg).await;
-    let mut rpc = live.rpc().await;
+    let mut rpc = swarmit::service::grpc_client(live.target("worker").connect().await.unwrap());
     let mut upload = tokio::spawn(async move {
         let body = tokio_stream::pending::<swarmit::rpc::UploadAttachmentRequest>();
         rpc.upload_attachment(support::request("worker", body))
@@ -313,10 +307,10 @@ async fn a_busy_listener_or_aliased_database_does_not_mutate_state() {
     let home = Home::new();
     let mut cfg = config(&home);
     let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    cfg["grpc"] = json!(busy.local_addr().unwrap());
+    cfg["ssh"] = json!(busy.local_addr().unwrap());
     failure(
         &mut home.command("master", &cfg),
-        "cannot bind gRPC listener",
+        "cannot bind SSH listener",
     )
     .await;
     assert!(!home.state().exists());

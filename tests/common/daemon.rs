@@ -15,7 +15,6 @@ use tokio::{
     sync::mpsc,
     time::{sleep, timeout},
 };
-use tonic::transport::{Certificate, Channel, ClientTlsConfig};
 
 pub fn process(source: &str) -> Value {
     json!({"program":"sh","args":["-c",source,"agent"]})
@@ -23,8 +22,8 @@ pub fn process(source: &str) -> Value {
 
 pub fn config(home: &Home) -> Value {
     let mut cfg = home.settings();
-    cfg["grpc"] = json!("127.0.0.1:0");
-    cfg["web"] = json!("127.0.0.1:0");
+    cfg["ssh"] = json!("127.0.0.1:0");
+    cfg["web"] = json!(true);
     cfg["projects"][0]["maintainer"] = process(r#"cat >/dev/null; echo '{"operations":[]}'"#);
     cfg
 }
@@ -32,7 +31,7 @@ pub fn config(home: &Home) -> Value {
 pub struct Running {
     pub ready: Value,
     pub endpoint: String,
-    test_ca: Option<Certificate>,
+
     child: Child,
     logs: mpsc::UnboundedReceiver<Value>,
 }
@@ -66,20 +65,11 @@ impl Running {
         })
         .await
         .expect("Master readiness");
-        let scheme = if ready["tls"] == true {
-            "https"
-        } else {
-            "http"
-        };
-        let endpoint = format!("{scheme}://{}", ready["grpc"].as_str().unwrap());
-        // The local TLS fixture uses a self-signed server certificate.
-        let test_ca = cfg["tls"]["cert_file"]
-            .as_str()
-            .map(|path| Certificate::from_pem(std::fs::read(home.config().join(path)).unwrap()));
+        let endpoint = format!("ssh://{}", ready["ssh"].as_str().unwrap());
         Self {
             ready,
             endpoint,
-            test_ca,
+
             child,
             logs,
         }
@@ -89,14 +79,17 @@ impl Running {
         cli::client(home.root(), &self.endpoint, who)
     }
 
+    pub fn target(&self, who: &str) -> swarmit::ssh::Target {
+        swarmit::ssh::Target::new(
+            self.ready["ssh"].as_str().unwrap().to_owned(),
+            support::key(who),
+            self.ready["host_key"].as_str().unwrap().to_owned(),
+        )
+        .unwrap()
+    }
+
     pub async fn rpc(&self) -> GrpcClient {
-        let mut endpoint = Channel::from_shared(self.endpoint.clone()).unwrap();
-        if let Some(ca) = &self.test_ca {
-            endpoint = endpoint
-                .tls_config(ClientTlsConfig::new().ca_certificate(ca.clone()))
-                .unwrap();
-        }
-        grpc_client(endpoint.connect().await.unwrap())
+        grpc_client(self.target("owner").connect().await.unwrap())
     }
 
     pub async fn status(&self) -> GetProjectStatusResponse {

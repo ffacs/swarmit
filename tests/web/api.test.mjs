@@ -17,7 +17,7 @@ const signedIn = (caller = "user", role = "admin") => Response.json({
 
 async function open(transport, options) {
   let first = true;
-  const api = new ProjectApi("survey", "test-token", {
+  const api = new ProjectApi("survey", {
     ...options,
     transport(...args) {
       if (!first) return transport(...args);
@@ -29,16 +29,13 @@ async function open(transport, options) {
   return api;
 }
 
-test("only the same-origin request header carries a token and the server supplies the identity", async () => {
-  assert.throws(() => new ProjectApi(" ", "test-token"), { code: "PROJECT_REQUIRED" });
-  for (const token of ["", "  ", "a b", "a\nb", "bad:token", "="]) {
-    assert.throws(() => new ProjectApi("survey", token), { code: "INVALID_TOKEN" });
-  }
+test("the same-origin request carries no credentials and the SSH server supplies the identity", async () => {
+  assert.throws(() => new ProjectApi(" "), { code: "PROJECT_REQUIRED" });
   const bodies = [];
-  const api = new ProjectApi("survey", "  test-token\n", {
+  const api = new ProjectApi("survey", {
     transport(url, init) {
       assert.equal(url, "/api");
-      assert.equal(init.headers.Authorization, "Bearer test-token");
+      assert.equal(init.headers.Authorization, undefined);
       assert.equal(init.headers["Content-Type"], "application/json");
       assert.equal(init.method, "POST");
       assert.equal(init.mode, "same-origin");
@@ -209,7 +206,7 @@ test("downloads use the authenticated POST and reject truncated files and nonbin
   const responses = [binary([1, 2, 3]), binary([1]), Response.json({ ok: true }), new Response(null, { status: 403 })];
   const api = await open((url, init) => {
     assert.equal(url, "/api");
-    assert.equal(init.headers.Authorization, "Bearer test-token");
+    assert.equal(init.headers.Authorization, undefined);
     assert.deepEqual(JSON.parse(init.body).operation, {
       method: "DownloadTaskAttachment", task_id: "a", attachment_id: "f",
     });

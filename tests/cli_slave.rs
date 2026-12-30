@@ -57,15 +57,15 @@ async fn bad_local_configuration_and_wrong_role_never_consume_an_attempt() {
         ),
         (
             json!({"worker":{"program":program},"token_file":""}),
-            "invalid token_file",
+            "token_file",
         ),
         (
             json!({"worker":{"program":program},"ca_cert":""}),
-            "invalid ca_cert",
+            "ca_cert",
         ),
         (
             json!({"worker":{"program":program},"master":"http://example.com:7331"}),
-            "use HTTPS for a remote Master",
+            "expected ssh://host",
         ),
         (
             json!({"worker":{"program":program},"response_bytes":1023}),

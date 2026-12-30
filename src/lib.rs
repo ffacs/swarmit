@@ -9,6 +9,7 @@ pub mod runtime;
 pub mod schedule;
 pub mod service;
 pub mod slave;
+pub mod ssh;
 pub mod store;
 pub mod web;
 pub mod writer;

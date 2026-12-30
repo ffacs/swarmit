@@ -1,3 +1,5 @@
+#[path = "common/service.rs"]
+mod support;
 use serde_json::{Value, json};
 use std::{sync::mpsc, time::Duration};
 use swarmit::{
@@ -7,7 +9,7 @@ use swarmit::{
 };
 
 fn credential(value: &str) -> Credential {
-    Credential::from_token(value).unwrap()
+    support::credential(value)
 }
 
 fn user(id: &str, token: &str, roles: &[(&str, &str)]) -> Value {
@@ -15,7 +17,7 @@ fn user(id: &str, token: &str, roles: &[(&str, &str)]) -> Value {
         .iter()
         .map(|(project, role)| json!({"project_id":project,"role":role}))
         .collect::<Vec<_>>();
-    json!({"id":id,"token_sha256":credential(token).sha256(),"grants":grants})
+    json!({"id":id,"key_sha256":credential(token).sha256(),"grants":grants})
 }
 
 fn list(users: &[Value]) -> Vec<u8> {
@@ -58,28 +60,29 @@ fn task() -> NewTask {
 }
 
 #[test]
-fn require_one_bearer_credential_and_keep_it_out_of_debug_output() {
-    let token = Credential::from_headers([b"bEaReR  ab-.~_+/X==".as_slice()]).unwrap();
-    assert_eq!(token, credential("ab-.~_+/X=="));
-    let debug = format!("{token:?}");
-    assert!(!debug.contains("ab-."));
-    assert!(!debug.contains(token.sha256()));
-    for headers in [
-        vec![],
-        vec![b"Basic body".as_slice()],
-        vec![b"Bearer "],
-        vec![b"Bearer ="],
-        vec![b"Bearer ok\n"],
-        vec![b"Bearer ok", b"Bearer ok"],
-        vec![b"Bearer a, Bearer b"],
-        vec![b"Bearer a=a"],
-        vec![b"Bearer \xff"],
+fn authorized_keys_are_unique_ed25519_keys_and_never_trust_the_comment() {
+    let key = support::key("admin");
+    let line = key.public_key().to_openssh().unwrap();
+    let auth = Authority::from_keys(
+        ["p".into()],
+        format!("# comment\n\n{line} label\n").as_bytes(),
+    )
+    .unwrap();
+    let credential = Credential::from_key(key.public_key());
+    assert!(!format!("{credential:?}").contains(credential.sha256()));
+    for bad in [
+        "not-a-key",
+        "Bearer test",
+        "ssh-ed25519 AAAA",
+        "ssh-rsa AAAA",
+        "no-pty ssh-ed25519 A",
+        &format!("{line} A\n{line} B"),
     ] {
-        assert!(matches!(
-            Credential::from_headers(headers),
-            Err(AccessError::Unauthenticated)
-        ));
+        assert!(auth.replace_keys(bad.as_bytes()).is_err(), "{bad}");
     }
+    assert!(auth.replace_keys(&[0xff]).is_err());
+    auth.replace_keys(format!("{line} changed comment").as_bytes())
+        .unwrap();
 }
 
 #[tokio::test]
@@ -145,13 +148,13 @@ async fn invalid_replacements_are_atomic_and_a_valid_empty_list_revokes_every_bi
         )]),
         list(&[user("a", "token", &[("survey", "owner")])]),
         list(&[user("", "token", &[])]),
-        list(&[json!({"id":"a","token_sha256":"not-a-digest","grants":[]})]),
+        list(&[json!({"id":"a","key_sha256":"not-a-digest","grants":[]})]),
         list(&[json!({"id":"a","token":"opaque-owner","grants":[]})]),
         br#"[[]]"#.to_vec(),
         br#"{"principals":[],"principals":[]}"#.to_vec(),
         list(&[json!(["a", credential("token").sha256(), []])]),
         list(&[
-            json!({"id":"a","token_sha256":credential("token").sha256(),"grants":[["survey","admin"]]}),
+            json!({"id":"a","key_sha256":credential("token").sha256(),"grants":[["survey","admin"]]}),
         ]),
     ] {
         let failure = authority.replace(&bytes).unwrap_err();

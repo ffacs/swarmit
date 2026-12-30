@@ -342,6 +342,7 @@ async fn lost_replies(fault: Fault) {
     }
     let live = grpc::Running::launch(|listener, stop| {
         tonic::transport::Server::builder()
+            .layer(axum::Extension(crate::support::credential("worker")))
             .add_service(proxy.clone())
             .serve_with_incoming_shutdown(
                 tonic::transport::server::TcpIncoming::from(listener),

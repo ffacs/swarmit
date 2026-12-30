@@ -105,7 +105,7 @@ impl Master {
     where
         S: Stream<Item = Frame> + Send + Unpin,
     {
-        let credential = credential(request.metadata())?;
+        let credential = credential(&request)?;
         let mut stream = request.into_inner();
         let first = time::timeout(IDLE, stream.next())
             .await

@@ -9,6 +9,34 @@ use swarmit::{
 };
 use tonic::Request;
 
+pub fn key(id: &str) -> russh::keys::PrivateKey {
+    use sha2::{Digest, Sha256};
+    russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&Sha256::digest(id).into()).into()
+}
+pub fn credential(id: &str) -> Credential {
+    Credential::from_key(key(id).public_key())
+}
+pub fn keys(users: &[&str]) -> String {
+    users
+        .iter()
+        .map(|id| format!("{} {id}\n", key(id).public_key().to_openssh().unwrap()))
+        .collect()
+}
+pub fn identity(dir: &std::path::Path, id: &str) -> std::path::PathBuf {
+    let path = dir.join(format!("id-{id}"));
+    key(id)
+        .write_openssh_file(&path, russh::keys::ssh_key::LineEnding::LF)
+        .unwrap();
+    path
+}
+pub fn host_pin(dir: &std::path::Path) -> String {
+    let path = dir.join("conf/data/host_ed25519.pub");
+    if path.exists() {
+        swarmit::ssh::fingerprint(&russh::keys::PublicKey::read_openssh_file(&path).unwrap())
+    } else {
+        credential("host").sha256().to_owned()
+    }
+}
 pub fn config(owner_role: &str) -> Vec<u8> {
     let users = [
         ("owner", owner_role),
@@ -20,7 +48,7 @@ pub fn config(owner_role: &str) -> Vec<u8> {
     .into_iter()
     .map(|(id, role)| {
         json!({
-            "id":id, "token_sha256":Credential::from_token(&format!("test-{id}")).unwrap().sha256(),
+            "id":id, "key_sha256":credential(id).sha256(),
             "grants":[{"project_id":"survey","role":role}]
         })
     })
@@ -39,10 +67,10 @@ pub async fn setup(
 
 pub fn request<T>(caller: &str, message: T) -> Request<T> {
     let mut req = Request::new(message);
-    req.metadata_mut().insert(
-        "authorization",
-        format!("Bearer test-{caller}").parse().unwrap(),
-    );
+    // The test-only Tonic codec interceptor supplies this identity on raw loopback calls.
+    req.extensions_mut().insert(credential(caller));
+    req.metadata_mut()
+        .insert("test-identity", caller.parse().unwrap());
     req
 }
 

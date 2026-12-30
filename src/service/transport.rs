@@ -1,14 +1,11 @@
 //! The generated service delegates to the same authenticated operations
 //! used in-process. No request identity is derived from a network address.
-use tokio::net::TcpListener;
-use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tonic::{
     Streaming,
     codegen::BoxStream,
-    metadata::{Ascii, MetadataValue},
     service::{Interceptor, interceptor::InterceptedService},
-    transport::{Channel, Server, server::TcpIncoming},
+    transport::Channel,
 };
 
 use super::*;
@@ -40,7 +37,6 @@ impl ResponseLimit {
 #[derive(Clone)]
 pub struct Headers {
     limit: ResponseLimit,
-    authorization: Option<MetadataValue<Ascii>>,
 }
 
 impl std::fmt::Debug for Headers {
@@ -55,17 +51,25 @@ impl Interceptor for Headers {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
         let meta = request.metadata_mut();
         meta.insert(RESPONSE_LIMIT, self.limit.get().into());
-        if let Some(value) = &self.authorization {
-            if meta.contains_key("authorization") {
-                return Err(Status::invalid_argument("conflicting client credentials"));
-            }
-            meta.insert("authorization", value.clone());
-        }
         Ok(request)
     }
 }
 
-pub type GrpcClient = MasterServiceClient<InterceptedService<Channel, Headers>>;
+type Transport = tower::util::MapErr<Channel, fn(tonic::transport::Error) -> Status>;
+pub type GrpcClient = MasterServiceClient<InterceptedService<Transport, Headers>>;
+
+// Tonic maps all connector failures to Unavailable. Preserve a definitive
+// SSH refusal so an active Slave stops its Worker instead of retrying it.
+fn transport_error(error: tonic::transport::Error) -> Status {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(err) = cause {
+        if let Some(denied) = err.downcast_ref::<crate::ssh::Rejected>() {
+            return Status::unauthenticated(denied.to_string());
+        }
+        cause = err.source();
+    }
+    Status::from_error(Box::new(error))
+}
 
 pub fn grpc_client(channel: Channel) -> GrpcClient {
     grpc_client_with_limit(channel, DEFAULT_RESPONSE_BYTES)
@@ -74,23 +78,10 @@ pub fn grpc_client(channel: Channel) -> GrpcClient {
 /// To claim work, the peer must accommodate the configured Master limit.
 /// Use at least 1 KiB even when testing with smaller servers.
 pub fn grpc_client_with_limit(channel: Channel, limit: ResponseLimit) -> GrpcClient {
-    with_headers(channel, limit, None)
-}
-
-pub(super) fn with_headers(
-    channel: Channel,
-    limit: ResponseLimit,
-    authorization: Option<MetadataValue<Ascii>>,
-) -> GrpcClient {
-    MasterServiceClient::with_interceptor(
-        channel,
-        Headers {
-            limit,
-            authorization,
-        },
-    )
-    .max_encoding_message_size(MAX_REQUEST_BYTES)
-    .max_decoding_message_size(limit.get() as usize)
+    let transport: Transport = tower::ServiceExt::map_err(channel, transport_error as fn(_) -> _);
+    MasterServiceClient::with_interceptor(transport, Headers { limit })
+        .max_encoding_message_size(MAX_REQUEST_BYTES)
+        .max_decoding_message_size(limit.get() as usize)
 }
 
 pub(super) fn receive_limit(headers: &MetadataMap) -> Result<usize, Status> {
@@ -136,42 +127,13 @@ impl Master {
             .max_encoding_message_size(limit)
     }
 
-    /// Serve a pre-bound listener. The process owns the bind policy and
-    /// shuts the writer down only after all frontends have stopped.
-    pub async fn serve_grpc(
-        self,
-        listener: TcpListener,
-        stop: CancellationToken,
-    ) -> Result<(), tonic::transport::Error> {
-        self.serve_grpc_with(Server::builder(), listener, stop)
-            .await
+    pub fn with_shutdown(mut self, stop: CancellationToken) -> Self {
+        self.shutdown = stop;
+        self
     }
 
-    /// Accept an initialized Tonic server, including its TLS identity.
-    pub async fn serve_grpc_with(
-        mut self,
-        server: Server,
-        listener: TcpListener,
-        stop: CancellationToken,
-    ) -> Result<(), tonic::transport::Error> {
-        self.shutdown = stop.clone();
-        let incoming =
-            TcpIncoming::from(listener)
-                .with_nodelay(Some(true))
-                .then(|accepted| async move {
-                    if let Err(error) = &accepted {
-                        tracing::warn!(%error, "could not accept gRPC connection");
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                    accepted
-                });
-        server
-            // Detect disconnected Slaves even on a quiet project.
-            .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
-            .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
-            .add_service(self.grpc_service())
-            .serve_with_incoming_shutdown(incoming, stop.cancelled_owned())
-            .await
+    pub fn authority(&self) -> crate::access::Authority {
+        self.gateway.authority.clone()
     }
 }
 

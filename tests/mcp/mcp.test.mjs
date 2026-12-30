@@ -156,7 +156,7 @@ function startMcpProcess({ args = [], env = {} }) {
 test("parseCliArgs parses flags and env defaults and rejects invalid options", () => {
   const fromEnv = parseCliArgs([], {
     SWARMIT_BIN: "/opt/swarmit",
-    SWARMIT_MASTER: "https://master.example:7331",
+    SWARMIT_MASTER: "ssh://master.example:7331",
     SWARMIT_PROJECT: "alpha",
     SWARMIT_TOKEN_FILE: "/etc/swarmit/admin.token",
     SWARMIT_CA_CERT: "/etc/swarmit/ca.pem",
@@ -165,10 +165,10 @@ test("parseCliArgs parses flags and env defaults and rejects invalid options", (
     SWARMIT_MCP_TIMEOUT_MS: "15000",
   });
   assert.equal(fromEnv.swarmitBin, "/opt/swarmit");
-  assert.equal(fromEnv.master, "https://master.example:7331");
+  assert.equal(fromEnv.master, "ssh://master.example:7331");
   assert.equal(fromEnv.project, "alpha");
-  assert.equal(fromEnv.tokenFile, "/etc/swarmit/admin.token");
-  assert.equal(fromEnv.caCert, "/etc/swarmit/ca.pem");
+  assert.equal(fromEnv.tokenFile, undefined);
+  assert.equal(fromEnv.caCert, undefined);
   assert.equal(fromEnv.responseBytes, 4096);
   assert.equal(fromEnv.downloadRoot, "/tmp/dl");
   assert.equal(fromEnv.timeoutMs, 15000);
@@ -223,6 +223,13 @@ test("resolveDownloadDir confines targets and blocks traversal and symlink escap
   }
 });
 
+test("the CLI supplies the saved SSH identity and project by default", () => {
+  assert.deepEqual(buildCliInvocation("swarmit_status", {}, {}).argv, ["status", "--json"]);
+  for (const input of ["identity", "host_key", "master", "token_file"]) {
+    assert.throws(() => buildCliInvocation("swarmit_status", { [input]: "override" }, {}), /Unexpected argument/);
+  }
+});
+
 test("listTools and buildCliInvocation enforce read-only mode and strict inputs", () => {
   const all = listTools({ readOnly: false });
   const ro = listTools({ readOnly: true });
@@ -247,9 +254,9 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
     ],
   );
 
+  assert.throws(() => parseCliArgs(["--token-file", "secret"]), /Unknown option/);
   const cfg = {
     project: "demo",
-    tokenFile: "/tmp/token",
     readOnly: true,
   };
   assert.throws(
@@ -276,19 +283,15 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     const fakeBin = createFakeSwarmit(tmp);
     const dlRoot = path.join(tmp, "downloads");
     mkdirSync(dlRoot);
-    const tokenFile = path.join(tmp, "admin.swarmit-token");
-    writeFileSync(tokenFile, "fake-token\n", "utf8");
 
     const client = startMcpProcess({
       args: [
         "--swarmit-bin",
         fakeBin,
         "--master",
-        "http://127.0.0.1:7331",
+        "ssh://127.0.0.1:7331",
         "--project",
         "survey",
-        "--token-file",
-        tokenFile,
         "--download-root",
         dlRoot,
       ],
@@ -330,11 +333,9 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
       "status",
       "--project",
       "survey",
-      "--token-file",
-      tokenFile,
       "--json",
       "--master",
-      "http://127.0.0.1:7331",
+      "ssh://127.0.0.1:7331",
       "--request-id",
       "req-status",
     ]);
@@ -649,9 +650,9 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
   }
 });
 
-test("MCP server reports missing startup config as isError and honors --read-only over stdio", async () => {
+test("MCP server reports missing CLI as isError and honors --read-only over stdio", async () => {
   const client = startMcpProcess({
-    args: ["--read-only"],
+    args: ["--read-only", "--swarmit-bin", "/missing/swarmit"],
     env: {},
   });
 
@@ -670,7 +671,7 @@ test("MCP server reports missing startup config as isError and honors --read-onl
     arguments: {},
   });
   assert.equal(missingCfg.result.isError, true);
-  assert.match(missingCfg.result.content[0].text, /SWARMIT_PROJECT/);
+  assert.match(missingCfg.result.content[0].text, /Failed to start .*swarmit/);
 
   const { exitCode } = await client.close();
   assert.equal(exitCode, 0);
@@ -680,8 +681,6 @@ test("MCP server supports prompts, 2025-06-18 structuredContent, and --projects 
   const tmp = mkdtempSync(path.join(os.tmpdir(), "swarmit-mcp-p2-"));
   try {
     const fakeBin = createFakeSwarmit(tmp);
-    const tokenFile = path.join(tmp, "admin.swarmit-token");
-    writeFileSync(tokenFile, "fake-token\n", "utf8");
 
     const client = startMcpProcess({
       args: [
@@ -691,8 +690,6 @@ test("MCP server supports prompts, 2025-06-18 structuredContent, and --projects 
         "alpha",
         "--projects",
         "alpha,beta",
-        "--token-file",
-        tokenFile,
       ],
     });
 

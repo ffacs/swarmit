@@ -146,9 +146,7 @@ mod tests {
         let client = service::Client::new(
             tonic::transport::Channel::from_static("http://127.0.0.1:1").connect_lazy(),
             service::DEFAULT_RESPONSE_BYTES,
-            "unused",
-        )
-        .unwrap();
+        );
         let client = &client;
         let start = Instant::now();
         let end = start + Duration::from_millis(850);

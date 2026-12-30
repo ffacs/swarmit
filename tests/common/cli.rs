@@ -14,11 +14,10 @@ pub fn app(dir: &Path) -> Command {
 pub fn client(dir: &Path, endpoint: &str, caller: &str) -> Command {
     let home = dir.join(format!("home-{caller}"));
     let root = home.join(".swarmit");
-    fs::create_dir_all(root.join("credentials")).unwrap();
-    let token = "credentials/00000000-0000-0000-0000-000000000001.swarmit-token";
-    fs::write(root.join(token), format!("test-{caller}\n")).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    let identity = crate::support::identity(&root, caller);
     let config = serde_json::json!({
-        "master": endpoint, "project": "survey", "token_file": token
+        "master":endpoint,"project":"survey","identity":identity,"host_key":crate::support::host_pin(dir)
     });
     fs::write(root.join("config.json"), config.to_string()).unwrap();
     let mut cmd = app(dir);
@@ -34,12 +33,16 @@ pub fn slave_command(
 ) -> Command {
     let base = dir.join("config");
     fs::create_dir_all(&base).unwrap();
-    let token = format!("{caller}.swarmit-token");
-    fs::write(base.join(&token), format!("test-{caller}\n")).unwrap();
+    let identity = crate::support::identity(&base, caller);
     if let Some(fields) = config.as_object_mut() {
         fields.entry("master").or_insert_with(|| endpoint.into());
         fields.entry("project").or_insert_with(|| "survey".into());
-        fields.entry("token_file").or_insert_with(|| token.into());
+        fields
+            .entry("identity")
+            .or_insert_with(|| serde_json::json!(identity));
+        fields
+            .entry("host_key")
+            .or_insert_with(|| crate::support::host_pin(dir).into());
     }
     fs::write(base.join("slave.json"), config.to_string()).unwrap();
     let mut cmd = app(dir);

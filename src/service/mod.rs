@@ -42,13 +42,15 @@ pub struct Master {
     shutdown: CancellationToken,
 }
 
-fn credential(metadata: &MetadataMap) -> Result<Credential, AccessError> {
-    Credential::from_headers(
-        metadata
-            .get_all("authorization")
-            .iter()
-            .map(|header| header.as_bytes()),
-    )
+fn credential<T>(request: &Request<T>) -> Result<Credential, AccessError> {
+    if request.metadata().contains_key("authorization") {
+        return Err(AccessError::Unauthenticated);
+    }
+    request
+        .extensions()
+        .get::<Credential>()
+        .cloned()
+        .ok_or(AccessError::Unauthenticated)
 }
 
 // Fingerprint a complete Protobuf request that cannot be represented by
@@ -84,7 +86,7 @@ impl Master {
         required: Role,
         identity: fn(&T) -> (&str, &str),
     ) -> Result<(Authorized, T), AccessError> {
-        let key = credential(request.metadata())?;
+        let key = credential(&request)?;
         let (project, id) = identity(request.get_ref());
         let binding = self.gateway.authorize(&key, project, id, required)?;
         Ok((binding, request.into_inner()))

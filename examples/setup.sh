@@ -8,19 +8,16 @@ test -x "$bin" && test -x ./target/debug/examples/survey || {
   echo 'Run cargo build --locked --bin swarmit --example survey first.' >&2
   exit 1
 }
+command -v ssh-keygen >/dev/null
 mkdir -p .swarmit
-# An existing example may contain credentials and persistent Master state.
+# Never overwrite an existing enrollment or persistent Master state.
 mkdir "$home"
-admin=$("$bin" token create --out "$home/admin.swarmit-token")
-member=$("$bin" token create --out "$home/member.swarmit-token")
-slave=$("$bin" token create --out "$home/slave.swarmit-token")
-cat > "$home/access.json" <<EOF
-{
-  "principals": [
-    {"id":"owner","token_sha256":"$admin","grants":[{"project_id":"survey","role":"admin"}]},
-    {"id":"viewer","token_sha256":"$member","grants":[{"project_id":"survey","role":"member"}]},
-    {"id":"local-slave","token_sha256":"$slave","grants":[{"project_id":"survey","role":"slave"}]}
-  ]
-}
-EOF
+mkdir "$home/state"
+for key in state/host_ed25519 cli_ed25519 slave_ed25519; do
+  ssh-keygen -q -t ed25519 -N '' -C "survey-${key##*/}" -f "$home/$key"
+done
+cat "$home/cli_ed25519.pub" "$home/slave_ed25519.pub" > "$home/authorized_keys"
+pin=$(ssh-keygen -lf "$home/state/host_ed25519.pub" -E sha256 | awk '{print $2}')
+test -n "$pin"
+sed -e "s|MASTER_FINGERPRINT|$pin|" -e 's|"../target/|"../../target/|' examples/slave.json > "$home/slave.json"
 "$bin" check --config examples/master.json

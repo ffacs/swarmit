@@ -9,16 +9,14 @@ import { createMcpServer } from "./lib/server.mjs";
 const USAGE = `Usage: swarmit-mcp.mjs [options]
 
 Starts a stdio Model Context Protocol (MCP) server for one Swarmit project.
-Connection settings and token file paths are bound at startup via flags or
-environment variables and are never accepted from tool arguments.
+Uses the saved swarmit SSH login. Connection overrides are bound at startup
+and are never accepted from tool arguments.
 
 Options:
   --swarmit-bin <path>     Path to swarmit CLI (env: SWARMIT_BIN, default: swarmit)
-  --master <url>           Master gRPC URL (env: SWARMIT_MASTER)
+  --master <url>           Master SSH URL (env: SWARMIT_MASTER)
   --project <id>           Default project identifier (env: SWARMIT_PROJECT)
   --projects <id,id,...>   Allowlist of projects selectable via tool arguments (env: SWARMIT_PROJECTS)
-  --token-file <path>      Bearer token file path (env: SWARMIT_TOKEN_FILE)
-  --ca-cert <path>         PEM CA certificate for HTTPS Master (env: SWARMIT_CA_CERT)
   --response-bytes <n>     Max gRPC response bytes >= 1024 (env: SWARMIT_RESPONSE_BYTES)
   --download-root <dir>    Restrict swarmit_task_download targets to this directory
                            (env: SWARMIT_DOWNLOAD_ROOT)
@@ -55,8 +53,6 @@ export function parseCliArgs(argv, env = process.env) {
     master: env.SWARMIT_MASTER || undefined,
     project: env.SWARMIT_PROJECT || undefined,
     allowedProjects: env.SWARMIT_PROJECTS ? parseProjectList(env.SWARMIT_PROJECTS) : undefined,
-    tokenFile: env.SWARMIT_TOKEN_FILE || undefined,
-    caCert: env.SWARMIT_CA_CERT || undefined,
     responseBytes: env.SWARMIT_RESPONSE_BYTES
       ? parsePositiveInt(env.SWARMIT_RESPONSE_BYTES, "SWARMIT_RESPONSE_BYTES", 1024)
       : undefined,
@@ -101,14 +97,6 @@ export function parseCliArgs(argv, env = process.env) {
         i += 1;
         break;
       }
-      case "--token-file":
-        options.tokenFile = requireValue(arg, i);
-        i += 1;
-        break;
-      case "--ca-cert":
-        options.caCert = requireValue(arg, i);
-        i += 1;
-        break;
       case "--response-bytes":
         options.responseBytes = parsePositiveInt(requireValue(arg, i), "--response-bytes", 1024);
         i += 1;

@@ -1,78 +1,17 @@
-//! Shared CLI transport. The operator chooses the Master; only the
-//! transport adds a credential and the peer decides the caller's role.
+//! The SSH transport authenticates the selected Master and CLI key.
 use std::{
     borrow::Cow,
     error::Error,
-    fs,
     io::{self, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Args;
-use swarmit::service::{self, Client, DEFAULT_RESPONSE_BYTES, GrpcClient, ResponseLimit};
-use tonic::{
-    Request, Response, Status,
-    transport::{Certificate, ClientTlsConfig, Endpoint, Uri},
-};
+use swarmit::service::{self, Client, GrpcClient};
+use tonic::{Request, Response, Status, transport::Uri};
 
 use super::login;
-
-#[derive(Args)]
-pub(super) struct Server {
-    /// Master gRPC URL (default http://127.0.0.1:7331). HTTP is loopback-only.
-    #[arg(long)]
-    pub master: Option<String>,
-    /// PEM trust anchor for a private HTTPS Master, in place of public roots.
-    #[arg(long)]
-    pub ca_cert: Option<PathBuf>,
-    /// Maximum response bytes.
-    #[arg(
-        long,
-        default_value_t = DEFAULT_RESPONSE_BYTES.get(),
-        value_parser = clap::value_parser!(u32).range(1024..)
-    )]
-    pub response_bytes: u32,
-}
-
-impl Server {
-    pub fn master(&self) -> &str {
-        self.master.as_deref().unwrap_or("http://127.0.0.1:7331")
-    }
-
-    pub fn client(&self, token: &str) -> Result<Client> {
-        let uri = address(self.master())?;
-        // An idle Slave may have only a pending WaitForTask stream. Detect
-        // broken connections without issuing application-level requests.
-        let mut endpoint = Endpoint::from(uri.clone())
-            .connect_timeout(Duration::from_secs(10))
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .keep_alive_timeout(Duration::from_secs(10));
-        if uri.scheme_str() == Some("https") {
-            let tls = ClientTlsConfig::new();
-            let tls = match &self.ca_cert {
-                Some(path) => tls.ca_certificate(Certificate::from_pem(
-                    fs::read(path).context("cannot read CA certificate")?,
-                )),
-                None => tls.with_webpki_roots(),
-            };
-            endpoint = endpoint
-                .tls_config(tls)
-                .context("invalid TLS configuration")?;
-        } else {
-            ensure!(
-                self.ca_cert.is_none(),
-                "a CA certificate requires an HTTPS Master"
-            );
-        }
-        let limit = ResponseLimit::new(self.response_bytes)
-            .context("response_bytes must be at least 1024")?;
-        Client::new(endpoint.connect_lazy(), limit, token)
-            .map_err(|_| anyhow!("expected one valid bearer token in the file"))
-    }
-}
 
 pub(super) fn address(value: &str) -> Result<Uri> {
     let uri: Uri = value.parse().context("invalid Master URL")?;
@@ -99,23 +38,29 @@ pub(super) fn address(value: &str) -> Result<Uri> {
             "invalid Master port"
         );
     }
-    match uri.scheme_str() {
-        Some("https") => Ok(uri),
-        Some("http") => {
-            // Don't rely on DNS to keep a plaintext credential local.
-            let ip = if host.eq_ignore_ascii_case("localhost") {
-                IpAddr::V4(Ipv4Addr::LOCALHOST)
-            } else if let Some(v6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                IpAddr::V6(v6.parse().context("invalid Master IPv6 address")?)
-            } else {
-                IpAddr::V4(host.parse().context("use HTTPS for a remote Master")?)
-            };
-            ensure!(ip.is_loopback(), "use HTTPS for a remote Master");
-            let address = SocketAddr::new(ip, uri.port_u16().unwrap_or(80));
-            Ok(format!("http://{address}").parse()?)
-        }
-        _ => bail!("use HTTPS for a remote Master or HTTP on loopback"),
-    }
+    ensure!(
+        uri.scheme_str() == Some("ssh"),
+        "expected ssh://host[:port]"
+    );
+    ensure!(
+        !host.contains('[')
+            || (host.starts_with('[')
+                && host.ends_with(']')
+                && host[1..host.len() - 1]
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_ok()),
+        "invalid Master IPv6 address"
+    );
+    Ok(uri)
+}
+
+pub(super) fn socket(value: &str) -> Result<String> {
+    let uri = address(value)?;
+    Ok(format!(
+        "{}:{}",
+        uri.host().unwrap().to_ascii_lowercase(),
+        uri.port_u16().unwrap_or(7331)
+    ))
 }
 
 #[derive(Args)]
@@ -372,7 +317,7 @@ pub(super) fn diagnostic(status: Status) -> anyhow::Error {
     let transport_retryable = service::retryable(&status);
     let mut display = format!("{code}  {}", text(status.message()));
     // Tonic often reports only "transport error" in the message. Keep
-    // the underlying TLS or I/O diagnostic, without dumping metadata.
+    // the underlying SSH or I/O diagnostic, without dumping metadata.
     let mut cause = status.source();
     while let Some(error) = cause {
         let message = error.to_string();
@@ -430,19 +375,41 @@ mod tests {
     }
 
     #[test]
+    fn master_comparison_ignores_hostname_case_and_default_port() {
+        for (a, b) in [
+            ("ssh://LOCALHOST", "ssh://localhost:7331"),
+            ("ssh://[2001:DB8::1]:42", "ssh://[2001:db8::1]:42"),
+        ] {
+            assert_eq!(socket(a).unwrap(), socket(b).unwrap());
+        }
+        assert_ne!(
+            socket("ssh://host").unwrap(),
+            socket("ssh://host:22").unwrap()
+        );
+    }
+
+    #[test]
     fn credentials_need_a_trusted_transport_and_a_bare_origin() {
         for url in [
-            "http://127.0.0.1:7331",
-            "http://[::1]:8080/",
-            "https://example.org",
+            "ssh://127.0.0.1:7331",
+            "ssh://[::1]:8080/",
+            "ssh://example.org",
         ] {
             address(url).unwrap();
         }
         assert_eq!(
-            address("http://localhost:8080").unwrap().host(),
-            Some("127.0.0.1")
+            super::socket("ssh://localhost:8080").unwrap(),
+            "localhost:8080"
         );
         for url in [
+            "https://example.org",
+            "ssh://user@example.org",
+            "ssh://host/path",
+            "ssh://host:0",
+            "ssh://host:99999",
+            "ssh://[::1]bad:7331",
+            "ssh://host#x",
+            "ssh://host?x=1",
             "http://example.org",
             "http://127.0.0.1.example.org",
             "http://192.0.2.1",

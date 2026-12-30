@@ -1,7 +1,7 @@
 {
-  "master": "http://127.0.0.1:7331",
+  "master": "ssh://127.0.0.1:7331",
   "project": "demo",
-  "token_file": "../../.swarmit/codex/slave.swarmit-token",
+  "host_key": "MASTER_FINGERPRINT",
   "worker": {
     "program": "../swarmit-agent.mjs",
     "args": ["--backend", "codex"],
