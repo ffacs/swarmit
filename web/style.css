@@ -52,7 +52,16 @@ code { font: 13px/1.6 ui-monospace, "SFMono-Regular", Consolas, monospace; }
   font-weight: 700;
   letter-spacing: -.04em;
 }
-.brand svg { width: 29px; height: 29px; color: var(--teal); }
+.brand svg {
+  width: 29px;
+  height: 29px;
+  --mark-base: #292524;
+  --mark-primary: #ea580c;
+  --mark-accent: #f59e0b;
+  --mark-root: #292524;
+  --mark-mid: #f59e0b;
+  --mark-halo: #ffffff;
+}
 .primary {
   background: var(--teal);
   color: white;
@@ -90,7 +99,15 @@ code { font: 13px/1.6 ui-monospace, "SFMono-Regular", Consolas, monospace; }
   justify-content: space-between;
   gap: 42px;
 }
-.cover .brand svg, .graph { color: #6ce4c4; }
+.cover .brand svg {
+  --mark-base: #a8a29e;
+  --mark-primary: #fb923c;
+  --mark-accent: #fbbf24;
+  --mark-root: #e7e5e4;
+  --mark-mid: #fde68a;
+  --mark-halo: #10323c;
+}
+.graph { color: #6ce4c4; }
 .graph { width: 100%; }
 .cover h1 { font-size: 30px; }
 .cover p { color: #c3dedb; margin-top: 6px; }

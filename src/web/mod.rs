@@ -61,6 +61,10 @@ pub fn router_with_shutdown(
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
         include_str!("../../web/style.css"),
     );
+    let favicon = (
+        [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+        include_str!("../../web/favicon.svg"),
+    );
     let script = |body: &'static str| {
         get((
             [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
@@ -70,6 +74,7 @@ pub fn router_with_shutdown(
     Router::new()
         .route("/", get(page))
         .route("/style.css", get(style))
+        .route("/favicon.svg", get(favicon))
         .route("/app.mjs", script(include_str!("../../web/app.mjs")))
         .route("/graph.mjs", script(include_str!("../../web/graph.mjs")))
         .route(

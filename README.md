@@ -1,4 +1,10 @@
-# Swarmit
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/wordmark.svg">
+    <img alt="Swarmit" src="assets/wordmark.svg" height="44">
+  </picture>
+</h1>
 
 Swarmit is a general-purpose framework for coordinating multiple AI agents. You agree on the goal with your own agent, which adds tasks and dependencies to Swarmit. Workers tackle independent tasks in parallel and pass their results to one another.
 

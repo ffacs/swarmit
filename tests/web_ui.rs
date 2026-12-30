@@ -30,6 +30,11 @@ async fn the_workspace_serves_only_its_embedded_files_alongside_the_api() {
             "text/css; charset=utf-8",
             include_str!("../web/style.css"),
         ),
+        (
+            "/favicon.svg",
+            "image/svg+xml; charset=utf-8",
+            include_str!("../web/favicon.svg"),
+        ),
         ("/app.mjs", js, include_str!("../web/app.mjs")),
         ("/graph.mjs", js, include_str!("../web/graph.mjs")),
         ("/project.mjs", js, include_str!("../web/project.mjs")),
