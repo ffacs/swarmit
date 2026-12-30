@@ -41,10 +41,7 @@ impl Store {
         )?;
         let failure =
             failures::last_failure(&db, call.project, root)?.ok_or(Rejection::StaleFailure)?;
-        let tasks = add_order
-            .iter()
-            .map(|id| TaskDetails::load(&db, call.project, id))
-            .collect::<Result<_>>()?;
+        let tasks = active_details(&db, call.project, graph, &add_order)?;
         db.commit()?;
         Ok(TaskExport {
             project_id: call.project.to_owned(),
@@ -56,6 +53,41 @@ impl Store {
             add_order,
         })
     }
+}
+
+// The schedule already contains all live direct edges, including parents
+// outside this export. Drive indexed task lookups with one array parameter
+// and restore the topological order without sorting payloads in SQLite.
+fn active_details(
+    db: &Connection,
+    project: &str,
+    graph: &Schedule,
+    order: &[String],
+) -> Result<Vec<TaskDetails>> {
+    let mut query = db.prepare_cached(
+        "SELECT ids.key,t.node_version,t.payload,t.scope
+         FROM json_each(?2) ids CROSS JOIN tasks t
+         WHERE t.project_id=?1 AND t.task_id=ids.value",
+    )?;
+    let mut rows = query.query(params![project, serde_json::to_string(order)?])?;
+    let mut tasks: Vec<_> = (0..order.len()).map(|_| None).collect();
+    while let Some(row) = rows.next()? {
+        let index: usize = row.get(0)?;
+        let id = &order[index];
+        let node = graph.node(id).ok_or(Rejection::MissingTask)?;
+        tasks[index] = Some(TaskDetails {
+            task_id: id.clone(),
+            node_version: row.get(1)?,
+            status: node.status,
+            depends_on: node.dependencies.iter().cloned().collect(),
+            payload: row.get(2)?,
+            scope: serde_json::from_slice(&row.get::<_, Vec<u8>>(3)?)?,
+        });
+    }
+    tasks
+        .into_iter()
+        .map(|task| task.ok_or(Rejection::MissingTask.into()))
+        .collect()
 }
 
 // Count only edges inside the affected subgraph. A join must wait for all
