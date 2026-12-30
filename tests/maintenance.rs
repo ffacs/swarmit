@@ -451,6 +451,12 @@ fn reviews_reuse_an_unchanged_snapshot_but_see_claims_expiry_and_graph_edits() {
     assert_eq!(running.input().executions.len(), 1);
     s.renew_lease(slave("one", "renew"), &assignment.binding)
         .unwrap();
+    assert!(matches!(
+        s.claim_task(slave("waiting", "poll")).unwrap(),
+        Claim::Wait { .. }
+    ));
+    assert_eq!(claim(&mut s, "one", "resume").binding, assignment.binding);
+    assert!(s.list_failed_tasks(admin("failures")).unwrap().is_empty());
     apply(&mut s, &running, vec![]);
     let renewed = review(&mut s);
     assert!(std::ptr::eq(running.input(), renewed.input()));
@@ -467,4 +473,24 @@ fn reviews_reuse_an_unchanged_snapshot_but_see_claims_expiry_and_graph_edits() {
     assert_eq!(edited.input().graph.tasks.len(), 2);
     assert_eq!(edited.input().task_history.len(), 2);
     apply(&mut s, &edited, vec![]);
+}
+
+#[test]
+fn a_failure_list_that_reclaims_a_lease_invalidates_the_review() {
+    let clock = Clock::default();
+    let mut s = clock.open(":memory:");
+    let id = add(&mut s, "task", b"true", &[]);
+    claim(&mut s, "worker", "take");
+    let running = review(&mut s);
+    apply(&mut s, &running, vec![]);
+
+    clock.set(101);
+    assert!(s.list_failed_tasks(admin("list")).unwrap().is_empty());
+    let pending = review(&mut s);
+    assert_eq!(pending.input().graph.tasks[&id].status, Status::Pending);
+    assert_eq!(
+        pending.input().executions[0].outcome.as_deref(),
+        Some("EXPIRED")
+    );
+    apply(&mut s, &pending, vec![]);
 }

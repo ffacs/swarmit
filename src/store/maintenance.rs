@@ -105,7 +105,7 @@ impl Store {
             self.maintenance_inputs
                 .insert(project.into(), input.clone());
         }
-        self.notify_waiters(project, None);
+        self.notify_waiters(project);
         Ok(Some(MaintenanceJob {
             invocation_id,
             input,
@@ -176,7 +176,7 @@ impl Store {
         if let Some(next) = publication {
             *schedule = next;
         }
-        self.notify_waiters(project, None);
+        self.notify_waiters(project);
         self.try_cleanup_uploads(project);
         Ok(result)
     }

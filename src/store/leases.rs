@@ -96,6 +96,14 @@ pub(super) struct Waiters {
 }
 
 impl Waiters {
+    // Other streams for the same holder must recheck the instance and
+    // receipt, even when a standalone poll did not change any task.
+    pub(super) fn notify_holder(&self, id: &str) {
+        if let Some(holder) = self.holders.get(id) {
+            holder.send_replace(());
+        }
+    }
+
     pub(super) fn waiting(&self) -> impl Iterator<Item = (&str, u64)> {
         self.holders.iter().filter_map(|(holder, signal)| {
             let count = signal.receiver_count() as u64;
@@ -124,7 +132,7 @@ impl Store {
             .query_row([project], |r| r.get(0))?)
     }
 
-    pub(super) fn notify_waiters(&mut self, project: &str, claimed_by: Option<&str>) {
+    pub(super) fn notify_waiters(&mut self, project: &str) {
         let Some(waiters) = self.dispatch_changes.get(project) else {
             return;
         };
@@ -132,11 +140,7 @@ impl Store {
             return;
         }
         // Notify one consumer. Each successful claim passes the signal on
-        // while work remains. A second stream for this same enrollment must
-        // also recheck its instance and any receipt even during a busy period.
-        if let Some(holder) = claimed_by.and_then(|id| waiters.holders.get(id)) {
-            holder.send_replace(());
-        }
+        // while work remains.
         if self
             .schedule(project)
             .is_some_and(|s| s.next_ready().is_some())
@@ -185,7 +189,7 @@ impl Store {
             update.publish(project, schedule);
         }
         self.maintenance_inputs.remove(project);
-        self.notify_waiters(project, None);
+        self.notify_waiters(project);
         self.try_cleanup_uploads(project);
         Ok(now)
     }
@@ -580,6 +584,28 @@ fn empty_queue<T>(db: &Connection, project: &str) -> Result<Claim<T>> {
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+
+    #[test]
+    fn an_idle_receipt_only_notifies_streams_for_the_same_holder() {
+        let mut store = Store::open(":memory:").unwrap();
+        let watch = |caller| Call {
+            project: "p",
+            caller,
+            request_id: "watch",
+            role: Role::Slave,
+        };
+        let mut subscribe = |caller| {
+            let (_, idle) = store
+                .dispatch(watch(caller), |_| -> Result<Claim> { panic!() })
+                .unwrap();
+            idle.unwrap()
+        };
+        let a = subscribe("a");
+        let b = subscribe("b");
+        assert_eq!(store.claim_task(watch("a")).unwrap(), Claim::Complete);
+        assert!(a.changes.has_changed().unwrap());
+        assert!(!b.changes.has_changed().unwrap());
+    }
 
     #[tokio::test]
     async fn a_busy_project_only_wakes_one_candidate_and_other_streams_for_the_holder() {

@@ -529,6 +529,9 @@ impl Store {
 
         let now = observe_time(&tx, (self.clock)())?;
         let mut sp = tx.savepoint()?;
+        // A poll or failure list may expire leases, but often only writes
+        // its receipt. Count changes between the clock and receipt writes.
+        let before = sp.total_changes();
         let (outcome, publish) = match apply(&sp, self.schedules.get(call.project), now) {
             Ok((reply, next)) => (Ok(reply), Some(next)),
             Err(Error::Rejected(reason)) => {
@@ -547,6 +550,7 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
+        let changed = sp.total_changes() != before;
         sp.commit()?;
         tx.execute(
             "INSERT INTO receipts(project_id, caller_id, method, request_id, fingerprint, result)
@@ -564,14 +568,21 @@ impl Store {
         self.observed_at = now;
         if let Some(publish) = publish {
             publish(self.schedules.entry(call.project.to_owned()).or_default());
+            if method == "ClaimTask"
+                && let Some(waiters) = self.dispatch_changes.get(call.project)
+            {
+                waiters.notify_holder(call.caller);
+            }
             // A renewal can only postpone an existing timer. Waiters
             // will recheck that deadline when the original timer fires.
-            if !matches!(
-                method,
-                "RenewLease" | "UploadAttachment" | "DownloadAttachment"
-            ) {
+            if changed
+                && !matches!(
+                    method,
+                    "RenewLease" | "UploadAttachment" | "DownloadAttachment"
+                )
+            {
                 self.maintenance_inputs.remove(call.project);
-                self.notify_waiters(call.project, (method == "ClaimTask").then_some(call.caller));
+                self.notify_waiters(call.project);
             }
         }
         self.try_cleanup_uploads(call.project);
