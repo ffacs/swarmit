@@ -100,10 +100,10 @@ code { font: 13px/1.6 ui-monospace, "SFMono-Regular", Consolas, monospace; }
   gap: 42px;
 }
 .cover .brand svg {
-  --mark-base: #a8a29e;
+  --mark-base: #e7e5e4;
   --mark-primary: #fb923c;
   --mark-accent: #fbbf24;
-  --mark-root: #e7e5e4;
+  --mark-root: #ffffff;
   --mark-mid: #fde68a;
   --mark-halo: #10323c;
 }
