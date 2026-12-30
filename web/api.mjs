@@ -44,6 +44,20 @@ function validResult(method, result) {
         (result.slaves === undefined || Array.isArray(result.slaves) && result.slaves.every(s =>
           id(s?.holder) && /^\d+$/.test(s.waiting_connections) && (s.task_id === null || id(s.task_id)) &&
           [s.started_at, s.last_heartbeat_at, s.expires_at].every(t => t === null || id(t))));
+    case "GetProjectTimeline":
+      return id(result.project_id) && id(result.observed_at) && typeof result.truncated === "boolean" &&
+        Array.isArray(result.entries) && result.entries.every(e =>
+          isRecord(e) && id(e.task_id) && id(e.holder) &&
+          Number.isInteger(e.attempt_no) && Number.isInteger(e.attempt_limit) &&
+          id(e.expires_at) &&
+          (e.name === undefined || typeof e.name === "string") &&
+          [e.queued_at, e.started_at, e.ended_at].every(t => t === null || id(t)));
+    case "GetTask":
+      return id(result.task_id) && id(result.node_version) && id(result.status) &&
+        Array.isArray(result.depends_on) && typeof result.payload_json === "string" &&
+        Array.isArray(result.scope) && result.scope.every(g =>
+          isRecord(g) && id(g.id) && (g.access === "read" || g.access === "write") &&
+          (g.paths === undefined || Array.isArray(g.paths) && g.paths.every(p => typeof p === "string")));
     case "GetProjectHistory":
       return id(result.graph_version) && Number.isInteger(result.page) && result.page >= 0 &&
         Number.isInteger(result.page_size) && result.page_size > 0 && /^\d+$/.test(result.total) &&

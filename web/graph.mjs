@@ -157,5 +157,5 @@ export function drawGraph(tasks, label, select) {
     canvas.append(node);
   }
   update(tasks);
-  return { canvas, buttons, update, highlight, zoom };
+  return { canvas, buttons, update, highlight, zoom, width: graph.width, height: graph.height };
 }

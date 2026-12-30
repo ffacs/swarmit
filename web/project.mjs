@@ -162,6 +162,79 @@ export async function readResult(api, task, offset) {
   return result;
 }
 
+export async function readTaskDefinition(api, task) {
+  const { role, result } = await api.prepare({ method: "GetTask", task_id: task.task_id }).send();
+  if (role !== "admin") throw new ApiError("PERMISSION_DENIED", 403);
+  if (result.task_id !== task.task_id) throw new ApiError("INVALID_RESPONSE");
+  return result;
+}
+
+export async function readTimeline(api, projectId) {
+  const { role, result } = await api.prepare({ method: "GetProjectTimeline" }).send();
+  if (role !== "admin") throw new ApiError("PERMISSION_DENIED", 403);
+  if (result.project_id !== projectId) throw new ApiError("INVALID_RESPONSE");
+  return result;
+}
+
+// Format valid JSON with 2-space indentation without parsing numbers through
+// IEEE-754 floats, so integers beyond 2^53 stay byte-exact.
+export function prettyJson(raw) {
+  if (typeof raw !== "string") return "";
+  try {
+    JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  let out = "", depth = 0, i = 0;
+  const n = raw.length;
+  const indent = level => "  ".repeat(level);
+  const skipWs = () => {
+    while (i < n && (raw[i] === " " || raw[i] === "\t" || raw[i] === "\n" || raw[i] === "\r")) i++;
+  };
+  while (i < n) {
+    skipWs();
+    if (i >= n) break;
+    const ch = raw[i];
+    if (ch === "\"") {
+      let end = i + 1;
+      while (end < n) {
+        if (raw[end] === "\\") end += 2;
+        else if (raw[end] === "\"") { end++; break; }
+        else end++;
+      }
+      out += raw.slice(i, end);
+      i = end;
+    } else if (ch === "{" || ch === "[") {
+      const close = ch === "{" ? "}" : "]";
+      i++;
+      skipWs();
+      if (raw[i] === close) {
+        out += ch + close;
+        i++;
+      } else {
+        depth++;
+        out += ch + "\n" + indent(depth);
+      }
+    } else if (ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+      out += "\n" + indent(depth) + ch;
+      i++;
+    } else if (ch === ",") {
+      out += ",\n" + indent(depth);
+      i++;
+    } else if (ch === ":") {
+      out += ": ";
+      i++;
+    } else {
+      let end = i;
+      while (end < n && !/[\s,}\]:]/.test(raw[end])) end++;
+      out += raw.slice(i, end);
+      i = end;
+    }
+  }
+  return out;
+}
+
 export async function downloadFile(api, task, file) {
   const blob = await api.prepare({
     method: "DownloadTaskAttachment", task_id: task.task_id, attachment_id: file.attachment_id,

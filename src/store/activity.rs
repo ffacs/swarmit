@@ -40,6 +40,21 @@ struct Attempt {
     help_request: Option<String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct TimelineEntry {
+    pub task_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub attempt_no: u32,
+    pub attempt_limit: u32,
+    pub holder: String,
+    pub queued_at: Option<i64>,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub expires_at: i64,
+    pub outcome: Option<String>,
+}
+
 impl Store {
     pub(crate) fn project_activity(
         &mut self,
@@ -163,5 +178,48 @@ impl Store {
             observed_at,
             attempts,
         })
+    }
+
+    /// Stream attempts from newest to oldest so callers can stop once a
+    /// response budget is reached without losing recent activity.
+    pub(crate) fn project_timeline(
+        &mut self,
+        call: Call<'_>,
+        mut accept: impl FnMut(TimelineEntry) -> bool,
+    ) -> Result<(i64, bool)> {
+        call.authorize(Role::Admin)?;
+        let observed_at = self.reclaim_due(call.project)?;
+        let mut statement = self.db.prepare_cached(
+            "SELECT a.task_id,n.name,a.attempt_no,a.attempt_limit,a.holder,
+                    q.queued_at,d.started_at,a.ended_at,a.expires_at,a.outcome
+             FROM attempts a
+             LEFT JOIN attempt_details d USING(project_id,lease_id)
+             LEFT JOIN queue_entries q USING(project_id,lease_id)
+             LEFT JOIN task_names n USING(project_id,task_id)
+             WHERE a.project_id=?1
+             ORDER BY COALESCE(d.started_at,a.ended_at,a.expires_at) DESC,
+                      a.node_version DESC, a.task_id DESC",
+        )?;
+        let mut rows = statement.query([call.project])?;
+        let mut truncated = false;
+        while let Some(row) = rows.next()? {
+            let entry = TimelineEntry {
+                task_id: row.get(0)?,
+                name: row.get(1)?,
+                attempt_no: row.get(2)?,
+                attempt_limit: row.get(3)?,
+                holder: row.get(4)?,
+                queued_at: row.get(5)?,
+                started_at: row.get(6)?,
+                ended_at: row.get(7)?,
+                expires_at: row.get(8)?,
+                outcome: row.get(9)?,
+            };
+            if !accept(entry) {
+                truncated = true;
+                break;
+            }
+        }
+        Ok((observed_at, truncated))
     }
 }

@@ -32,6 +32,7 @@ mod results;
 mod split;
 mod status;
 mod tasks;
+pub(crate) use activity::TimelineEntry;
 pub use artifacts::{Artifact, ArtifactKind, PinnedArtifact};
 pub use attachments::{Attachment, Download, PreparedUpload, Upload, UploadHeader};
 pub(crate) use attachments::{DownloadReader, valid_name as valid_attachment_name};

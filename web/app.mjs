@@ -1,6 +1,7 @@
 import { ProjectApi } from "./api.mjs";
 import { drawGraph, neighborhood } from "./graph.mjs";
-import { blockedTasks, downloadFile, elapsed, issueText, metricRows, readAttempts, readDashboard, readHistoryPage, readResult, searchPosition, state } from "./project.mjs";
+import { blockedTasks, downloadFile, elapsed, issueText, metricRows, prettyJson, readAttempts, readDashboard, readHistoryPage, readResult, readTaskDefinition, readTimeline, searchPosition, state } from "./project.mjs";
+import { drawTimeline, formatDuration, timelineModel } from "./timeline.mjs";
 
 const byId = id => document.getElementById(id);
 const labels = {
@@ -17,10 +18,20 @@ const errors = {
 };
 const message = error => errors[error.code] || "无法同步项目，请检查与 Master 的连接。";
 let api, view, selected, timer;
-let mode = "current", zoom = 100, nearby = false;
+let mode = "current", zoom = 100, nearby = false, paused = false;
 let historyPage, historyTimer, historyRequest, diagram;
 let metricsCursor, metricsRequest;
+let timelineData, timelineCursor, timelineRequest, timelineSort = "start";
 const taskRows = new Map();
+
+document.addEventListener("visibilitychange", () => {
+  if (!api || !view) return;
+  if (document.hidden) {
+    clearTimeout(timer);
+  } else if (!paused && !byId("reload")?.disabled) {
+    refresh();
+  }
+});
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -42,18 +53,104 @@ function disconnect(error) {
   clearTimeout(historyTimer);
   historyPage = historyRequest = undefined;
   metricsCursor = metricsRequest = undefined;
+  timelineData = timelineCursor = timelineRequest = undefined;
+  timelineSort = "start";
   api?.close();
   api = view = selected = diagram = undefined;
   taskRows.clear();
   mode = "current";
   zoom = 100;
   nearby = false;
+  paused = false;
   byId("workspace").replaceChildren();
   byId("login").hidden = false;
   byId("login-error").textContent = error ? message(error) : "";
   byId("open").disabled = false;
   byId("token").value = "";
   byId("token").focus();
+}
+
+function scheduleRefresh() {
+  clearTimeout(timer);
+  if (api && !paused && !document.hidden) {
+    timer = setTimeout(refresh, 5000);
+  }
+}
+
+function syncPauseButton() {
+  const button = byId("pause");
+  if (!button) return;
+  button.setAttribute("aria-pressed", String(paused));
+  button.textContent = paused ? "继续刷新" : "暂停刷新";
+}
+
+function syncStatButtons() {
+  const active = mode === "current" ? byId("filter")?.value || "" : "";
+  for (const stat of document.querySelectorAll(".summary .stat")) {
+    stat.setAttribute("aria-pressed", String(active !== "" && stat.dataset.filter === active));
+  }
+}
+
+function installGraphPan(rows) {
+  let pan = null;
+  let suppressClick = false;
+  rows.addEventListener("pointerdown", event => {
+    if (mode !== "graph" || event.button !== 0) return;
+    pan = {
+      id: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      left: rows.scrollLeft,
+      top: rows.scrollTop,
+      moved: false,
+    };
+  });
+  rows.addEventListener("pointermove", event => {
+    if (!pan || event.pointerId !== pan.id) return;
+    const dx = event.clientX - pan.x;
+    const dy = event.clientY - pan.y;
+    if (!pan.moved && Math.hypot(dx, dy) > 5) {
+      pan.moved = true;
+      rows.classList.add("panning");
+      try { rows.setPointerCapture(event.pointerId); } catch {}
+    }
+    if (pan.moved) {
+      rows.scrollLeft = pan.left - dx;
+      rows.scrollTop = pan.top - dy;
+    }
+  });
+  const endPan = event => {
+    if (!pan || event.pointerId !== pan.id) return;
+    if (pan.moved) {
+      suppressClick = true;
+      setTimeout(() => { suppressClick = false; }, 0);
+    }
+    rows.classList.remove("panning");
+    pan = null;
+  };
+  rows.addEventListener("pointerup", endPan);
+  rows.addEventListener("pointercancel", endPan);
+  rows.addEventListener("click", event => {
+    if (suppressClick) {
+      suppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
+  rows.addEventListener("wheel", event => {
+    if (mode !== "graph" || !(event.ctrlKey || event.metaKey)) return;
+    event.preventDefault();
+    scaleGraph(zoom + (event.deltaY < 0 ? 25 : -25));
+  }, { passive: false });
+}
+
+function fitGraph() {
+  if (!diagram) return;
+  const rows = byId("rows");
+  const w = Math.max(120, rows.clientWidth - 24);
+  const h = Math.max(120, rows.clientHeight - 24);
+  const percent = Math.floor(Math.min(w / diagram.width, h / diagram.height) * 100);
+  scaleGraph(percent);
 }
 
 byId("connect").onsubmit = event => {
@@ -75,11 +172,31 @@ function openDashboard() {
   byId("workspace").append(byId("dashboard").content.cloneNode(true));
   byId("disconnect").onclick = () => disconnect();
   byId("reload").onclick = refresh;
+  byId("pause").onclick = () => {
+    paused = !paused;
+    syncPauseButton();
+    if (paused) {
+      clearTimeout(timer);
+      byId("updated").textContent = "自动刷新已暂停";
+      byId("updated").classList.add("paused");
+    } else {
+      byId("updated").classList.remove("paused");
+      refresh();
+    }
+  };
+  for (const stat of document.querySelectorAll(".summary .stat")) {
+    stat.onclick = () => {
+      const filter = byId("filter");
+      const next = mode === "current" && filter.value === stat.dataset.filter ? "" : stat.dataset.filter;
+      filter.value = next;
+      showTasks("current", selected);
+    };
+  }
   byId("metrics-details").ontoggle = loadMetrics;
   byId("slave-details").ontoggle = event => {
     if (view && event.target.open && !byId("reload").disabled) refresh();
   };
-  for (const tab of ["current", "graph", "history"]) {
+  for (const tab of ["current", "graph", "timeline", "history"]) {
     byId(tab).onclick = () => {
       if (mode === "graph") byId("filter").value = "";
       showTasks(tab, selected);
@@ -89,9 +206,15 @@ function openDashboard() {
     nearby = !nearby;
     showTasks("graph", selected);
   };
+  byId("zoom-fit").onclick = fitGraph;
   byId("zoom-in").onclick = () => scaleGraph(zoom + 25);
   byId("zoom-out").onclick = () => scaleGraph(zoom - 25);
   byId("zoom-reset").onclick = () => scaleGraph(100);
+  byId("timeline-sort").onchange = event => {
+    timelineSort = event.target.value;
+    if (mode === "timeline" && timelineData) renderTimeline();
+  };
+  installGraphPan(byId("rows"));
   byId("filter").onchange = () => showTasks("current", selected);
   byId("previous").onclick = () => loadPage(historyPage.page - 1);
   byId("next").onclick = () => loadPage(historyPage.page + 1);
@@ -144,10 +267,16 @@ async function refresh() {
     view = next;
     byId("stale").textContent = "";
     byId("updated").classList.remove("offline");
-    byId("updated").textContent = "上次同步 " + new Date().toLocaleTimeString("zh-CN");
+    byId("updated").classList.toggle("paused", paused);
+    byId("updated").textContent = (paused ? "已暂停 · 上次同步 " : "上次同步 ") + new Date().toLocaleTimeString("zh-CN");
     renderSummary();
     loadMetrics();
-    if (reset || roleChanged || !patchTasks(previous)) showTasks(mode, selected, pageNumber);
+    if (mode === "timeline") {
+      if (view.role !== "admin") showTasks("current", selected);
+      else loadTimeline(true);
+    } else if (reset || roleChanged || !patchTasks(previous)) {
+      showTasks(mode, selected, pageNumber);
+    }
     if (byId("attempts")?.dataset.refresh === "true") {
       const task = view.byId.get(selected) ?? historyPage?.tasks.find(t => t.task_id === selected);
       if (task) loadAttempts(task, byId("attempts"));
@@ -155,7 +284,7 @@ async function refresh() {
     if (!historyRequest && !pageFor(queryText()) && (queryText() || mode === "history")) loadPage(pageNumber, selected);
   }
   byId("reload").disabled = false;
-  timer = setTimeout(refresh, 5000);
+  scheduleRefresh();
 }
 
 function renderSummary() {
@@ -163,6 +292,7 @@ function renderSummary() {
   byId("name").textContent = status.project_id;
   byId("caller").textContent = caller;
   byId("role").textContent = role === "admin" ? "管理员" : "成员";
+  byId("timeline").hidden = role !== "admin";
   byId("completion").textContent = status.project_complete ? "已完成" : "未完成";
   byId("completion").className = status.project_complete ? "done" : "";
   for (const [key, n] of Object.entries(counts)) byId(key.toLowerCase()).textContent = n;
@@ -175,6 +305,7 @@ function renderSummary() {
     counts.READY && view.activity.waiting_connections === "0" && view.activity.active_leases === "0" ?
       "有任务已就绪，暂无 Slave 等待领取" : "";
   renderSlaves();
+  syncStatButtons();
 }
 
 // Disconnected tabs and older responses must never replace a newer sample.
@@ -339,19 +470,34 @@ function patchTasks(previous) {
 function showTasks(tab, target, pageNumber = 0) {
   diagram = undefined;
   taskRows.clear();
+  if (tab === "timeline" && view.role !== "admin") tab = "current";
   mode = tab;
-  const past = tab === "history", graph = tab === "graph";
-  for (const name of ["current", "graph", "history"]) {
-    byId(name).setAttribute("aria-pressed", name === tab);
+  const past = tab === "history", graph = tab === "graph", timeline = tab === "timeline";
+  for (const name of ["current", "graph", "timeline", "history"]) {
+    byId(name).setAttribute("aria-pressed", String(name === tab));
   }
   const filter = byId("filter");
   filter.hidden = tab !== "current";
-  byId("labels").hidden = graph;
+  syncStatButtons();
+  byId("labels").hidden = graph || timeline;
   byId("direction").hidden = !graph || !view.current.length;
+  byId("timeline-bar").hidden = !timeline;
   const rows = byId("rows");
   rows.classList.toggle("diagram", graph);
+  rows.classList.remove("panning");
   const page = pageFor(queryText());
   byId("pages").hidden = !past || !page || page.total <= page.page_size;
+  if (timeline) {
+    byId("timeline-sort").value = timelineSort;
+    if (timelineData && timelineCursor === view.status.cursor) {
+      renderTimeline();
+    } else {
+      byId("timeline-summary").textContent = "正在读取时间线…";
+      rows.replaceChildren(element("p", "正在读取执行时间线…", "empty"));
+      loadTimeline(false);
+    }
+    return;
+  }
   if (past && !page) {
     rows.replaceChildren(element("p", "正在读取历史记录…", "empty"));
     selectTask();
@@ -453,6 +599,59 @@ function selectTask(task, row, clicked = false) {
   if (clicked && byId("back").offsetWidth) byId("info").focus();
 }
 
+function renderTimeline() {
+  if (mode !== "timeline" || !timelineData) return;
+  const model = timelineModel(timelineData, { sort: timelineSort });
+  const rows = byId("rows");
+  const summary = byId("timeline-summary");
+  if (!model.totalAttempts) {
+    summary.textContent = "暂无执行记录";
+    rows.replaceChildren(element("p", "项目中还没有任何执行记录", "empty"));
+    return;
+  }
+  const parts = [
+    `总跨度 ${formatDuration(model.spanMs)}`,
+    `峰值并发 ${model.peakConcurrency}`,
+    `${model.totalAttempts} 次执行`,
+  ];
+  if (model.truncated) parts.push("仅显示最近窗口");
+  summary.textContent = parts.join(" · ");
+  const viewNode = drawTimeline(model, selected, (taskId, button) => {
+    const live = view.byId.get(taskId);
+    if (live) {
+      selectTask(live, button, true);
+    } else {
+      follow(taskId);
+    }
+  });
+  rows.replaceChildren(viewNode.root);
+}
+
+async function loadTimeline(background) {
+  if (!view || view.role !== "admin" || mode !== "timeline") return;
+  const client = api, cursor = view.status.cursor;
+  const hasRunning = view.counts.RUNNING > 0 || (view.activity?.active_leases && view.activity.active_leases !== "0");
+  if (background && timelineData && cursor && cursor === timelineCursor && !hasRunning) return;
+  if (timelineRequest && timelineRequest.cursor === cursor && !hasRunning) return;
+  const token = timelineRequest = { cursor };
+  try {
+    const result = await readTimeline(client, view.status.project_id);
+    if (client !== api || timelineRequest !== token || mode !== "timeline" || view.role !== "admin") return;
+    timelineData = result;
+    timelineCursor = cursor;
+    renderTimeline();
+  } catch (error) {
+    if (client !== api || timelineRequest !== token) return;
+    if (adminError(client, error)) return;
+    byId("timeline-summary").textContent = "时间线读取失败";
+    if (!timelineData) {
+      byId("rows").replaceChildren(element("p", message(error), "empty"));
+    }
+  } finally {
+    if (timelineRequest === token) timelineRequest = undefined;
+  }
+}
+
 function showDetail(task) {
   const detail = byId("detail");
   detail.replaceChildren();
@@ -479,6 +678,7 @@ function showDetail(task) {
     detail.append(links("直接后续任务", view.successors.get(task.task_id) || []));
   }
   if (view.role === "admin") {
+    detail.append(definitionPanel(task));
     if (task.status === "DONE") detail.append(resultPanel(task));
     const attempts = element("section", "", "links");
     attempts.id = "attempts";
@@ -493,6 +693,8 @@ function demote() {
   if (view.activity) delete view.activity.slaves;
   view.failures.clear();
   delete view.pendingList;
+  timelineData = timelineCursor = timelineRequest = undefined;
+  if (mode === "timeline") mode = "current";
   renderSummary();
   showTasks(mode, selected);
 }
@@ -503,6 +705,82 @@ function adminError(client, error) {
   else if (error.denied) demote();
   else return false;
   return true;
+}
+
+function jsonViewer(rawText) {
+  const formatted = prettyJson(rawText);
+  const canFormat = formatted !== rawText;
+  let pretty = canFormat;
+  const box = element("div", "", "json-view");
+  const tools = element("div", "", "json-tools");
+  const status = element("span", "", "note");
+  const pre = element("pre", pretty ? formatted : rawText);
+
+  if (canFormat) {
+    const toggle = element("button", "原始文本", "json-btn");
+    toggle.type = "button";
+    toggle.onclick = () => {
+      pretty = !pretty;
+      pre.textContent = pretty ? formatted : rawText;
+      toggle.textContent = pretty ? "原始文本" : "美化 JSON";
+    };
+    tools.append(toggle);
+  }
+  const copy = element("button", "复制", "json-btn");
+  copy.type = "button";
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(pretty ? formatted : rawText);
+      status.textContent = "已复制";
+    } catch {
+      status.textContent = "复制失败";
+    }
+  };
+  tools.append(copy, status);
+  box.append(tools, pre);
+  return box;
+}
+
+function definitionPanel(task) {
+  const section = element("section", "", "links result definition");
+  const open = element("button", "查看任务定义（Payload 与授权）", "link");
+  section.append(open);
+  open.onclick = () => {
+    const body = element("div", "正在读取任务定义…", "publication");
+    section.replaceChildren(element("h3", "任务定义"), body);
+    loadDefinition(task, body);
+  };
+  return section;
+}
+
+async function loadDefinition(task, output) {
+  const client = api;
+  try {
+    const def = await readTaskDefinition(client, task);
+    if (!output.isConnected || api !== client || view.role !== "admin") return;
+    output.replaceChildren(element("p", "Payload", "note"), jsonViewer(def.payload_json));
+    output.append(element("p", "资源授权", "note scope-heading"));
+    if (!def.scope.length) {
+      output.append(element("p", "无资源授权", "note"));
+      return;
+    }
+    const list = element("div", "", "scope-list");
+    for (const grant of def.scope) {
+      const item = element("div", "", "scope-item");
+      const accessLabel = grant.access === "write" ? "写入" : "读取";
+      const accessTone = grant.access === "write" ? "waiting" : "done";
+      item.append(element("span", accessLabel, "badge " + accessTone), element("code", grant.id));
+      const paths = grant.paths?.length ? grant.paths.join("、") : "整个制品";
+      item.append(element("span", paths, "note"));
+      list.append(item);
+    }
+    output.append(list);
+  } catch (error) {
+    if (adminError(client, error)) return;
+    const retry = element("button", "重新读取任务定义", "link");
+    retry.onclick = () => loadDefinition(task, output);
+    output.replaceChildren(element("p", message(error), "note"), retry);
+  }
 }
 
 function resultPanel(task) {
@@ -544,7 +822,7 @@ async function loadPublication(task, output) {
   try {
     const result = await readResult(client, task);
     if (!output.isConnected || api !== client || view.role !== "admin") return;
-    output.replaceChildren(element("pre", result.outputs_json));
+    output.replaceChildren(jsonViewer(result.outputs_json));
     output.append(element("p", "交付 ID " + result.delivery_id, "note"));
     if (result.integrated_revision) {
       output.append(element("p", "集成快照 " + result.integrated_revision, "note"));

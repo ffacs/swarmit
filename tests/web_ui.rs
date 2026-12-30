@@ -37,6 +37,7 @@ async fn the_workspace_serves_only_its_embedded_files_alongside_the_api() {
         ),
         ("/app.mjs", js, include_str!("../web/app.mjs")),
         ("/graph.mjs", js, include_str!("../web/graph.mjs")),
+        ("/timeline.mjs", js, include_str!("../web/timeline.mjs")),
         ("/project.mjs", js, include_str!("../web/project.mjs")),
         ("/api.mjs", js, include_str!("../web/api.mjs")),
     ] {

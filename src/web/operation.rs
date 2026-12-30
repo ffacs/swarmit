@@ -23,6 +23,10 @@ pub(super) enum Operation {
         #[serde(default)]
         details: bool,
     },
+    GetProjectTimeline {},
+    GetTask {
+        task_id: String,
+    },
     GetTaskResult {
         task_id: String,
     },
@@ -68,6 +72,8 @@ impl Operation {
             | Self::GetProjectHistory { .. }
             | Self::GetProjectActivity { details: false } => Role::Member,
             Self::GetProjectActivity { details: true }
+            | Self::GetProjectTimeline {}
+            | Self::GetTask { .. }
             | Self::GetTaskResult { .. }
             | Self::ListTaskAttachments { .. }
             | Self::DownloadTaskAttachment { .. }
@@ -109,6 +115,8 @@ impl Operation {
                     .execute(move |s, c| s.project_activity(c, details))
                     .await
             }
+            Self::GetProjectTimeline {} => session.timeline().await,
+            Self::GetTask { task_id } => session.task(task_id).await,
             Self::GetTaskResult { task_id } => session.result(task_id).await,
             Self::ListTaskAttachments { task_id, offset } => session.files(task_id, offset).await,
             Self::DownloadTaskAttachment {

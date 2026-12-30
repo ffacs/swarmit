@@ -20,7 +20,86 @@ struct Files {
     has_more: bool,
 }
 
+#[derive(Serialize)]
+struct TaskDefinition {
+    task_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    node_version: u64,
+    status: crate::schedule::Status,
+    depends_on: Vec<String>,
+    payload_json: String,
+    scope: Vec<store::Grant>,
+}
+
+#[derive(Serialize)]
+struct Timeline {
+    project_id: String,
+    observed_at: i64,
+    entries: Vec<store::TimelineEntry>,
+    truncated: bool,
+}
+
 impl Session {
+    pub(super) async fn task(self, task: String) -> Result<Response, Error> {
+        self.execute(move |store, call| {
+            let details = store.get_task(call, &task)?;
+            Ok(TaskDefinition {
+                task_id: details.task_id,
+                name: details.name,
+                node_version: details.node_version,
+                status: details.status,
+                depends_on: details.depends_on,
+                payload_json: String::from_utf8(details.payload)
+                    .map_err(|_| store::Error::InconsistentStorage)?,
+                scope: details.scope,
+            })
+        })
+        .await
+    }
+
+    pub(super) async fn timeline(self) -> Result<Response, Error> {
+        let mut view = Timeline {
+            project_id: self.auth.project().to_owned(),
+            observed_at: i64::MIN,
+            entries: Vec::new(),
+            truncated: false,
+        };
+        // Reserve the maximum timestamp width (i64::MIN) and longer 'false' spelling.
+        let mut remaining = self.limit
+            - wire::encode(
+                &Reply {
+                    caller_id: None,
+                    role: "admin",
+                    result: &view,
+                },
+                self.limit,
+            )?
+            .len();
+        self.execute(move |store, call| {
+            let (observed_at, truncated) = store.project_timeline(call, |entry| {
+                if view.entries.len() == 200 {
+                    return false;
+                }
+                let comma = usize::from(!view.entries.is_empty());
+                let size =
+                    wire::encode(&entry, remaining).map_or(usize::MAX, |bytes| bytes.len() + comma);
+                if size > remaining && !view.entries.is_empty() {
+                    return false;
+                }
+                remaining = remaining.saturating_sub(size);
+                view.entries.push(entry);
+                true
+            })?;
+            view.observed_at = observed_at;
+            view.truncated = truncated;
+            // Present the retained most-recent window in chronological order.
+            view.entries.reverse();
+            Ok(view)
+        })
+        .await
+    }
+
     pub(super) async fn result(self, task: String) -> Result<Response, Error> {
         self.execute(move |store, call| {
             let result = store.task_publication(call, &task)?;
