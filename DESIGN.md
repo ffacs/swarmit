@@ -350,6 +350,7 @@ service MasterService {
   rpc DownloadTaskAttachment(DownloadTaskAttachmentRequest) returns (stream AttachmentChunk);
   rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
   rpc AddTasks(AddTasksRequest) returns (AddTasksResponse);
+  rpc RebuildTasks(RebuildTasksRequest) returns (RebuildTasksResponse);
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
   rpc WaitForTask(WaitForTaskRequest) returns (stream WaitForTaskResponse);
@@ -364,7 +365,7 @@ service MasterService {
 Every call carries `project_id` and `request_id`. The Master derives the caller from the authenticated connection and checks access within that project.
 
 - Members can read project status.
-- Administrators have member access and can call `GetTask`, `ExportTask`, `GetTaskResult`, `DownloadTaskAttachment`, `AddTask`, `AddTasks`, `DeleteTask` and `ListFailedTasks`. The user's agent needs this role to inspect task contents and revise nodes.
+- Administrators have member access and can call `GetTask`, `ExportTask`, `GetTaskResult`, `DownloadTaskAttachment`, `AddTask`, `AddTasks`, `RebuildTasks`, `DeleteTask` and `ListFailedTasks`. The user's agent needs this role to inspect task contents and revise nodes.
 - Enrolled Slaves receive assignments, renew their own leases, transfer files for their assignments and deliver results. The Master handles Maintainer proposals internally.
 
 | Method | Additional request fields | Successful response |
@@ -376,6 +377,7 @@ Every call carries `project_id` and `request_id`. The Master derives the caller 
 | `DownloadTaskAttachment` | Producer's `task_id` and `attachment_id` | Published attachment streamed in order |
 | `AddTask` | `depends_on`, `payload` and optional `scope` | New `task_id` and state |
 | `AddTasks` | Nonempty `tasks`, each with a local `id`, payload, prerequisites and grants | One new `graph_version` and a local ID to task ID `mapping` |
+| `RebuildTasks` | Reviewed root, graph version, node versions and edited tasks in export order | One new `graph_version` and an old ID to new ID `mapping` |
 | `DeleteTask` | `task_id` and an optional `expected_node_version`, required for a failed leaf | `task_id` and `DELETED` |
 | `ListFailedTasks` | None | Current failures with their node versions and [details for review](#42-human-intervention) |
 | `WaitForTask` | None | Status changes and, on assignment, `ASSIGNED` with `task_id` and `lease_id` |
@@ -428,6 +430,10 @@ The CLI's `--json` output embeds the original payload bytes as a JSON value, pre
 `ExportTask` is an administrator-only live read. It rejects a missing or retired root with `MISSING_TASK` and a current root outside `FAILED` with `STALE_FAILURE`. After settling expired leases, the writer traverses the failed node's active successors and reads their [task details](#task-details) from one snapshot. The reply includes `project_id`, `graph_version`, `root_task_id`, the failure reason and any question. The `tasks` array contains each affected task once. All direct prerequisite IDs are retained, including ones outside this set.
 
 `add_order` lists the original IDs in topological order, breaking ties by creation order. `delete_order` reverses it. The export neither reserves nor mutates the graph and stores no receipt. Preserve this document before editing because deleted edges disappear from live queries.
+
+The administrator can submit a reviewed copy with `swarmit task rebuild --file <path>`. `RebuildTasks` derives the affected set again under the writer lock. It requires the exported graph version, the same failed root and pending descendants in the original order, and each reviewed node version. The CLI checks the project, task states and both orders. Failure text is for review only.
+
+A single transaction retires the old nodes, validates the new payloads, grants and dependencies, and saves the ID mapping. References to exported IDs resolve to the new tasks. Other dependencies must still be active. A stale version, incomplete set, cycle or oversized mapping rolls back every change. The old tasks, attempts and deliveries remain in history. Replaying a successful request returns its saved mapping even after the graph changes.
 
 ### Published results
 
@@ -753,6 +759,8 @@ In the [survey example](#reporting-a-failure), `count` can finish while `pick` b
 **Agree on revised instructions.** The user reviews the failure on the dashboard and discusses it with their own agent outside Swarmit. Suppose the user confirms that only quotes from `r42` and `r57` are approved for export `r1`. The agent uses its project administrator credential to revise the affected work.
 
 Before deleting any nodes, the agent calls [`ExportTask`](#rebuild-snapshot) for `pick`. It checks the reviewed version and saves the payloads, grants and direct prerequisites of both `pick` and `writer` so it can map old task IDs to their replacements.
+
+Use `RebuildTasks` to commit the reviewed changes together. For a manual revision, the agent can also make individual calls.
 
 1. **Delete affected tasks from the leaves inward.** Only a `PENDING` or `FAILED` task with no active successors is [eligible for deletion](#21-adding-tasks-changing-dependencies-and-deleting-tasks). The agent calls `DeleteTask` for the waiting `writer` first. If the user reviewed version 3 of `pick`, the agent then deletes `pick` with `expected_node_version` set to 3. The Master removes `pick` from the failure list and retains both deleted tasks in history.
 2. **Add new tasks in dependency order.** The agent calls `AddTask` with `prepare` as the prerequisite, the approved source IDs and export revision in the payload, and the required artifact scope. It then adds a new writing task with `count` and the new quote selection task ID as prerequisites. The Master gives each new task its own ID. It never reconnects dependencies automatically after deletion.

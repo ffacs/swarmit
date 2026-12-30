@@ -14,6 +14,14 @@ pub struct BatchCreated {
     pub mapping: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct Rebuild {
+    pub root_task_id: String,
+    pub graph_version: u64,
+    pub node_versions: BTreeMap<String, u64>,
+    pub tasks: Vec<BatchTask>,
+}
+
 impl Store {
     pub fn add_tasks(&mut self, call: Call<'_>, tasks: &[BatchTask]) -> Result<BatchCreated> {
         self.add_tasks_checked(call, tasks, |_| Ok(()))
@@ -40,6 +48,28 @@ impl Store {
         })
     }
 
+    pub fn rebuild_tasks(&mut self, call: Call<'_>, plan: &Rebuild) -> Result<BatchCreated> {
+        self.rebuild_tasks_checked(call, plan, |_| Ok(()))
+    }
+
+    pub(crate) fn rebuild_tasks_checked(
+        &mut self,
+        call: Call<'_>,
+        plan: &Rebuild,
+        check: impl FnOnce(&BatchCreated) -> Result<()>,
+    ) -> Result<BatchCreated> {
+        self.write(call, Role::Admin, "RebuildTasks", plan, |db, graph, _| {
+            let graph = graph.ok_or(Rejection::MissingTask)?;
+            let retired = plan.retire(db, call.project, graph)?;
+            let (receipt, nodes) = stage(db, call.project, Some(graph), &plan.tasks)?;
+            check(&receipt)?;
+            Ok((receipt, move |graph: &mut Schedule| {
+                graph.retire_blocked(&retired);
+                publish(graph, nodes);
+            }))
+        })
+    }
+
     pub(crate) fn reject_batch(
         &mut self,
         call: Call<'_>,
@@ -50,6 +80,51 @@ impl Store {
         self.write::<_, fn(&mut Schedule)>(call, Role::Admin, method, &digest, |_, _, _| {
             Err(reason.into())
         })
+    }
+}
+
+impl Rebuild {
+    // Always derive membership from the committed graph. The caller cannot
+    // omit a join or retire an unrelated task by editing the exported order.
+    fn retire(&self, db: &Connection, project: &str, graph: &Schedule) -> Result<Vec<String>> {
+        let version: u64 = db.query_row(
+            "SELECT graph_version FROM projects WHERE project_id=?1",
+            [project],
+            |r| r.get(0),
+        )?;
+        if version != self.graph_version {
+            return Err(Rejection::StaleGraph.into());
+        }
+        let root = graph
+            .node(&self.root_task_id)
+            .ok_or(Rejection::MissingTask)?;
+        if root.status != Status::Failed {
+            return Err(Rejection::StaleFailure.into());
+        }
+        let order = export::rebuild_order(graph, &self.root_task_id);
+        if self.node_versions.len() != order.len()
+            || self.tasks.iter().map(|node| &node.id).ne(&order)
+        {
+            return Err(Rejection::InvalidBatch.into());
+        }
+        let mut retire = db.prepare_cached(
+            "UPDATE tasks SET status='DELETED',node_version=node_version+1
+             WHERE project_id=?1 AND task_id=?2 AND node_version=?3 AND status=?4",
+        )?;
+        for id in order.iter().rev() {
+            let version = *self.node_versions.get(id).ok_or(Rejection::InvalidBatch)?;
+            let status = if id == &self.root_task_id {
+                "FAILED"
+            } else {
+                "PENDING"
+            };
+            if version > i64::MAX as u64
+                || retire.execute(params![project, id, version, status])? != 1
+            {
+                return Err(Rejection::StaleNode.into());
+            }
+        }
+        Ok(order)
     }
 }
 

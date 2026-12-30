@@ -136,14 +136,22 @@ swarmit task export "$pick_id" --project survey --json > rebuild.json
 
 The export gives the graph version, root failure and one entry per affected task. Each entry includes `task_id`, `node_version`, `status`, the direct prerequisites in `depends_on`, the original JSON `payload` and resource grants in `scope`. To inspect one task, including a historical task, use `swarmit task show "$pick_id" --project survey --json`.
 
-Use the saved `delete_order` and pass each reviewed `node_version` to `--expected-node-version`. Stop and recheck the graph if a version or dependency changed. Then follow `add_order`, mapping each old ID to its new ID while retaining prerequisite IDs outside the export. Every delete and add is a separate command.
+Edit the reviewed payloads, grants or prerequisites in a copy of the export. Keep the project, root, versions, states, task IDs and order intact. To apply the entire revision at once, run
+
+```sh
+swarmit task rebuild --project survey --file rebuild.json --json
+```
+
+The Master checks the graph version and every affected task before replacing any work. A stale export or invalid edit leaves the graph unchanged. Export again and review the changes if the graph moved. The returned `mapping` links each old ID to its new ID. Internal dependencies use the new IDs, and external prerequisites keep their IDs.
+
+For a manual revision with separate commands, use the saved `delete_order` and pass each reviewed `node_version` to `--expected-node-version`. Stop and recheck the graph if a version or dependency changed. Then follow `add_order`, mapping each old ID to its new ID while retaining prerequisite IDs outside the export. Every delete and add is a separate command.
 
 Only `PENDING` or `FAILED` tasks with no active successors can be deleted. Suppose you reviewed version 3 of `pick`.
 
 1. Your agent uses `swarmit task delete` to remove the waiting `writer` first. It can then delete `pick`, passing the required `--expected-node-version 3` for the failed task.
 2. It uses `swarmit task add` to create a new quote selection task that depends on `prepare` and includes the approved IDs. It then recreates `writer` with `count` and the new task ID as prerequisites. It passes the grants still needed from each saved `scope` as separate `--grant` JSON objects.
 
-The Master keeps the deleted tasks in history. Each new task gets its own ID, so your agent must specify its dependencies explicitly.
+The Master keeps the deleted tasks in history. When adding each task separately, specify its dependencies explicitly.
 
 Administrators can also inspect failures with `swarmit task failures --project survey`. The CLI connects to `http://127.0.0.1:7331` by default. Set `SWARMIT_MASTER` to the HTTPS URL for a remote Master.
 

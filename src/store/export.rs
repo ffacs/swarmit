@@ -92,7 +92,7 @@ fn active_details(
 
 // Count only edges inside the affected subgraph. A join must wait for all
 // its affected parents, even if it is also a direct child of the failed root.
-fn rebuild_order(graph: &Schedule, root: &str) -> Vec<String> {
+pub(super) fn rebuild_order(graph: &Schedule, root: &str) -> Vec<String> {
     let mut pending = vec![root];
     let mut incoming = HashMap::new();
     while let Some(id) = pending.pop() {

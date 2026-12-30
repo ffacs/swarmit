@@ -33,7 +33,7 @@ mod tasks;
 pub use artifacts::{Artifact, ArtifactKind, PinnedArtifact};
 pub(crate) use attachments::valid_name as valid_attachment_name;
 pub use attachments::{Attachment, Download, PreparedUpload, Upload, UploadHeader};
-pub use batch::{BatchCreated, BatchTask};
+pub use batch::{BatchCreated, BatchTask, Rebuild};
 pub use delivery::{
     CheckedDelivery, Delivered, DeliveryExtras, DeliveryPreflight, Outcome, RevisionCheck,
 };
@@ -114,7 +114,7 @@ pub enum Rejection {
     SplitTooLarge,
     #[error("batch mapping exceeds the Master response size limit")]
     BatchTooLarge,
-    #[error("expected a nonempty batch of tasks")]
+    #[error("empty or inconsistent task batch")]
     InvalidBatch,
     #[error("invalid attachment name, size or digest")]
     InvalidAttachment,
@@ -139,7 +139,7 @@ pub enum Rejection {
         status: Status,
         successors: Vec<String>,
     },
-    #[error("graph changed during maintenance")]
+    #[error("graph version changed")]
     StaleGraph,
     #[error("maintenance can only edit a pending task")]
     NotPending,

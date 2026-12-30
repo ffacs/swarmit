@@ -67,6 +67,48 @@ impl Master {
             graph_version: saved.graph_version,
             mapping: saved.mapping,
         };
+        self.batch_reply(&auth, peer, reply)
+    }
+
+    pub async fn rebuild_tasks(
+        &self,
+        request: Request<rpc::RebuildTasksRequest>,
+    ) -> Result<Response<rpc::RebuildTasksResponse>, Status> {
+        let peer = transport::receive_limit(request.metadata());
+        let (auth, mut body) =
+            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        let peer = peer?;
+        let check = capacity(self.response_limit, peer);
+        let saved = match parse(&mut body.tasks) {
+            Ok(tasks) => {
+                let plan = store::Rebuild {
+                    root_task_id: body.root_task_id,
+                    graph_version: body.graph_version,
+                    node_versions: body.node_versions,
+                    tasks,
+                };
+                auth.execute(move |s, c| s.rebuild_tasks_checked(c, &plan, check))
+                    .await?
+            }
+            Err(reason) => {
+                let digest = rejected_digest(body).await?;
+                auth.execute(move |s, c| s.reject_batch(c, "RebuildTasks", digest, reason))
+                    .await?
+            }
+        };
+        let reply = rpc::RebuildTasksResponse {
+            graph_version: saved.graph_version,
+            mapping: saved.mapping,
+        };
+        self.batch_reply(&auth, peer, reply)
+    }
+
+    fn batch_reply<T: Message>(
+        &self,
+        auth: &Authorized,
+        peer: usize,
+        reply: T,
+    ) -> Result<Response<T>, Status> {
         auth.check()?;
         if reply.encoded_len() > peer.min(self.response_limit) {
             return Err(Status::resource_exhausted(

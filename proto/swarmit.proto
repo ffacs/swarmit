@@ -17,6 +17,8 @@ service MasterService {
   rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
   // Create the entire DAG or reject the whole batch. IDs can refer forward.
   rpc AddTasks(AddTasksRequest) returns (AddTasksResponse);
+  // Replace exactly one reviewed failed subtree, retaining its history.
+  rpc RebuildTasks(RebuildTasksRequest) returns (RebuildTasksResponse);
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
   // Advertise the per-message receive limit as a decimal byte count in
@@ -204,6 +206,21 @@ message AddTasksRequest {
 }
 
 message AddTasksResponse {
+  uint64 graph_version = 1;
+  map<string,string> mapping = 2;
+}
+
+message RebuildTasksRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string root_task_id = 3;
+  uint64 graph_version = 4;
+  // The old IDs in ExportTask.add_order serve as local IDs.
+  repeated BatchTask tasks = 5;
+  map<string,uint64> node_versions = 6;
+}
+
+message RebuildTasksResponse {
   uint64 graph_version = 1;
   map<string,string> mapping = 2;
 }

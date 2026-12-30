@@ -23,7 +23,7 @@ impl Batch {
             .into_iter()
             .map(|mut fields| {
                 let id = fields.require("id")?;
-                task(fields, id)
+                task(fields, id, false)
             })
             .collect::<Result<Vec<_>>>()?;
         let body = document.finish(rpc::AddTasksRequest {
@@ -47,15 +47,84 @@ impl Batch {
             )
             .await
     }
+
+    pub async fn rebuild(self) -> Result<()> {
+        use swarmit::schedule::Status;
+        let session = self.project.open()?;
+        let bytes = crate::cli::request_file(&self.file, "task export")?;
+        let mut document = JsonFields::parse(&bytes)?;
+        let project_id: String = document.require("project_id")?;
+        ensure!(
+            project_id == session.project,
+            "export belongs to a different project"
+        );
+        let root_task_id: String = document.require("root_task_id")?;
+        let graph_version = document.require("graph_version")?;
+        let _: ConfigObject<swarmit::store::Failure> = document.require("failure")?;
+        let add: Vec<String> = document.require("add_order")?;
+        let delete: Vec<String> = document.require("delete_order")?;
+        ensure!(
+            add.first() == Some(&root_task_id) && add.iter().rev().eq(&delete),
+            "inconsistent export order"
+        );
+        let mut node_versions = BTreeMap::new();
+        let mut tasks = Vec::new();
+        for mut fields in document.objects("tasks")? {
+            let id: String = fields.require("task_id")?;
+            let status: Status = fields.require("status")?;
+            let version = fields.require("node_version")?;
+            let expected = if id == root_task_id {
+                Status::Failed
+            } else {
+                Status::Pending
+            };
+            ensure!(
+                status == expected
+                    && add.get(tasks.len()) == Some(&id)
+                    && node_versions.insert(id.clone(), version).is_none(),
+                "inconsistent task in export"
+            );
+            tasks.push(task(fields, id, true)?);
+        }
+        ensure!(tasks.len() == add.len(), "incomplete export");
+        let body = document.finish(rpc::RebuildTasksRequest {
+            project_id,
+            request_id: session.request_id.clone(),
+            root_task_id,
+            graph_version,
+            node_versions,
+            tasks,
+        })?;
+        session
+            .invoke(
+                &body,
+                |mut client, request| async move { client.rebuild_tasks(request).await },
+                |out, reply, machine| {
+                    saved(
+                        out,
+                        &body.tasks,
+                        reply.graph_version,
+                        reply.mapping,
+                        machine,
+                    )
+                },
+            )
+            .await
+    }
 }
 
-fn task(mut fields: JsonFields<'_>, id: String) -> Result<rpc::BatchTask> {
+fn task(mut fields: JsonFields<'_>, id: String, exported: bool) -> Result<rpc::BatchTask> {
+    let deps = fields.optional("depends_on")?;
+    let scope = fields.optional::<Vec<ConfigObject<Grant>>>("scope")?;
+    ensure!(
+        !exported || (deps.is_some() && scope.is_some()),
+        "missing dependencies or scope in export"
+    );
     let node = rpc::BatchTask {
         id,
         payload: Some(fields.take("payload")?.as_bytes().to_vec()),
-        depends_on: fields.ids("depends_on")?,
-        scope: fields
-            .optional::<Vec<ConfigObject<Grant>>>("scope")?
+        depends_on: deps.unwrap_or_default(),
+        scope: scope
             .unwrap_or_default()
             .into_iter()
             .map(|g| g.0.into())

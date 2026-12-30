@@ -228,6 +228,13 @@ impl MasterService for Master {
         Master::add_tasks(self, request).await
     }
 
+    async fn rebuild_tasks(
+        &self,
+        request: Request<rpc::RebuildTasksRequest>,
+    ) -> Result<Response<rpc::RebuildTasksResponse>, Status> {
+        Master::rebuild_tasks(self, request).await
+    }
+
     async fn delete_task(
         &self,
         request: Request<rpc::DeleteTaskRequest>,

@@ -256,6 +256,26 @@ impl Schedule {
         }
     }
 
+    /// The failed root and all descendants are off the ready queue. Remove
+    /// internal edges wholesale and filter each outside parent's list once.
+    pub(crate) fn retire_blocked(&mut self, ids: &[String]) {
+        let mut parents = std::collections::HashSet::new();
+        for id in ids {
+            let node = self.nodes.remove(id).expect("reviewed task exists");
+            debug_assert!(!node.is_ready());
+            parents.extend(node.dependencies);
+            self.dependents.remove(id);
+        }
+        for parent in parents {
+            if let Some(children) = self.dependents.get_mut(&parent) {
+                children.retain(|child| self.nodes.contains_key(child));
+                if children.is_empty() {
+                    self.dependents.remove(&parent);
+                }
+            }
+        }
+    }
+
     pub(crate) fn leaves(&self) -> impl Iterator<Item = &str> {
         self.nodes
             .keys()
