@@ -1,33 +1,59 @@
+import { ApiError } from "./api.mjs";
+
 // PENDING covers both tasks a Slave can claim and tasks waiting for inputs.
 export function state(task) {
   if (task.status !== "PENDING") return task.status;
   return task.unfinished.length ? "WAITING" : "READY";
 }
 
-export async function readProject(api, previous) {
-  const { result, role, caller_id } = await api.prepare({ method: "GetProjectStatus" }).send();
-  const view = {
-    status: result, role, caller: caller_id,
-    current: [], history: [], byId: new Map(), successors: new Map(), failures: new Map(),
-    counts: { DONE: 0, RUNNING: 0, READY: 0, WAITING: 0, FAILED: 0 },
-  };
-  const failed = new Map();
+function indexTasks(result, previous) {
+  if (result.delta && !previous?.status.cursor) throw new ApiError("INVALID_RESPONSE");
+  const changes = result.delta ? result.tasks : null;
+  if (changes?.length === 0) {
+    const { current, history, byId, successors, failed, counts, status } = previous;
+    result.tasks = status.tasks;
+    result.pending_decisions = status.pending_decisions;
+    return { current, history, byId, successors, failed, counts, changes };
+  }
+
+  // Map replacement preserves creation order. A reset drops all rows from
+  // the old writer, including any remembered history and dependency links.
+  const byId = new Map(result.delta ? previous.byId : []);
+  for (const task of result.tasks) byId.set(task.task_id, task);
+  if (result.delta) result.tasks = Array.from(byId.values());
+  const current = [], history = [], successors = new Map(), failed = new Map();
+  const counts = { DONE: 0, RUNNING: 0, READY: 0, WAITING: 0, FAILED: 0 };
   for (const task of result.tasks) {
-    view.byId.set(task.task_id, task);
     if (task.status === "REPLACED" || task.status === "DELETED") {
-      view.history.push(task);
+      history.push(task);
       continue;
     }
-    view.current.push(task);
-    view.counts[state(task)]++;
+    current.push(task);
+    counts[state(task)]++;
     for (const id of task.depends_on) {
-      if (!view.successors.has(id)) view.successors.set(id, []);
-      view.successors.get(id).push(task.task_id);
+      if (!successors.has(id)) successors.set(id, []);
+      successors.get(id).push(task.task_id);
     }
-    if (role === "admin" && task.status === "FAILED") {
-      failed.set(task.task_id, task.node_version);
-    }
+    if (task.status === "FAILED") failed.set(task.task_id, task.node_version);
   }
+  if (result.delta) {
+    result.pending_decisions = Array.from(failed.keys(), task_id => ({
+      Task: { task_id, needs_answer: byId.get(task_id).needs_answer },
+    }));
+  }
+  return { current, history, byId, successors, failed, counts, changes };
+}
+
+export async function readProject(api, previous) {
+  const { result, role, caller_id } = await api.prepare({
+    method: "GetProjectStatus", updates: true, since: previous?.status.cursor,
+  }).send();
+  const view = {
+    status: result, role, caller: caller_id, failures: new Map(), ...indexTasks(result, previous),
+  };
+  if (role !== "admin") return view;
+  const { failed } = view;
+  if (result.cursor && !result.delta) previous = undefined;
 
   // ListFailedTasks writes a durable receipt. Reuse details for the same
   // failed version, but always derive successors from the live status.

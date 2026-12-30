@@ -18,6 +18,7 @@ mod activity;
 mod artifacts;
 mod attachments;
 mod batch;
+mod dashboard;
 mod delivery;
 mod export;
 mod failures;
@@ -438,6 +439,7 @@ impl Store {
         if cancelled() {
             return Err(crate::artifact::Error::Cancelled.into());
         }
+        tx.execute_batch(include_str!("dashboard.sql"))?;
         tx.commit()?;
         for (project, updates) in expired {
             for update in updates {

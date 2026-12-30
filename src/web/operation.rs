@@ -5,7 +5,11 @@ use super::*;
 #[derive(Deserialize)]
 #[serde(tag = "method", deny_unknown_fields)]
 pub(super) enum Operation {
-    GetProjectStatus {},
+    GetProjectStatus {
+        #[serde(default)]
+        updates: bool,
+        since: Option<String>,
+    },
     GetProjectActivity {},
     GetTaskHistory {
         task_id: String,
@@ -35,7 +39,7 @@ struct FailureList {
 impl Operation {
     pub(super) fn role(&self) -> Role {
         match self {
-            Self::GetProjectStatus {} | Self::GetProjectActivity {} => Role::Member,
+            Self::GetProjectStatus { .. } | Self::GetProjectActivity {} => Role::Member,
             Self::GetTaskHistory { .. }
             | Self::AddTask { .. }
             | Self::ListFailedTasks {}
@@ -45,7 +49,19 @@ impl Operation {
 
     pub(super) async fn run(self, session: Session) -> Result<Response, Error> {
         match self {
-            Self::GetProjectStatus {} => session.execute(|s, c| s.project_status(c)).await,
+            Self::GetProjectStatus {
+                updates: true,
+                since,
+            } => {
+                session
+                    .execute(move |s, c| s.dashboard(c, since.as_deref()))
+                    .await
+            }
+            Self::GetProjectStatus {
+                updates: false,
+                since: None,
+            } => session.execute(|s, c| s.project_status(c)).await,
+            Self::GetProjectStatus { .. } => Err(Error::BAD_INPUT),
             Self::GetProjectActivity {} => session.execute(|s, c| s.project_activity(c)).await,
             Self::GetTaskHistory { task_id } => {
                 session

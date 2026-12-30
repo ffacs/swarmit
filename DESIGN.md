@@ -134,7 +134,9 @@ The Web UI is a read-only dashboard for one project. The Master serves the page 
 
 **Needs attention.** Members can see which tasks failed, whether the Worker asked for help and which successors are blocked. Administrators can [review a failed task](#42-human-intervention) and copy its ID, version, dependencies, failure reason and any question into a conversation with their own agent outside Swarmit.
 
-**Refresh.** Poll `GetProjectStatus` while the dashboard is open. Show failure details from `ListFailedTasks` only when the task ID and version match the current status. Derive successors from the current graph. If a status refresh fails, show the last successful update time and mark the view as stale. Clear restricted information when access is revoked.
+**Refresh.** Web clients can opt into `GetProjectStatus` updates with `updates: true`. Send the returned `cursor` as `since` on the next poll. A fresh or unknown cursor returns a full snapshot. With `delta: true`, replace the returned tasks and their decisions by ID and keep the other rows. The Master also returns direct successors affected by a prerequisite finishing or retiring. A temporary SQLite index stores only the latest revision of each changed task in a watched project. A restart invalidates the cursors. An unchanged poll still checks lease expiry, permissions and completion. The original Web and gRPC requests still return full snapshots.
+
+Show failure details from `ListFailedTasks` only when the task ID and version match the current status. Derive successors from the current graph. If a status refresh fails, show the last successful update time and mark the view as stale. Clear restricted information when access is revoked.
 
 ### 1.7 Deployment and access
 

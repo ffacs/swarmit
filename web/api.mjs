@@ -30,7 +30,9 @@ function validResult(method, result) {
   const id = value => typeof value === "string" && value.length > 0;
   switch (method) {
     case "GetProjectStatus":
-      return Array.isArray(result.tasks) && Array.isArray(result.pending_decisions);
+      return Array.isArray(result.tasks) && Array.isArray(result.pending_decisions)
+        && (result.cursor === undefined && result.delta === undefined ||
+          id(result.cursor) && typeof result.delta === "boolean");
     case "GetProjectActivity":
       return [result.waiting_connections, result.active_leases].every(n => id(n) && /^\d+$/.test(n));
     case "GetTaskHistory":

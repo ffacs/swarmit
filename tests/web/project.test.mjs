@@ -190,3 +190,37 @@ test("execution records belong to one selected task version and use the Master's
   assert.equal(elapsed({ ...attempt, ended_at: "5500" }, "69000"), "500 毫秒");
   assert.equal(elapsed({ ...attempt, started_at: null }, "69000"), "用时未记录");
 });
+
+test("cursor polls merge changed rows and preserve indices on idle ticks", async () => {
+  const update = (cursor, delta, tasks) => Response.json({
+    role: "member", caller_id: "owner",
+    result: { project_id: "survey", graph_version: "5", tasks, pending_decisions: [], cursor, delta },
+  });
+  const parent = { task_id: "pick", status: "RUNNING", depends_on: [] };
+  const ready = { ...waiting, unfinished: [] };
+  const { api, requests } = session(
+    update("writer.0", false, [parent, waiting]),
+    update("writer.0", true, []),
+    update("writer.1", true, [{ ...parent, status: "DONE" }, ready]),
+    update("writer.3", true, [{ ...ready, status: "DELETED" }, { ...ready, task_id: "next" }]),
+    update("restart.0", false, [parent]),
+  );
+  const first = await readProject(api);
+  const idle = await readProject(api, first);
+  assert.equal(idle.byId, first.byId);
+  assert.equal(idle.current, first.current);
+  assert.equal(idle.successors, first.successors);
+  assert.equal(JSON.parse(requests[1]).operation.since, "writer.0");
+  const finished = await readProject(api, idle);
+  assert.equal(finished.counts.DONE, 1);
+  assert.equal(finished.counts.READY, 1);
+  assert.equal(idle.counts.WAITING, 1);
+  const edited = await readProject(api, finished);
+  assert.deepEqual(edited.current.map(t => t.task_id), ["pick", "next"]);
+  assert.equal(edited.history[0].task_id, "write");
+  assert.deepEqual(edited.successors.get("pick"), ["next"]);
+  const fresh = await readProject(api, edited);
+  assert.deepEqual(fresh.current, [parent]);
+  assert.deepEqual(fresh.history, []);
+  assert.equal(fresh.changes, null);
+});

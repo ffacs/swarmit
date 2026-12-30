@@ -103,7 +103,7 @@ async function refresh() {
     // Keep keyboard focus, text selections and scroll position on idle polls.
     const changed = !view || view.role !== next.role ||
       view.detailError !== next.detailError || view.failures.size !== next.failures.size ||
-      JSON.stringify(view.status.tasks) !== JSON.stringify(next.status.tasks);
+      next.changes?.length !== 0;
     view = next;
     byId("stale").textContent = "";
     byId("updated").classList.remove("offline");
@@ -111,7 +111,7 @@ async function refresh() {
     renderSummary();
     if (changed) showTasks(mode, selected);
     else if (byId("attempts")?.dataset.refresh === "true") {
-      loadAttempts(view.status.tasks.find(t => t.task_id === selected), byId("attempts"));
+      loadAttempts(view.byId.get(selected), byId("attempts"));
     }
   }
   byId("reload").disabled = false;

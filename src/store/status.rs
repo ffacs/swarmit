@@ -116,47 +116,78 @@ impl Store {
         call.authorize(Role::Member)?;
         let observed_at = self.reclaim_due(call.project)?;
         let db = self.db.transaction()?;
-        let graph_version = db
-            .query_row(
-                "SELECT graph_version FROM projects WHERE project_id=?1",
-                [call.project],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        let tasks = tasks(&db, call.project)?;
-        let mut pending_decisions = Vec::new();
-        for task in &tasks {
-            if task.status == Status::Failed {
-                pending_decisions.push(Decision::Task {
-                    task_id: task.task_id.clone(),
-                    needs_answer: task.needs_answer,
-                });
-            }
-        }
-        let project_complete = complete(&db, call.project)?;
+        let status = snapshot(&db, call.project, observed_at, tasks(&db, call.project)?)?;
         db.commit()?;
-        Ok(ProjectStatus {
-            project_id: call.project.to_owned(),
-            observed_at,
-            graph_version,
-            project_complete,
-            pending_decisions,
-            tasks,
-        })
+        Ok(status)
     }
 }
 
+pub(super) fn snapshot(
+    db: &Connection,
+    project: &str,
+    observed_at: i64,
+    tasks: Vec<TaskStatus>,
+) -> Result<ProjectStatus> {
+    let graph_version = db
+        .query_row(
+            "SELECT graph_version FROM projects WHERE project_id=?1",
+            [project],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let mut pending_decisions = Vec::new();
+    for task in &tasks {
+        if task.status == Status::Failed {
+            pending_decisions.push(Decision::Task {
+                task_id: task.task_id.clone(),
+                needs_answer: task.needs_answer,
+            });
+        }
+    }
+    let project_complete = complete(db, project)?;
+    Ok(ProjectStatus {
+        project_id: project.to_owned(),
+        observed_at,
+        graph_version,
+        project_complete,
+        pending_decisions,
+        tasks,
+    })
+}
+
 pub(super) fn tasks(db: &Connection, project: &str) -> Result<Vec<TaskStatus>> {
-    let mut rows = db.prepare(
+    selected_tasks(db, project, None)
+}
+
+// Restrict all three indexed lookups to the same set. An unchanged poll
+// never prepares or scans any of the task, edge or replacement queries.
+pub(super) fn selected_tasks(
+    db: &Connection,
+    project: &str,
+    ids: Option<&str>,
+) -> Result<Vec<TaskStatus>> {
+    if ids == Some("[]") {
+        return Ok(Vec::new());
+    }
+    let query = |sql: &str, key: &str, order: &str| {
+        let filter = if ids.is_some() {
+            format!(" AND {key} IN (SELECT value FROM json_each(?2))")
+        } else {
+            String::new()
+        };
+        db.prepare_cached(&format!("{sql}{filter} {order}"))
+    };
+    let args = || rusqlite::params_from_iter(std::iter::once(project).chain(ids));
+    let mut rows = query(
         "SELECT t.task_id,t.node_version,t.status,t.status='FAILED' AND COALESCE((
             SELECT a.help_request IS NOT NULL FROM attempts a
             WHERE a.project_id=t.project_id AND a.task_id=t.task_id ORDER BY a.node_version DESC LIMIT 1
          ),0),n.name FROM tasks t LEFT JOIN task_names n USING(project_id,task_id)
-         WHERE t.project_id=?1 ORDER BY t.creation_order",
+         WHERE t.project_id=?1", "t.task_id", "ORDER BY t.creation_order",
     )?;
     let mut tasks = rows
-        .query_map([project], |r| {
+        .query_map(args(), |r| {
             Ok(TaskStatus {
                 task_id: r.get(0)?,
                 node_version: r.get(1)?,
@@ -173,12 +204,14 @@ pub(super) fn tasks(db: &Connection, project: &str) -> Result<Vec<TaskStatus>> {
         .iter_mut()
         .map(|task| (task.task_id.clone(), task))
         .collect();
-    let mut edges = db.prepare(
+    let mut edges = query(
         "SELECT e.task_id,e.depends_on,p.status FROM dependencies e
          JOIN tasks p ON p.project_id=e.project_id AND p.task_id=e.depends_on
-         WHERE e.project_id=?1 AND p.status NOT IN ('DELETED','REPLACED') ORDER BY e.task_id,e.depends_on",
+         WHERE e.project_id=?1 AND p.status NOT IN ('DELETED','REPLACED')",
+        "e.task_id",
+        "ORDER BY e.task_id,e.depends_on",
     )?;
-    let mut rows = edges.query([project])?;
+    let mut rows = edges.query(args())?;
     while let Some(r) = rows.next()? {
         let task = index
             .get_mut(&r.get::<_, String>(0)?)
@@ -189,9 +222,12 @@ pub(super) fn tasks(db: &Connection, project: &str) -> Result<Vec<TaskStatus>> {
         }
         task.depends_on.push(dep);
     }
-    let mut replacements =
-        db.prepare("SELECT parent_id,local_id,child_id FROM replacements WHERE project_id=?1")?;
-    let mut rows = replacements.query([project])?;
+    let mut replacements = query(
+        "SELECT parent_id,local_id,child_id FROM replacements WHERE project_id=?1",
+        "parent_id",
+        "",
+    )?;
+    let mut rows = replacements.query(args())?;
     while let Some(r) = rows.next()? {
         let task = index
             .get_mut(&r.get::<_, String>(0)?)
