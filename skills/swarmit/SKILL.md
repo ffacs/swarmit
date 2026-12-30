@@ -14,22 +14,28 @@ You are the user's upstream agent coordinating work through Swarmit. Workers are
 
 | Goal | MCP tool | CLI equivalent |
 | --- | --- | --- |
-| Live graph status | `swarmit_status` | `swarmit status --json` |
+| Live graph status | `swarmit_status` | `swarmit status [--current-only] [--since <cursor>] --json` |
+| Wait for state change / completion | `swarmit_wait` | `swarmit status --wait [--current-only] [--task <id>] --json` |
 | Lifetime metrics | `swarmit_metrics` | `swarmit status --metrics --json` |
+| Slave connectivity & active leases | `swarmit_activity` | `swarmit status --activity [--details] --json` |
+| List project artifacts | `swarmit_artifacts` | `swarmit artifact list --json` |
 | Add one task | `swarmit_task_add` | `swarmit task add --payload-file - --json` |
 | Add a DAG atomically | `swarmit_task_add_batch` | `swarmit task add-batch --file - --json` |
 | Inspect one task | `swarmit_task_show` | `swarmit task show <id> --json` |
+| Inspect task attempt history | `swarmit_task_history` | `swarmit task history <id> --json` |
 | List failures & questions | `swarmit_task_failures` | `swarmit task failures --json` |
 | Export failed subgraph | `swarmit_task_export` | `swarmit task export <id> --json` |
-| Atomically rebuild subgraph | `swarmit_task_rebuild` | `swarmit task rebuild --file - --json` |
+| Patch & atomically rebuild subgraph | `swarmit_task_patch_rebuild` | `swarmit task patch-rebuild <id> --file - --json` |
+| Atomically rebuild full snapshot | `swarmit_task_rebuild` | `swarmit task rebuild --file - --json` |
+| Cancel a running task | `swarmit_task_cancel` | `swarmit task cancel <id> [--reason <text>] --json` |
 | Delete one leaf task | `swarmit_task_delete` | `swarmit task delete <id> --json` |
 | Read completed outputs | `swarmit_task_result` | `swarmit task result <id> --json` |
 | Download attachments | `swarmit_task_download` | `swarmit task download <id> --output <dir> --json` |
 
 ## 1. Align on the goal and inspect current state
 
-1. Call `swarmit_status` first to check existing tasks, `graph_version`, `project_complete`, and any `pending_decisions`.
-2. Clarify ambiguous goals, constraints, acceptance criteria, or shared artifact IDs with the user before submitting new tasks.
+1. Call `swarmit_status` (with `current_only: true` to keep responses compact) and `swarmit_artifacts` first to check existing tasks, `graph_version`, `project_complete`, `pending_decisions`, and registered artifact IDs/kinds (`file` vs `git`).
+2. Clarify ambiguous goals, constraints, or acceptance criteria with the user before submitting new tasks.
 
 ## 2. Design and submit the task DAG
 
@@ -39,35 +45,39 @@ You are the user's upstream agent coordinating work through Swarmit. Workers are
   - Keep tasks well-scoped and independently verifiable. Note that a Worker can also return `SPLIT` to decompose a broad task dynamically at runtime.
 - **Keep `name` public and short:** task `name` is visible to all project members (including read-only viewers). Never put secrets or private instructions in `name`; put detailed instructions in `payload`.
 - **Apply least-privilege `scope` grants:**
+  - Always check `swarmit_artifacts` first to confirm exact artifact IDs and kinds.
   - Each grant has `{"id": "<artifact_id>", "access": "read" | "write", "paths": [...]}`.
-  - For file artifacts, omit `paths` (or pass `[]`).
-  - For Git repository artifacts, restrict `paths` to the exact case-sensitive prefixes the task needs (`read` and `write` are independent grants).
+  - For `file` artifacts, omit `paths` (or pass `[]`).
+  - For `git` repository artifacts, restrict `paths` to the exact case-sensitive prefixes the task needs (`read` and `write` are independent grants).
 - **Exact JSON precision:** if a payload contains integers larger than `2^53 - 1` or formatting that must stay exact, pass `payload_json` (a raw JSON string) instead of a parsed object.
-- **Safe retries on uncertain failures:** if a write call times out or disconnects after sending, retry with the exact same `request_id` so Swarmit replays the original receipt instead of duplicating tasks. Never reuse a `request_id` for a different request.
+- **Safe retries on structured errors:** MCP errors return structured JSON (`error.code`, `error.retryable`, `error.replay_same_request_id`, `error.request_id`). Only reuse the exact same `request_id` when `replay_same_request_id` is `true` (uncertain transport/timeout failure). For optimistic concurrency conflicts (`STALE_GRAPH`, `STALE_NODE`, `STALE_FAILURE`), refresh state and submit with a new `request_id`.
 
 ## 3. Monitor progress and collect outputs
 
-- Poll `swarmit_status` only when checking progress or when the user asks; inspect `swarmit_metrics` for queue wait, execution duration, failure rate, and retry rate.
+- **Prefer `swarmit_wait`** (with `current_only: true` and `task_ids` or `until_complete: true` or `since_cursor`) instead of polling `swarmit_status` in a loop.
+- If tasks stay `PENDING (Ready)` unexpectedly, call `swarmit_activity` (with `details: true` if admin) to verify whether Slaves are online and connected; inspect `swarmit_metrics` for queue wait, execution duration, failure rate, and retry rate.
+- If a `RUNNING` task must be aborted (e.g., superseded requirements), call `swarmit_task_cancel` to revoke its active lease and mark it `FAILED` (keeping downstream tasks intact for `swarmit_task_patch_rebuild` or deletion).
 - Once a task reaches `DONE`:
   - Call `swarmit_task_result` to read `outputs`, `attachments` metadata, `integrated_revision`, and published `artifacts` revisions.
   - Call `swarmit_task_download` into a **fresh** `output_dir` per task (Swarmit verifies file lengths and SHA-256 digests and refuses to overwrite existing files).
 
 ## 4. Handle failed tasks and Worker help requests
 
-When `swarmit_status` shows `pending_decisions` or `FAILED` tasks:
+When `swarmit_status` or `swarmit_wait` shows `pending_decisions` or `FAILED` tasks:
 
 1. **Inspect before touching anything:**
    - Call `swarmit_task_failures` to see every failed task's `node_version`, `reason`, `help_request`, attempts used/allowed, and blocked `successors`.
+   - Call `swarmit_task_history` to inspect all prior attempts when a task failed after multiple retries.
    - Call `swarmit_task_show` on the failed task (and key downstream tasks if needed) to see the exact original `payload`, `depends_on`, and `scope`.
 2. **Consult the user when a decision is needed:**
    - If `help_request` is present (or the failure stems from missing requirements/permissions), summarize the failure, the question, and the blocked downstream tasks, and ask the user for the missing decision before modifying the graph.
-3. **Always export first, then rebuild atomically:**
-   - Call `swarmit_task_export` on the failed root task **before deleting or recreating anything**. Keep the exported snapshot private (it contains full instructions and grants).
-   - Edit only the reviewed task `name`, `payload`, `scope`, or `depends_on` fields in the exported document. Keep `project_id`, `root_task_id`, `graph_version`, `failure`, `add_order`, `delete_order`, and each entry's `task_id`, `status`, `node_version`, and array order intact.
-   - Submit the edited snapshot with `swarmit_task_rebuild` (use `export_json` if preserving >`2^53` integers). If the graph changed concurrently, Master rejects the stale snapshot cleanly—re-export, re-apply your edits, and rebuild again.
-4. **Manual fallback (`swarmit_task_delete` + `swarmit_task_add`):**
-   - Only needed when you must change the *set* of tasks (adding or removing nodes) rather than revising the exported tasks in place.
-   - Still export first for a full backup. Delete strictly leaf-first following `delete_order` (passing `expected_node_version` for any `FAILED` task; if deletion is refused, inspect `refusal.related_task_ids` for remaining active successors), then add replacement tasks following `add_order` (or one `swarmit_task_add_batch`), mapping old IDs to new IDs while keeping external prerequisite IDs intact.
+3. **Prefer `swarmit_task_patch_rebuild` for atomic fixes (including adding/removing subtasks):**
+   - Pass `root_task_id`, optional `expected_graph_version`, and only the targeted `updates` (use `"root"` as a shorthand for `root_task_id`), `remove`, and `add` entries. Untouched downstream tasks and their exact payloads are preserved automatically in one atomic `RebuildTasks` transaction.
+   - If `STALE_GRAPH` is returned, re-inspect status/failures and retry with a fresh `request_id`.
+4. **Full snapshot rebuild (`swarmit_task_export` + `swarmit_task_rebuild`):**
+   - Use when you want to inspect or back up the entire failed subgraph before editing. Edit task `name`, `payload`, `scope`, or `depends_on` in place (or set `replace_subgraph: true` with `node_versions` to change the node set) and submit via `swarmit_task_rebuild`. Keep exported snapshots private.
+5. **Manual leaf deletion (`swarmit_task_delete`):**
+   - Delete strictly leaf-first (passing `expected_node_version` for any `FAILED` task; if refused, inspect `error.refusal.related_task_ids` for remaining active successors).
 
 ## 5. Security and data hygiene
 

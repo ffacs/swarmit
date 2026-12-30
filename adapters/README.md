@@ -23,9 +23,9 @@ temporary file cleanup outside the attempt workspace.
 | Backend | Roles | Status |
 | --- | --- | --- |
 | `codex` | `worker`, `maintainer` | Implemented (`codex exec` with `--skip-git-repo-check`, `--ephemeral`, `--output-schema`, `-o`) |
+| `claude` | `worker`, `maintainer` | Implemented (`claude -p` with `--output-format json`, `--json-schema`, `--permission-mode`) |
+| `gemini` | `worker`, `maintainer` | Implemented (`gemini -p` with `--output-format json`, `--approval-mode`) |
 | `noop` | `maintainer` | Implemented (returns `{"operations":[]}` without invoking an AI model) |
-| `claude` | — | Reserved extension slot |
-| `gemini` | — | Reserved extension slot |
 
 ## Quick start with Codex
 
@@ -87,8 +87,8 @@ export SWARMIT_TOKEN_FILE=.swarmit/codex/admin.swarmit-token
 
 Pass options via `args` in `slave.json` or `master.json`:
 
-- `--backend <codex|noop>` (default: `codex`)
-- `--bin <path>` / `--codex-bin <path>`: custom executable path
+- `--backend <codex|claude|gemini|noop>` (default: `codex`)
+- `--bin <path>` / `--codex-bin <path>` / `--claude-bin <path>` / `--gemini-bin <path>`: custom executable path
 - `--model <model>`: model override (e.g. `gpt-5.4`)
 - `--effort <level>`: reasoning effort override (e.g. `medium`, `high`)
 - `--sandbox <read-only|workspace-write|danger-full-access>`: defaults to

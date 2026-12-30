@@ -10,11 +10,14 @@ import {
   ProtocolError,
   buildPrompt,
   extractJsonObject,
+  fenceFor,
   parseAgentRequest,
   validateAndEncodeResponse,
 } from "../../adapters/lib/protocol.mjs";
 import { MAINTAINER_SCHEMA, WORKER_SCHEMA } from "../../adapters/lib/schemas.mjs";
+import { buildClaudeArgs, extractClaudeOutput } from "../../adapters/lib/backends/claude.mjs";
 import { buildCodexArgs } from "../../adapters/lib/backends/codex.mjs";
+import { buildGeminiArgs, extractGeminiOutput } from "../../adapters/lib/backends/gemini.mjs";
 import { getBackend, listBackends } from "../../adapters/lib/backends/index.mjs";
 import { parseCliArgs } from "../../adapters/swarmit-agent.mjs";
 
@@ -487,6 +490,204 @@ writeFileSync(outPath, JSON.stringify({
     });
     assert.equal(noopWorker.code, 0);
     assert.equal(JSON.parse(noopWorker.stdout).outcome, "FAILURE");
+  } finally {
+    await rm(fixtureDir, { recursive: true, force: true });
+  }
+});
+
+test("buildPrompt decouples schema mode from raw wire examples and uses dynamic backtick fences", () => {
+  const req = parseAgentRequest(
+    JSON.stringify({
+      role: "worker",
+      system_prompt: [
+        "Carry out the payload using direct inputs.",
+        '{"outcome":"SUCCESS","outputs":null,"files":[],"artifacts":[]} requires outputs.',
+        'Each new task has {"id":"local-id","depends_on":[],"payload":null,"scope":[]}.',
+      ].join("\n"),
+      context: {
+        task_id: "t-md",
+        payload: "Analyze ```js\nconsole.log(1)\n``` and ````md\nhi\n````",
+      },
+      tools: [],
+    }),
+  );
+
+  assert.equal(fenceFor("plain"), "```");
+  assert.equal(fenceFor("has ``` code"), "````");
+  assert.equal(fenceFor("has ```` code"), "`````");
+
+  const schemaPrompt = buildPrompt(req, { mode: "schema" });
+  assert.ok(schemaPrompt.includes("Carry out the payload using direct inputs."));
+  assert.equal(schemaPrompt.includes('{"outcome":"SUCCESS","outputs":null'), false);
+  assert.ok(schemaPrompt.includes("outputs_json"));
+  assert.ok(schemaPrompt.includes("`````json\n"));
+
+  const rawPrompt = buildPrompt(req, { mode: "raw" });
+  assert.ok(rawPrompt.includes('{"outcome":"SUCCESS","outputs":null'));
+  assert.ok(rawPrompt.includes("`````json\n"));
+});
+
+test("validateAndEncodeResponse supports ProposedTask.name and tolerant normalization", () => {
+  // Schema mode accepts named subtasks and object-valued outputs_json
+  const normalized = validateAndEncodeResponse(
+    "worker",
+    {
+      outcome: "SUCCESS",
+      outputs_json: { ok: true, count: 3 },
+      files: [],
+      artifacts: [],
+      reason: null,
+      help_request: null,
+      tasks: null,
+    },
+    { mode: "schema" },
+  );
+  assert.deepEqual(JSON.parse(normalized), {
+    outcome: "SUCCESS",
+    outputs: { ok: true, count: 3 },
+  });
+
+  const namedSplit = validateAndEncodeResponse(
+    "worker",
+    {
+      outcome: "SPLIT",
+      outputs_json: null,
+      files: null,
+      artifacts: null,
+      reason: null,
+      help_request: null,
+      tasks: [
+        {
+          id: "s1",
+          name: "Step one",
+          depends_on: [],
+          payload_json: '{"a":1}',
+          scope: [],
+        },
+      ],
+    },
+    { mode: "schema" },
+  );
+  assert.deepEqual(JSON.parse(namedSplit), {
+    outcome: "SPLIT",
+    tasks: [{ id: "s1", name: "Step one", depends_on: [], payload: { a: 1 } }],
+  });
+
+  // Raw mode tolerates null unused siblings while rejecting unknown keys
+  const rawWithNulls = validateAndEncodeResponse(
+    "worker",
+    {
+      outcome: "FAILURE",
+      reason: "blocked",
+      help_request: null,
+      outputs: null,
+      files: null,
+      artifacts: null,
+      tasks: null,
+    },
+    { mode: "raw" },
+  );
+  assert.deepEqual(JSON.parse(rawWithNulls), {
+    outcome: "FAILURE",
+    reason: "blocked",
+  });
+});
+
+test("claude and gemini backends build expected CLI args and execute end-to-end", async () => {
+  const cArgs = buildClaudeArgs({
+    role: "maintainer",
+    schemaJson: "{}",
+    model: "claude-sonnet-4-6",
+  });
+  assert.ok(cArgs.includes("-p"));
+  assert.ok(cArgs.includes("plan"));
+  assert.ok(cArgs.includes("--tools"));
+  assert.ok(cArgs.includes("--model"));
+  assert.deepEqual(
+    extractClaudeOutput(JSON.stringify({ structured_output: { outcome: "SUCCESS" } })),
+    { outcome: "SUCCESS" },
+  );
+
+  const gArgs = buildGeminiArgs({
+    role: "worker",
+    model: "gemini-2.5-pro",
+  });
+  assert.ok(gArgs.includes("-p"));
+  assert.ok(gArgs.includes("auto_edit"));
+  assert.ok(gArgs.includes("-m"));
+  assert.equal(
+    extractGeminiOutput(JSON.stringify({ response: '{"outcome":"SUCCESS","outputs":1}' })),
+    '{"outcome":"SUCCESS","outputs":1}',
+  );
+
+  const fixtureDir = await mkdtemp(path.join(os.tmpdir(), "swarmit-backends-test-"));
+  const mockClaude = path.join(fixtureDir, "mock-claude.mjs");
+  const mockGemini = path.join(fixtureDir, "mock-gemini.mjs");
+  try {
+    await writeFile(
+      mockClaude,
+      `#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+readFileSync(0, "utf8");
+process.stdout.write(JSON.stringify({
+  type: "result",
+  is_error: false,
+  structured_output: {
+    outcome: "SPLIT",
+    outputs_json: null,
+    files: null,
+    artifacts: null,
+    reason: null,
+    help_request: null,
+    tasks: [{ id: "c1", name: "Claude subtask", depends_on: [], payload_json: '{"x":1}', scope: [] }]
+  }
+}));
+`,
+      { encoding: "utf8", mode: 0o755 },
+    );
+    await chmod(mockClaude, 0o755);
+
+    await writeFile(
+      mockGemini,
+      `#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+readFileSync(0, "utf8");
+process.stdout.write(JSON.stringify({
+  response: '\`\`\`json\\n{"outcome":"SUCCESS","outputs":{"from":"gemini"},"files":[],"artifacts":[]}\\n\`\`\`'
+}));
+`,
+      { encoding: "utf8", mode: 0o755 },
+    );
+    await chmod(mockGemini, 0o755);
+
+    const workerRequest = JSON.stringify({
+      role: "worker",
+      system_prompt: "Execute.",
+      context: { task_id: "t-1", payload: true },
+      tools: [],
+    });
+
+    const claudeRes = await runAdapter(
+      ["--backend", "claude", "--claude-bin", mockClaude],
+      workerRequest,
+      { cwd: fixtureDir },
+    );
+    assert.equal(claudeRes.code, 0, claudeRes.stderr);
+    assert.deepEqual(JSON.parse(claudeRes.stdout), {
+      outcome: "SPLIT",
+      tasks: [{ id: "c1", name: "Claude subtask", depends_on: [], payload: { x: 1 } }],
+    });
+
+    const geminiRes = await runAdapter(
+      ["--backend", "gemini", "--gemini-bin", mockGemini],
+      workerRequest,
+      { cwd: fixtureDir },
+    );
+    assert.equal(geminiRes.code, 0, geminiRes.stderr);
+    assert.deepEqual(JSON.parse(geminiRes.stdout), {
+      outcome: "SUCCESS",
+      outputs: { from: "gemini" },
+    });
   } finally {
     await rm(fixtureDir, { recursive: true, force: true });
   }

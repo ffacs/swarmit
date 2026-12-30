@@ -1,31 +1,17 @@
 // Codex CLI (`codex exec`) backend for Swarmit Worker and Maintainer roles.
-import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import { buildPrompt } from "../protocol.mjs";
 import { schemaForRole } from "../schemas.mjs";
+import { runProcess, summarizeDiagnostic } from "./process.mjs";
 
 const VALID_SANDBOXES = new Set([
   "read-only",
   "workspace-write",
   "danger-full-access",
 ]);
-
-const MAX_DIAG_BYTES = 8192;
-
-function appendBounded(current, chunk) {
-  const next = current + chunk.toString("utf8");
-  if (next.length <= MAX_DIAG_BYTES) return next;
-  return next.slice(next.length - MAX_DIAG_BYTES);
-}
-
-function summarizeDiagnostic(stderr, stdout) {
-  const text = (stderr.trim() || stdout.trim()).replace(/\s+/g, " ");
-  if (!text) return "";
-  return text.length > 240 ? `${text.slice(0, 237)}...` : text;
-}
 
 export function buildCodexArgs({
   role,
@@ -67,75 +53,6 @@ export function buildCodexArgs({
   }
   args.push("-");
   return args;
-}
-
-function runProcess(bin, args, { cwd, prompt, env, signal }) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, {
-      cwd,
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let killTimer = null;
-
-    const cleanup = () => {
-      if (killTimer) {
-        clearTimeout(killTimer);
-        killTimer = null;
-      }
-      if (signal) {
-        signal.removeEventListener("abort", onAbort);
-      }
-    };
-
-    const onAbort = () => {
-      child.kill("SIGTERM");
-      killTimer = setTimeout(() => {
-        child.kill("SIGKILL");
-      }, 2000);
-      killTimer.unref();
-    };
-
-    if (signal) {
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-    }
-
-    child.stdout.on("data", (chunk) => {
-      stdout = appendBounded(stdout, chunk);
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr = appendBounded(stderr, chunk);
-    });
-    child.stdin.on("error", (error) => {
-      if (error.code !== "EPIPE") {
-        stderr = appendBounded(stderr, Buffer.from(`stdin error: ${error.message}\n`));
-      }
-    });
-
-    child.on("error", (error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error(`Failed to launch ${bin}: ${error.message}`));
-    });
-
-    child.on("close", (code, termSignal) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ code, termSignal, stdout, stderr });
-    });
-
-    child.stdin.end(prompt, "utf8");
-  });
 }
 
 export const codexBackend = {

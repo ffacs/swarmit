@@ -6,7 +6,9 @@
 //     run(request, options): Promise<string | object>
 //   }
 
+import { claudeBackend } from "./claude.mjs";
 import { codexBackend } from "./codex.mjs";
+import { geminiBackend } from "./gemini.mjs";
 
 const noopBackend = {
   name: "noop",
@@ -20,23 +22,11 @@ const noopBackend = {
   },
 };
 
-function reservedCliBackend(name, cliHint) {
-  return {
-    name,
-    outputMode: "raw",
-    async run() {
-      throw new Error(
-        `Backend "${name}" is reserved but not yet implemented. Add adapters/lib/backends/${name}.mjs wrapping ${cliHint} and register it in adapters/lib/backends/index.mjs.`,
-      );
-    },
-  };
-}
-
 const BACKENDS = new Map([
   ["codex", codexBackend],
   ["noop", noopBackend],
-  ["claude", reservedCliBackend("claude", "`claude -p`")],
-  ["gemini", reservedCliBackend("gemini", "`gemini -p`")],
+  ["claude", claudeBackend],
+  ["gemini", geminiBackend],
 ]);
 
 export function getBackend(name) {

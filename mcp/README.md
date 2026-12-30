@@ -27,9 +27,13 @@ outputs and attachments from a Swarmit Master.
 
 | Tool | Swarmit CLI equivalent | Role needed |
 | --- | --- | --- |
-| `swarmit_status` | `swarmit status --json` | member or admin |
+| `swarmit_status` | `swarmit status [--current-only] [--since <cursor>] --json` | member or admin |
+| `swarmit_wait` | `swarmit status --wait ... --json` | member or admin |
 | `swarmit_metrics` | `swarmit status --metrics --json` | member or admin |
+| `swarmit_activity` | `swarmit status --activity [--details] --json` | member (`--details`: admin) |
+| `swarmit_artifacts` | `swarmit artifact list --json` | member or admin |
 | `swarmit_task_show` | `swarmit task show <id> --json` | admin |
+| `swarmit_task_history` | `swarmit task history <id> --json` | admin |
 | `swarmit_task_failures` | `swarmit task failures --json` | admin |
 | `swarmit_task_export` | `swarmit task export <id> --json` | admin |
 | `swarmit_task_result` | `swarmit task result <id> --json` | admin |
@@ -40,14 +44,18 @@ outputs and attachments from a Swarmit Master.
 | --- | --- | --- |
 | `swarmit_task_add` | `swarmit task add --payload-file - --json` | admin |
 | `swarmit_task_add_batch` | `swarmit task add-batch --file - --json` | admin |
+| `swarmit_task_patch_rebuild` | `swarmit task patch-rebuild <id> --file - --json` | admin |
 | `swarmit_task_rebuild` | `swarmit task rebuild --file - --json` | admin |
+| `swarmit_task_cancel` | `swarmit task cancel <id> [--reason <text>] --json` | admin |
 | `swarmit_task_delete` | `swarmit task delete <id> --json` | admin |
 | `swarmit_task_download` | `swarmit task download <id> --output <dir> --json` | admin |
 
-For `swarmit_task_add`, `swarmit_task_add_batch`, and `swarmit_task_rebuild`,
-exact JSON strings (`payload_json` / `export_json`) are supported alongside
-parsed JSON objects so integers above `2^53` and exact JSON formatting are
-preserved byte-for-byte.
+For `swarmit_task_add`, `swarmit_task_add_batch`, `swarmit_task_patch_rebuild`,
+and `swarmit_task_rebuild`, exact JSON strings (`payload_json` / `export_json`)
+are supported alongside parsed JSON objects so integers above `2^53` and exact
+JSON formatting are preserved byte-for-byte. Errors are returned as structured
+JSON (`error.code`, `error.retryable`, `error.replay_same_request_id`,
+`error.request_id`, `error.message`, and optional `error.refusal`).
 
 ## Configuration examples
 

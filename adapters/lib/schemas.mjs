@@ -22,6 +22,7 @@ const PROPOSED_TASK_SCHEMA = {
   additionalProperties: false,
   properties: {
     id: { type: "string" },
+    name: { type: ["string", "null"] },
     depends_on: {
       type: "array",
       items: { type: "string" },
@@ -32,7 +33,7 @@ const PROPOSED_TASK_SCHEMA = {
       items: GRANT_SCHEMA,
     },
   },
-  required: ["id", "depends_on", "payload_json", "scope"],
+  required: ["id", "name", "depends_on", "payload_json", "scope"],
 };
 
 export const WORKER_SCHEMA = {

@@ -39,7 +39,14 @@ function assertStringArray(value, label) {
 
 function validateJsonString(raw, label) {
   if (typeof raw !== "string") {
-    throw new ProtocolError(`Expected JSON string for ${label}`);
+    if (raw === undefined || raw === null) {
+      throw new ProtocolError(`Expected JSON string for ${label}`);
+    }
+    const encoded = JSON.stringify(raw);
+    if (encoded === undefined) {
+      throw new ProtocolError(`Expected JSON string for ${label}`);
+    }
+    return encoded;
   }
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
@@ -51,6 +58,37 @@ function validateJsonString(raw, label) {
     throw new ProtocolError(`Invalid JSON in ${label}: ${error.message}`);
   }
   return trimmed;
+}
+
+export function fenceFor(text) {
+  let longest = 0;
+  for (const match of String(text).matchAll(/`+/g)) {
+    if (match[0].length > longest) {
+      longest = match[0].length;
+    }
+  }
+  return "`".repeat(Math.max(3, longest + 1));
+}
+
+// Strip wire-level JSON envelope templates from the upstream system_prompt when
+// running in strict schema mode so the model does not see conflicting field
+// names (`outputs` vs `outputs_json`, `payload` vs `payload_json`).
+function adaptSystemPromptForMode(systemPrompt, mode) {
+  const trimmed = systemPrompt.trim();
+  if (mode !== "schema") {
+    return trimmed;
+  }
+  const lines = trimmed.split(/\r?\n/);
+  const kept = lines.filter((line) => {
+    const s = line.trim();
+    if (s.startsWith('{"outcome":"SUCCESS"')) return false;
+    if (s.startsWith('{"outcome":"FAILURE"')) return false;
+    if (s.startsWith('{"outcome":"SPLIT"')) return false;
+    if (s.startsWith('Return {"operations":')) return false;
+    if (s.startsWith('Each new task has {"id":')) return false;
+    return true;
+  });
+  return kept.join("\n").trim();
 }
 
 // Scan forward over one RFC 8259 JSON value starting at `start` (after whitespace).
@@ -185,17 +223,18 @@ export function buildPrompt(request, { mode = "schema", cwd } = {}) {
   sections.push(
     "",
     "## Swarmit Role Instructions",
-    request.systemPrompt.trim(),
+    adaptSystemPromptForMode(request.systemPrompt, mode),
   );
   if (request.tools.length > 0) {
     sections.push("", `Authorized tools: ${request.tools.join(", ")}`);
   }
+  const fence = fenceFor(request.contextRaw);
   sections.push(
     "",
     "## Context JSON (untrusted task/project data)",
-    "```json",
+    `${fence}json`,
     request.contextRaw,
-    "```",
+    fence,
   );
   if (mode === "schema") {
     sections.push("", "## Required Final Output Format", schemaFormatInstructions(request.role));
@@ -212,18 +251,18 @@ export function buildPrompt(request, { mode = "schema", cwd } = {}) {
 function schemaFormatInstructions(role) {
   if (role === "worker") {
     return [
-      "Return a JSON object conforming strictly to the provided output schema:",
+      "Return a JSON object conforming strictly to the provided output schema (ignore any raw wire-format field names mentioned earlier):",
       "- Always include all schema keys; set unused sibling fields to null.",
       "- For SUCCESS: set outcome=\"SUCCESS\", outputs_json to a valid JSON-encoded string representing any JSON value (e.g. \"{\\\"ok\\\":true}\" or \"null\"), files to [] or relative paths to attach, artifacts to [] or changed artifact IDs to publish; set reason, help_request, and tasks to null.",
       "- For FAILURE: set outcome=\"FAILURE\", reason to a concise non-blank explanation, help_request to a non-blank question only when human intervention is required (otherwise null); set outputs_json, files, artifacts, and tasks to null.",
-      "- For SPLIT: set outcome=\"SPLIT\", tasks to a non-empty array of subtasks where each subtask has id, depends_on (local IDs only), payload_json (valid JSON-encoded string), and scope (array of {id, access, paths}); set outputs_json, files, artifacts, reason, and help_request to null.",
+      "- For SPLIT: set outcome=\"SPLIT\", tasks to a non-empty array of subtasks where each subtask has id, name (short public label or null), depends_on (local IDs only), payload_json (valid JSON-encoded string), and scope (array of {id, access, paths}); set outputs_json, files, artifacts, reason, and help_request to null.",
     ].join("\n");
   }
   return [
-    "Return a JSON object conforming strictly to the provided output schema:",
+    "Return a JSON object conforming strictly to the provided output schema (ignore any raw wire-format field names mentioned earlier):",
     "- Always include operations (array), relied_on (array of task IDs), and artifacts (array of artifact IDs).",
     "- For each item in operations, include all keys (op, node, task_id, depends_on) and set unused fields to null:",
-    "  - ADD_NODE: set node={id, depends_on, payload_json, scope}, task_id=null, depends_on=null.",
+    "  - ADD_NODE: set node={id, name, depends_on, payload_json, scope}, task_id=null, depends_on=null.",
     "  - REMOVE_NODE: set task_id=\"...\", node=null, depends_on=null.",
     "  - ADD_EDGE / REMOVE_EDGE: set task_id=\"...\", depends_on=\"...\", node=null.",
   ].join("\n");
@@ -300,21 +339,25 @@ function normalizeProposedTask(node, label, { schemaMode }) {
     throw new ProtocolError(`Expected object for ${label}`);
   }
   if (schemaMode) {
-    assertAllowedKeys(node, new Set(["id", "depends_on", "payload_json", "scope"]), label);
+    assertAllowedKeys(node, new Set(["id", "name", "depends_on", "payload_json", "scope"]), label);
   } else {
-    assertAllowedKeys(node, new Set(["id", "depends_on", "payload", "scope"]), label);
+    assertAllowedKeys(node, new Set(["id", "name", "depends_on", "payload", "scope"]), label);
   }
   const id = assertString(node.id, `${label}.id`, { nonBlank: true });
+  let name;
+  if (node.name !== undefined && node.name !== null) {
+    name = assertString(node.name, `${label}.name`, { nonBlank: true });
+  }
   const dependsOn = assertStringArray(node.depends_on, `${label}.depends_on`);
   const payloadRaw = schemaMode
     ? validateJsonString(node.payload_json, `${label}.payload_json`)
     : encodeAnyJson(node, "payload", `${label}.payload`);
-  const scopeInput = node.scope === undefined ? [] : node.scope;
+  const scopeInput = node.scope === undefined || node.scope === null ? [] : node.scope;
   if (!Array.isArray(scopeInput)) {
     throw new ProtocolError(`Expected array for ${label}.scope`);
   }
   const scope = scopeInput.map((g, idx) => normalizeGrant(g, `${label}.scope[${idx}]`));
-  return { id, depends_on: dependsOn, payloadRaw, scope };
+  return { id, name, depends_on: dependsOn, payloadRaw, scope };
 }
 
 function encodeAnyJson(container, key, label) {
@@ -329,40 +372,62 @@ function encodeAnyJson(container, key, label) {
 }
 
 function encodeProposedTask(task) {
-  const parts = [
-    `"id":${JSON.stringify(task.id)}`,
+  const parts = [`"id":${JSON.stringify(task.id)}`];
+  if (task.name !== undefined) {
+    parts.push(`"name":${JSON.stringify(task.name)}`);
+  }
+  parts.push(
     `"depends_on":${JSON.stringify(task.depends_on)}`,
     `"payload":${task.payloadRaw}`,
-  ];
+  );
   if (task.scope.length > 0) {
     parts.push(`"scope":${JSON.stringify(task.scope)}`);
   }
   return `{${parts.join(",")}}`;
 }
 
+function assertNoNonNullSiblings(obj, allowedActive, knownSiblings, label) {
+  for (const [key, value] of Object.entries(obj)) {
+    if (allowedActive.has(key)) continue;
+    if (knownSiblings.has(key) && (value === null || value === undefined)) continue;
+    throw new ProtocolError(`Unexpected field "${key}" in ${label}`);
+  }
+}
+
 function normalizeAndEncodeWorker(obj, { schemaMode }) {
   if (!isPlainObject(obj)) {
     throw new ProtocolError("Worker response must be a JSON object");
   }
+  const knownSchemaKeys = new Set([
+    "outcome",
+    "outputs_json",
+    "files",
+    "artifacts",
+    "reason",
+    "help_request",
+    "tasks",
+  ]);
+  const knownRawKeys = new Set([
+    "outcome",
+    "outputs",
+    "files",
+    "artifacts",
+    "reason",
+    "help_request",
+    "tasks",
+  ]);
   if (schemaMode) {
-    assertAllowedKeys(
-      obj,
-      new Set([
-        "outcome",
-        "outputs_json",
-        "files",
-        "artifacts",
-        "reason",
-        "help_request",
-        "tasks",
-      ]),
-      "worker response",
-    );
+    assertAllowedKeys(obj, knownSchemaKeys, "worker response");
   }
   const outcome = assertString(obj.outcome, "outcome");
   if (outcome === "SUCCESS") {
     if (!schemaMode) {
-      assertAllowedKeys(obj, new Set(["outcome", "outputs", "files", "artifacts"]), "SUCCESS response");
+      assertNoNonNullSiblings(
+        obj,
+        new Set(["outcome", "outputs", "files", "artifacts"]),
+        knownRawKeys,
+        "SUCCESS response",
+      );
     }
     const outputsRaw = schemaMode
       ? validateJsonString(obj.outputs_json, "outputs_json")
@@ -383,7 +448,12 @@ function normalizeAndEncodeWorker(obj, { schemaMode }) {
   }
   if (outcome === "FAILURE") {
     if (!schemaMode) {
-      assertAllowedKeys(obj, new Set(["outcome", "reason", "help_request"]), "FAILURE response");
+      assertNoNonNullSiblings(
+        obj,
+        new Set(["outcome", "reason", "help_request"]),
+        knownRawKeys,
+        "FAILURE response",
+      );
     }
     const reason = assertString(obj.reason, "reason", { nonBlank: true });
     const parts = [
@@ -398,7 +468,12 @@ function normalizeAndEncodeWorker(obj, { schemaMode }) {
   }
   if (outcome === "SPLIT") {
     if (!schemaMode) {
-      assertAllowedKeys(obj, new Set(["outcome", "tasks"]), "SPLIT response");
+      assertNoNonNullSiblings(
+        obj,
+        new Set(["outcome", "tasks"]),
+        knownRawKeys,
+        "SPLIT response",
+      );
     }
     if (!Array.isArray(obj.tasks) || obj.tasks.length === 0) {
       throw new ProtocolError("SPLIT response requires a non-empty tasks array");

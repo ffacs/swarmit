@@ -18,7 +18,7 @@ validated Swarmit response JSON object to stdout.
 
 Options:
   --backend <name>     Backend to use (${listBackends().join(", ")}; default: codex)
-  --bin <path>         Override backend executable path (alias: --codex-bin)
+  --bin <path>         Override backend executable path (aliases: --codex-bin, --claude-bin, --gemini-bin)
   --model <model>      Override model passed to the backend
   --effort <level>     Override reasoning effort passed to the backend
   --sandbox <mode>     Override sandbox (read-only, workspace-write, danger-full-access)
@@ -60,6 +60,8 @@ export function parseCliArgs(argv) {
         break;
       case "--bin":
       case "--codex-bin":
+      case "--claude-bin":
+      case "--gemini-bin":
         options.bin = requireValue(arg, i);
         i += 1;
         break;
