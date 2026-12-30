@@ -24,6 +24,68 @@ fn split(
 }
 
 #[test]
+fn export_after_a_split_rebuilds_new_prerequisites_before_older_successors() {
+    let mut s = Store::open(":memory:").unwrap();
+    let parent = add(&mut s, "parent", b"null", &[]);
+    let last = add(&mut s, "last", b"42", &[&parent]);
+    let work = claim(&mut s, "s", "parent");
+    let ids = split(
+        &mut s,
+        &work.binding,
+        "split",
+        vec![child("b", &["a"]), child("a", &[])],
+    )
+    .unwrap()
+    .replacements;
+    let first = claim(&mut s, "s", "first");
+    s.deliver_task(
+        slave("s", "ask"),
+        &first.binding,
+        &Outcome::Failure {
+            reason: "source missing".into(),
+            help_request: Some("Which source?".into()),
+        },
+    )
+    .unwrap();
+    let export = s.export_task(admin("export"), &ids["a"]).unwrap();
+    assert_eq!(
+        export.add_order,
+        [ids["a"].clone(), ids["b"].clone(), last.clone()]
+    );
+    assert_eq!(export.tasks[2].depends_on, [ids["b"].clone()]);
+    assert_eq!(export.tasks[2].node_version, 2);
+    assert!(matches!(
+        s.export_task(admin("old"), &parent),
+        Err(Error::Rejected(Rejection::MissingTask))
+    ));
+
+    for (id, task) in export.delete_order.iter().zip(export.tasks.iter().rev()) {
+        s.delete_task(admin(id), id, Some(task.node_version))
+            .unwrap();
+    }
+    let mut replacements = std::collections::HashMap::<String, String>::new();
+    for task in export.tasks {
+        let saved = s
+            .add_task(
+                admin(&task.task_id),
+                &NewTask {
+                    payload: task.payload,
+                    scope: task.scope,
+                    depends_on: task
+                        .depends_on
+                        .iter()
+                        .map(|id| replacements[id].clone())
+                        .collect(),
+                },
+            )
+            .unwrap();
+        replacements.insert(task.task_id, saved.task_id);
+    }
+    let new_last = s.get_task(admin("inspect"), &replacements[&last]).unwrap();
+    assert_eq!(new_last.depends_on, [replacements[&ids["b"]].clone()]);
+}
+
+#[test]
 fn out_of_order_split_inherits_current_edges_and_replay_preserves_ids() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let clock = Clock::default();

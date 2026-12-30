@@ -15,12 +15,16 @@ mod client;
 mod delivery;
 mod error;
 mod leases;
+mod results;
 mod tasks;
 mod transfer;
 mod transport;
 
+pub(crate) const INSTANCE_ID: &str = "swarmit-instance-id";
+
 pub use client::{Client, Reply, retryable};
 pub use error::rejection;
+pub(crate) use results::decode_attachments;
 pub(crate) use tasks::scope;
 pub use transport::{
     DEFAULT_RESPONSE_BYTES, GrpcClient, MAX_REQUEST_BYTES, ResponseLimit, grpc_client,

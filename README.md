@@ -16,6 +16,53 @@ Prepare responses ──┤                    ├──▶ Write brief
 
 Two Workers use the same prepared responses. One counts each respondent once per step, even if that person left several comments. The other selects quotes and records their source IDs. Once both finish, the writer uses their results to produce the brief.
 
+## Run a local survey
+
+This two-task example uses a [deterministic Rust program](examples/survey.rs) as the Worker and a Maintainer that proposes no changes. It runs locally without an AI provider. Use a Rust toolchain with edition 2024 support, a native build toolchain, Cargo and `protoc` with proto3 optional fields. If `protoc` is outside your `PATH`, set `PROTOC` to its absolute path.
+
+Run the following commands from the repository root in three POSIX shell terminals. The example uses Cargo's default `target/debug` directory and loopback ports 7330 and 7331.
+
+**1. Start the Master.** Run [setup](examples/setup.sh) once. It creates separate administrator, member and Slave token files and a digest-only access list in `.swarmit/survey/`, then validates the [Master configuration](examples/master.json). It refuses to replace an existing example directory.
+
+```sh
+cargo build --locked --bin swarmit --example survey
+sh examples/setup.sh
+./target/debug/swarmit master --config examples/master.json
+```
+
+**2. Start one Slave.** The [Slave configuration](examples/slave.json) points to the example Worker.
+
+```sh
+./target/debug/swarmit slave --config examples/slave.json --project survey \
+  --token-file .swarmit/survey/slave.swarmit-token
+```
+
+**3. Add a count task and a brief that depends on it.** The repeated response from `r1` counts once for email.
+
+```sh
+export PATH="$PWD/target/debug:$PATH"
+export SWARMIT_PROJECT=survey
+export SWARMIT_TOKEN_FILE=.swarmit/survey/admin.swarmit-token
+count=$(swarmit task add --payload '{"action":"count","responses":[["r1","email"],["r1","email"],["r2","email"],["r1","password"]]}')
+count_id=${count%% *}
+brief=$(swarmit task add --depends-on "$count_id" --payload '{"action":"brief"}')
+brief_id=${brief%% *}
+swarmit status
+```
+
+Open [the dashboard](http://127.0.0.1:7330) with project `survey` and the token from `.swarmit/survey/member.swarmit-token`. Use the administrator token to inspect execution details. Once both tasks are done, run these commands in the third terminal.
+
+```sh
+swarmit task result "$count_id" --json
+swarmit task result "$brief_id" --json
+swarmit task download "$brief_id" --output ./results
+cat ./results/brief.txt
+```
+
+The brief should contain `email: 2` and `password: 1`. Stop the Slave and Master with Ctrl+C. To resume, repeat the two launch commands with the same state directory and token files. Use a new output directory if you download the brief again.
+
+See the [deployment and access guide](DESIGN.md#17-deployment-and-access) for roles, storage, TLS, access reloads and replacing the example processes.
+
 ## Confirm the goal with your agent and track progress
 
 Discuss the outcome and constraints with your agent outside Swarmit. For the survey, you might agree on this goal.
@@ -32,6 +79,10 @@ swarmit task add --project survey --json \
 
 The Master schedules these tasks directly. By default, it serves a read-only dashboard at [http://127.0.0.1:7330](http://127.0.0.1:7330). Enter the project ID (`survey`) and your access token. The dashboard refreshes automatically. Project members can inspect dependencies, see what blocks each task and review the history of deleted and replaced tasks.
 
+Open **依赖图** to follow the arrows from prerequisites to successors. Select a node to highlight its direct connections and inspect the full ID. Enter a complete or partial task ID and choose **定位** to find it across current tasks and history. Use **下一项** to cycle through matches.
+
+The **Slave 状态** row counts idle connections waiting for an assignment and active leases. A lease can stay active through a disconnect. Administrators can select a current or historical task to see each attempt's executor, times, outcome and any failure or question. Older attempts may have no recorded start time.
+
 You can also run `swarmit status --project survey`. This example summarizes the project when a Worker asks for help, using short names for the task IDs.
 
 ```text
@@ -43,6 +94,8 @@ survey / Tasks                         1 of 4 done
 ```
 
 You can start a Slave before your agent adds the first task. It opens a [stream to the Master](DESIGN.md#32-claiming-work-and-renewing-a-lease) and waits for an assignment. Even when the project is `COMPLETE`, the Slave stays connected so the Master can dispatch new work as soon as it is ready. Use Ctrl+C to stop the Slave.
+
+Give each concurrent Slave its own identity. A running Slave keeps its instance ID across reconnects. If another instance uses that identity in the same project while a lease is active, it exits with `INSTANCE_CONFLICT`. After a crash, wait for the abandoned lease to expire before restarting that identity. Upgrade both the Master and Slaves for this check.
 
 ## How Swarmit coordinates work
 
@@ -62,14 +115,15 @@ Select the failed task to see every task it blocks. Each task appears once with 
 
 Project administrators can also see the failure reason and the Worker's question. Choose **复制问题信息** to copy these details, the failed task's ID, version and prerequisites, and the full list of blocked tasks with their dependencies. Paste them into your conversation with your own agent. For example, you might tell it that only `r42` and `r57` from export `r1` are approved for quotation.
 
-If you agree to [revise the task](DESIGN.md#42-human-intervention), have your agent use a project administrator token to inspect each affected task **before deleting anything**. For example, with the task IDs saved in `pick_id` and `writer_id`, it can run these read-only commands.
+If you agree to [revise the task](DESIGN.md#42-human-intervention), have your agent use a project administrator token to save the failed task and all its downstream tasks **before deleting anything**. This read-only command writes one JSON snapshot. Keep it private because it contains the original instructions, grants and failure details.
 
 ```sh
-swarmit task show "$pick_id" --project survey --json
-swarmit task show "$writer_id" --project survey --json
+swarmit task export "$pick_id" --project survey --json > rebuild.json
 ```
 
-Each result includes `task_id`, `node_version`, `status`, the direct prerequisites in `depends_on`, the original JSON `payload` and the resource grants in `scope`. Save these details while the dependency links are still visible. Omit `--json` for a terminal summary.
+The export gives the graph version, root failure and one entry per affected task. Each entry includes `task_id`, `node_version`, `status`, the direct prerequisites in `depends_on`, the original JSON `payload` and resource grants in `scope`. To inspect one task, including a historical task, use `swarmit task show "$pick_id" --project survey --json`.
+
+Use the saved `delete_order` and pass each reviewed `node_version` to `--expected-node-version`. Stop and recheck the graph if a version or dependency changed. Then follow `add_order`, mapping each old ID to its new ID while retaining prerequisite IDs outside the export. Every delete and add is a separate command.
 
 Only `PENDING` or `FAILED` tasks with no active successors can be deleted. Suppose you reviewed version 3 of `pick`.
 
@@ -114,6 +168,19 @@ The task author puts instructions and known context in `payload`. The Worker ret
 The counting Worker can also [attach a chart](DESIGN.md#output-attachments). Its Slave uploads `counts.svg` to the Master and includes the returned file ID in `attachment_ids` alongside the JSON `outputs`. The Master publishes both together when `count` reaches `DONE`. When the writer's Slave claims the task, it can find the chart in `input_attachments["count"]` and download it from the Master, even on another machine.
 
 The Master [keeps each task's inputs](DESIGN.md#input-lifetime) through execution and retries. Only after the writer reaches `DONE` can the Master release the writer's input references. Other direct successors can still read the original outputs and attachments.
+
+### Retrieve the finished work
+
+Use the administrator's token and the completed task ID to inspect the result and save every published attachment.
+
+```sh
+swarmit task result "$count_id" --project survey --json
+swarmit task download "$count_id" --project survey --output ./results
+```
+
+`result` returns the original JSON `outputs`, the delivery ID, the ordered attachment descriptors, the integration snapshot and the revisions this delivery published. Omit `--json` for a readable summary. An existing task without a successful delivery returns `TASK_NOT_DONE`.
+
+`download` creates the directory if needed, verifies each file's length and SHA-256 and refuses to overwrite existing names. Use a fresh directory for each producer if several tasks publish files with the same names. Shared artifact versions are listed separately in `result`.
 
 ### Shared files and Git repositories
 

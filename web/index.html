@@ -82,20 +82,29 @@
         </div>
       </div>
       <p id="stale" role="alert"></p>
-      <section class="summary panel" aria-label="任务统计">
-        <div class="progress">
-          <div>完成进度 <span><strong id="done"></strong> / <span id="total"></span></span></div>
-          <progress id="progress" aria-label="当前任务完成进度"></progress>
+      <section class="overview panel" aria-label="任务统计与运行状态">
+        <div class="summary">
+          <div class="progress">
+            <div>完成进度 <span><strong id="done"></strong> / <span id="total"></span></span></div>
+            <progress id="progress" aria-label="当前任务完成进度"></progress>
+          </div>
+          <div><span class="label running">运行中</span><strong id="running"></strong></div>
+          <div><span class="label ready">已就绪</span><strong id="ready"></strong></div>
+          <div><span class="label waiting">等待依赖</span><strong id="waiting"></strong></div>
+          <div><span class="label failed">失败</span><strong id="failed"></strong></div>
         </div>
-        <div><span class="label running">运行中</span><strong id="running"></strong></div>
-        <div><span class="label ready">已就绪</span><strong id="ready"></strong></div>
-        <div><span class="label waiting">等待依赖</span><strong id="waiting"></strong></div>
-        <div><span class="label failed">失败</span><strong id="failed"></strong></div>
+        <div class="activity">
+          <strong><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4 0v-4M7 10h2l2-3 2 6 2-3h2"/></svg>Slave 状态</strong>
+          <span title="正在等待任务派发的连接数">等待连接 <b id="connections">—</b></span>
+          <span title="当前仍在有效期内的租约数">活跃租约 <b id="leases">—</b></span>
+          <span id="activity-note"></span>
+        </div>
       </section>
       <div class="columns">
         <section class="panel tasks" id="tasks" aria-label="项目任务">
           <div class="toolbar">
             <button id="current" aria-pressed="true">当前任务</button>
+            <button id="graph" aria-pressed="false">依赖图</button>
             <button id="history" aria-pressed="false">历史记录</button>
             <select id="filter" aria-label="按任务状态筛选">
               <option value="">全部状态</option>
@@ -106,7 +115,14 @@
               <option value="DONE">已完成</option>
             </select>
           </div>
-          <div class="row labels" aria-hidden="true"><span>任务 ID</span><span>状态</span><span>前置任务</span></div>
+          <form class="lookup" id="lookup" role="search" autocomplete="off">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M16 16l5 5"/></svg>
+            <input type="search" id="query" aria-label="搜索任务 ID" placeholder="搜索完整或部分任务 ID" spellcheck="false" autocapitalize="off">
+            <span id="matches" role="status"></span>
+            <button id="locate" disabled>定位</button>
+          </form>
+          <div class="row labels" id="labels" aria-hidden="true"><span>任务 ID</span><span>状态</span><span>前置任务</span></div>
+          <div id="direction" class="note" hidden>前置任务 → 后续任务 · 选择节点查看详情</div>
           <div id="rows"></div>
         </section>
         <section class="panel info" id="info" aria-label="任务详情" tabindex="-1">

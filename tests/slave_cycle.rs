@@ -337,6 +337,58 @@ async fn observe_with_expiry(
 }
 
 #[tokio::test]
+async fn a_second_runner_with_the_same_enrollment_exits_before_starting_a_worker() {
+    let (master, _, writer, thread) = support::setup(|| {
+        let mut s = Store::open(":memory:")?;
+        common::add(&mut s, "job", b"null", &[]);
+        Ok(s)
+    })
+    .await;
+    let live = grpc::Running::start(master).await;
+    let scratch = tempfile::tempdir().unwrap();
+    let remote = slave::remote(&live, "worker").await;
+    let (agent, mut calls) = agent::agent();
+    let first = Runner::new(remote.clone(), agent, scratch.path(), None);
+    let stop = CancellationToken::new();
+    let signal = stop.clone();
+    let job = tokio::spawn(async move { first.run(&signal).await });
+    let work = calls.next().await;
+
+    let (other, mut duplicates) = agent::agent();
+    let second = Runner::new(remote, other, scratch.path(), None);
+    let Err(Error::Rpc(error)) = time::timeout(Duration::from_secs(5), second.run(&stop))
+        .await
+        .unwrap()
+    else {
+        panic!("expected an instance conflict")
+    };
+    assert_eq!(error.code(), tonic::Code::AlreadyExists);
+    assert_eq!(
+        swarmit::service::rejection(&error).unwrap().code,
+        "INSTANCE_CONFLICT"
+    );
+    assert!(duplicates.none());
+    assert!(!work.cancel.is_cancelled());
+    work.send(reply(br#"{"outcome":"SUCCESS","outputs":true}"#));
+    time::timeout(Duration::from_secs(5), async {
+        while !writer
+            .call(|s| s.project_status(common::admin("check")))
+            .await
+            .unwrap()
+            .project_complete
+        {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel_idle(stop, job).await;
+    assert!(calls.none());
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_empty_project_accepts_successive_batches_without_restarting_the_slave() {
     let (master, _, writer, thread) = support::setup(|| Store::open(":memory:")).await;
     let (live, mut claims) = observe(master, Mode::LongWait).await;

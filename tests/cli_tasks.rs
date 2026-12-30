@@ -96,6 +96,112 @@ async fn show_reads_failed_and_waiting_tasks_before_rebuilding_them() {
 }
 
 #[tokio::test]
+async fn export_orders_a_diamond_once_and_preserves_outside_prerequisites_and_grants() {
+    use swarmit::store::{Access, Artifact, ArtifactKind, Grant, NewTask};
+    let (master, _, writer, thread) = support::setup(|| {
+        let mut s = Store::open(":memory:")?;
+        s.configure_project(
+            "survey",
+            &[Artifact {
+                id: "report".into(),
+                kind: ArtifactKind::File,
+                revision: None,
+                uri: None,
+            }],
+        )?;
+        Ok(s)
+    })
+    .await;
+    let raw = b"  { \"id\" : 9007199254740993 }  \n";
+    let (root, first, side, second, join) = writer
+        .call(move |s| {
+            let root = common::add(s, "root", b"null", &[]);
+            let first = common::add(s, "first", b"true", &[&root]);
+            let side = common::add(s, "external", b"42", &[]);
+            let second = s
+                .add_task(
+                    common::admin("second"),
+                    &NewTask {
+                        payload: raw.to_vec(),
+                        depends_on: vec![root.clone(), side.clone()],
+                        scope: vec![Grant {
+                            id: "report".into(),
+                            access: Access::Write,
+                            paths: vec![],
+                        }],
+                    },
+                )?
+                .task_id;
+            let join = common::add(s, "join", b"false", &[&root, &first, &second]);
+            let work = common::claim(s, "worker", "run");
+            s.deliver_task(
+                common::slave("worker", "ask"),
+                &work.binding,
+                &Outcome::Failure {
+                    reason: "missing references".into(),
+                    help_request: Some("Which ID?".into()),
+                },
+            )?;
+            Ok((root, first, side, second, join))
+        })
+        .await
+        .unwrap();
+    let live = grpc::Running::start(master).await;
+    let dir = tempfile::tempdir().unwrap();
+    let as_user = |who| client(dir.path(), &live.endpoint, who);
+    let owner = || as_user("owner");
+    let cmd = ["task", "export", &root, "--request-id", "view"];
+    for who in ["member", "worker"] {
+        failure(as_user(who).args(cmd), "PermissionDenied").await;
+    }
+    failure(owner().args(["task", "export", &first]), "STALE_FAILURE").await;
+    failure(owner().args(["task", "export", "unknown"]), "MISSING_TASK").await;
+    let bytes = success(owner().args(cmd).arg("--json")).await;
+    assert!(bytes.contains(std::str::from_utf8(raw).unwrap()));
+    let export: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+    assert_eq!(export["root_task_id"], root);
+    assert_eq!(export["project_id"], "survey");
+    assert_eq!(export["failure"]["help_request"], "Which ID?");
+    assert_eq!(
+        export["add_order"],
+        serde_json::json!([root, first, second, join])
+    );
+    assert_eq!(
+        export["delete_order"],
+        serde_json::json!([join, second, first, root])
+    );
+    assert_eq!(export["tasks"].as_array().unwrap().len(), 4);
+    let tasks = &export["tasks"];
+    assert_eq!(tasks[0]["status"], "FAILED");
+    assert_eq!(tasks[0]["node_version"], 3);
+    assert!(tasks[0]["payload"].is_null());
+    assert!(
+        tasks[2]["depends_on"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == &side)
+    );
+    assert_eq!(
+        tasks[2]["scope"],
+        serde_json::json!([{"id":"report","access":"write","paths":[]}])
+    );
+    for task in tasks.as_array().unwrap() {
+        let id = task["task_id"].as_str().unwrap();
+        assert_eq!(*task, json(owner().args(["task", "show", id])).await);
+    }
+    success(owner().args(["task", "delete", &join])).await;
+    let next = json(owner().args(cmd)).await;
+    assert_ne!(export["graph_version"], next["graph_version"]);
+    assert_eq!(
+        next["delete_order"],
+        serde_json::json!([second, first, root])
+    );
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn review_and_delete_use_the_exact_failed_version_and_request_identity() {
     let (master, auth, writer, thread) = support::setup(needs_help).await;
     let live = grpc::Running::start(master).await;

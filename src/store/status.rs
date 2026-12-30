@@ -44,6 +44,38 @@ impl TaskDetails {
     pub fn encode_json(&self) -> serde_json::Result<Vec<u8>> {
         crate::json::encode(self)
     }
+
+    pub(super) fn load(db: &Connection, project: &str, task: &str) -> Result<Self> {
+        let (node_version, status, payload, scope) = db
+            .prepare_cached(
+                "SELECT node_version,status,payload,scope FROM tasks
+                 WHERE project_id=?1 AND task_id=?2",
+            )?
+            .query_row([project, task], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, Vec<u8>>(3)?))
+            })
+            .optional()?
+            .ok_or(Rejection::MissingTask)?;
+        // As in project status, the target can be historical. Only exclude
+        // retired prerequisites, including old edges left behind by a split.
+        let depends_on = db
+            .prepare_cached(
+                "SELECT e.depends_on FROM dependencies e
+                 JOIN tasks p ON p.project_id=e.project_id AND p.task_id=e.depends_on
+                 WHERE e.project_id=?1 AND e.task_id=?2 AND p.status NOT IN ('DELETED','REPLACED')
+                 ORDER BY e.depends_on",
+            )?
+            .query_map([project, task], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(TaskDetails {
+            task_id: task.to_owned(),
+            node_version,
+            status,
+            depends_on,
+            payload,
+            scope: serde_json::from_slice(&scope)?,
+        })
+    }
 }
 
 /// Shared by live status and fresh empty-queue polls. A ready or blocked
@@ -62,35 +94,9 @@ impl Store {
         call.authorize(Role::Admin)?;
         self.reclaim_due(call.project)?;
         let db = self.db.transaction()?;
-        let (node_version, status, payload, scope) = db
-            .query_row(
-                "SELECT node_version,status,payload,scope FROM tasks
-                 WHERE project_id=?1 AND task_id=?2",
-                [call.project, task],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, Vec<u8>>(3)?)),
-            )
-            .optional()?
-            .ok_or(Rejection::MissingTask)?;
-        // As in project status, the target can be historical. Only exclude
-        // retired prerequisites, including old edges left behind by a split.
-        let depends_on = db
-            .prepare(
-                "SELECT e.depends_on FROM dependencies e
-                 JOIN tasks p ON p.project_id=e.project_id AND p.task_id=e.depends_on
-                 WHERE e.project_id=?1 AND e.task_id=?2 AND p.status NOT IN ('DELETED','REPLACED')
-                 ORDER BY e.depends_on",
-            )?
-            .query_map([call.project, task], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let details = TaskDetails::load(&db, call.project, task)?;
         db.commit()?;
-        Ok(TaskDetails {
-            task_id: task.to_owned(),
-            node_version,
-            status,
-            depends_on,
-            payload,
-            scope: serde_json::from_slice(&scope)?,
-        })
+        Ok(details)
     }
 
     /// GetProjectStatus is a live read. Its request ID is never a cache key.

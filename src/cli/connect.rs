@@ -154,13 +154,35 @@ impl Project {
 }
 
 pub struct Session {
-    client: Client,
+    pub(super) client: Client,
     pub project: String,
     pub request_id: String,
-    json: bool,
+    pub(super) json: bool,
 }
 
 impl Session {
+    pub(super) async fn request<
+        I: Clone + prost::Message,
+        O,
+        F: Future<Output = Result<Response<O>, Status>>,
+    >(
+        &self,
+        body: &I,
+        method: impl FnMut(GrpcClient, Request<I>) -> F,
+    ) -> Result<O> {
+        ensure!(
+            body.encoded_len() <= service::MAX_REQUEST_BYTES,
+            "request exceeds the {} byte gRPC limit",
+            service::MAX_REQUEST_BYTES
+        );
+        Ok(self
+            .client
+            .unary(body, method)
+            .await
+            .map_err(diagnostic)?
+            .body)
+    }
+
     /// Include the replay key even if writing a committed reply fails.
     pub async fn invoke<
         I: Clone + prost::Message,
@@ -172,15 +194,10 @@ impl Session {
         method: impl FnMut(GrpcClient, Request<I>) -> F,
         render: impl FnOnce(&mut dyn Write, O, bool) -> Result<()>,
     ) -> Result<()> {
-        ensure!(
-            body.encoded_len() <= service::MAX_REQUEST_BYTES,
-            "request exceeds the {} byte gRPC limit",
-            service::MAX_REQUEST_BYTES
-        );
         let result = async {
-            let reply = self.client.unary(body, method).await.map_err(diagnostic)?;
+            let reply = self.request(body, method).await?;
             let mut out = io::stdout().lock();
-            render(&mut out, reply.body, self.json)?;
+            render(&mut out, reply, self.json)?;
             out.flush()?;
             Ok::<(), anyhow::Error>(())
         }

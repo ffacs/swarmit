@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::*;
 use crate::json;
-use store::{ArtifactKind, Assignment, Attachment, Binding, Failure, Grant, PinnedArtifact};
+use store::{ArtifactKind, Assignment, Binding, Failure, Grant, PinnedArtifact};
 
 pub(super) fn decode(project: &str, task: rpc::Assignment) -> Result<Assignment> {
     if task.project_id != project
@@ -30,26 +30,8 @@ pub(super) fn decode(project: &str, task: rpc::Assignment) -> Result<Assignment>
         if !task.inputs.contains_key(&producer) || list.attachments.is_empty() {
             return Err(Error::InvalidReply("attachment producer"));
         }
-        let mut names = HashSet::new();
-        let mut files = Vec::new();
-        for a in list.attachments {
-            if a.attachment_id.trim().is_empty()
-                || !ids.insert(a.attachment_id.clone())
-                || !store::valid_attachment_name(&a.name)
-                || !names.insert(a.name.clone())
-                || a.sha256.len() != 64
-                || !a.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-                || a.size_bytes > i64::MAX as u64
-            {
-                return Err(Error::InvalidReply("attachment descriptor"));
-            }
-            files.push(Attachment {
-                attachment_id: a.attachment_id,
-                name: a.name,
-                size_bytes: a.size_bytes,
-                sha256: a.sha256.to_ascii_lowercase(),
-            });
-        }
+        let files = service::decode_attachments(list.attachments, &mut ids)
+            .map_err(|_| Error::InvalidReply("attachment descriptor"))?;
         input_attachments.insert(producer, files);
     }
     Ok(Assignment {

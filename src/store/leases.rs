@@ -101,7 +101,7 @@ impl Store {
     }
 
     pub fn claim_task(&mut self, call: Call<'_>) -> Result<Claim> {
-        self.claim_with(call, usize::MAX, |task, _| Ok(task))
+        self.claim_with(call, None, usize::MAX, |task, _| Ok(task))
     }
 
     /// Check, subscribe or commit the assignment in one writer operation.
@@ -152,6 +152,7 @@ impl Store {
     pub(crate) fn claim_with<T>(
         &mut self,
         call: Call<'_>,
+        instance: Option<&str>,
         max_bytes: usize,
         render: impl Fn(Assignment, i64) -> Result<T>,
     ) -> Result<Claim<T>> {
@@ -159,7 +160,8 @@ impl Store {
         let storage_ready = self.storage.is_some();
         let mut prepared = None;
         let build = |db: &Connection, binding, now| {
-            let task = Self::assignment(db, call, binding, now, storage_ready, max_bytes)?;
+            let task =
+                Self::assignment(db, call, instance, binding, now, storage_ready, max_bytes)?;
             render(task, now)
         };
         let result = self.write(call, Role::Slave, "ClaimTask", &(), |db, schedule, now| {
@@ -185,7 +187,7 @@ impl Store {
             } else if let Some((queue, head)) =
                 schedule.and_then(|s| next_after_expiry(s, &expired).map(|head| (s, head)))
             {
-                let binding = start_attempt(db, call, head, policy, now)?;
+                let binding = start_attempt(db, call, instance, head, policy, now)?;
                 claimed = Some(binding.task_id.clone());
                 match build(db, binding.clone(), now) {
                     Ok(task) => {
@@ -254,17 +256,25 @@ impl Store {
     fn assignment(
         db: &Connection,
         call: Call<'_>,
+        instance: Option<&str>,
         binding: Binding,
         now: i64,
         storage_ready: bool,
         max_bytes: usize,
     ) -> Result<Assignment> {
         let expires_at = live_expiry(db, call, &binding, now)?;
-        let (payload, scope): (Vec<u8>, _) = db.query_row(
-            "SELECT payload,scope FROM tasks WHERE project_id=?1 AND task_id=?2",
-            [call.project, &binding.task_id],
-            |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
-        )?;
+        // Check the instance on every live assignment, including a receipt
+        // replay. Legacy attempts have no instance and only match a legacy call.
+        let (payload, scope): (Vec<u8>, _) = db
+            .query_row(
+                "SELECT payload,scope FROM tasks WHERE project_id=?1 AND task_id=?2
+                 AND (SELECT instance_id FROM attempt_details
+                      WHERE project_id=?1 AND lease_id=?3) IS ?4",
+                params![call.project, binding.task_id, binding.lease_id, instance],
+                |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?
+            .ok_or(Rejection::InstanceConflict)?;
         let mut budget = max_bytes
             .checked_sub(payload.len())
             .ok_or(Error::AssignmentTooLarge)?;
@@ -332,6 +342,7 @@ pub(super) fn live_expiry(
 fn start_attempt(
     db: &Connection,
     call: Call<'_>,
+    instance: Option<&str>,
     task: &str,
     policy: LeasePolicy,
     now: i64,
@@ -364,6 +375,11 @@ fn start_attempt(
         "INSERT INTO attempts(project_id,task_id,lease_id,holder,node_version,expires_at,attempt_limit,attempt_no)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         params![call.project, task, lease_id, call.caller, version, expires_at, limit, used+1],
+    )?;
+    db.execute(
+        "INSERT INTO attempt_details(project_id,lease_id,instance_id,started_at)
+         VALUES (?1,?2,?3,?4)",
+        params![call.project, lease_id, instance, now],
     )?;
     delivery::bind_inputs(db, call.project, task)?;
     artifacts::pin(db, call.project, task, &lease_id)?;

@@ -68,6 +68,48 @@ export async function readProject(api, previous) {
   return view;
 }
 
+export async function readDashboard(api, previous) {
+  const view = await readProject(api, previous);
+  try {
+    const { role, result } = await api.prepare({ method: "GetProjectActivity" }).send();
+    view.activity = result;
+    if (role !== "admin") {
+      view.role = "member";
+      view.failures.clear();
+      delete view.pendingList;
+    }
+  } catch (error) {
+    // A missing activity snapshot is different from an idle project.
+    if (api.closed || error.denied) throw error;
+  }
+  return view;
+}
+
+export async function readAttempts(api, task) {
+  const { role, result } = await api.prepare({ method: "GetTaskHistory", task_id: task.task_id }).send();
+  if (role !== "admin" || result.task_id !== task.task_id || result.node_version !== task.node_version) {
+    return null;
+  }
+  return result;
+}
+
+export function elapsed(attempt, observed) {
+  if (attempt.started_at === null) return "用时未记录";
+  const ms = Number(attempt.ended_at ?? observed) - Number(attempt.started_at);
+  if (ms < 1000) return `${ms} 毫秒`;
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分 ${seconds % 60} 秒`;
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+
+export function matchingTasks(view, query) {
+  const key = query.trim().toLowerCase();
+  if (!key) return [];
+  return view.status.tasks.filter(task => task.task_id.toLowerCase().includes(key));
+}
+
 export function blockedTasks(view, task) {
   const blocked = new Set(view.successors.get(task.task_id));
   // Set iteration visits newly added successors once, even when branches merge.

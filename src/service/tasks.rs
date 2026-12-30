@@ -28,13 +28,28 @@ impl Master {
         let task = auth
             .execute(move |s, c| s.get_task(c, &body.task_id))
             .await?;
-        let reply = rpc::GetTaskResponse {
-            task_id: task.task_id,
-            node_version: task.node_version,
-            status: rpc::TaskState::from(task.status).into(),
-            depends_on: task.depends_on,
-            payload: task.payload,
-            scope: task.scope.into_iter().map(Into::into).collect(),
+        let reply = task.into();
+        auth.check()?;
+        Ok(Response::new(reply))
+    }
+
+    pub async fn export_task(
+        &self,
+        request: Request<rpc::ExportTaskRequest>,
+    ) -> Result<Response<rpc::ExportTaskResponse>, Status> {
+        let (auth, body) =
+            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        let export = auth
+            .execute(move |s, c| s.export_task(c, &body.task_id))
+            .await?;
+        let reply = rpc::ExportTaskResponse {
+            project_id: export.project_id,
+            graph_version: export.graph_version,
+            root_task_id: export.root_task_id,
+            failure: Some(export.failure.into()),
+            tasks: export.tasks.into_iter().map(Into::into).collect(),
+            delete_order: export.delete_order,
+            add_order: export.add_order,
         };
         auth.check()?;
         Ok(Response::new(reply))
@@ -115,6 +130,19 @@ impl Master {
     }
 }
 
+impl From<store::TaskDetails> for rpc::GetTaskResponse {
+    fn from(task: store::TaskDetails) -> Self {
+        Self {
+            task_id: task.task_id,
+            node_version: task.node_version,
+            status: rpc::TaskState::from(task.status).into(),
+            depends_on: task.depends_on,
+            payload: task.payload,
+            scope: task.scope.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
 impl TryFrom<rpc::GetTaskResponse> for store::TaskDetails {
     type Error = Status;
 
@@ -141,6 +169,42 @@ impl TryFrom<rpc::GetTaskResponse> for store::TaskDetails {
             depends_on: reply.depends_on,
             payload: reply.payload,
             scope: scope(&reply.scope).map_err(|_| Status::data_loss("invalid task scope"))?,
+        })
+    }
+}
+
+impl TryFrom<rpc::ExportTaskResponse> for store::TaskExport {
+    type Error = Status;
+
+    fn try_from(reply: rpc::ExportTaskResponse) -> Result<Self, Status> {
+        let invalid = || Status::data_loss("invalid task export");
+        let failure = reply
+            .failure
+            .filter(|f| !f.reason.trim().is_empty())
+            .ok_or_else(invalid)?;
+        let tasks = reply
+            .tasks
+            .into_iter()
+            .map(store::TaskDetails::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        if !tasks.first().is_some_and(|t| {
+            t.task_id == reply.root_task_id && t.status == schedule::Status::Failed
+        }) || !tasks.iter().map(|t| &t.task_id).eq(&reply.add_order)
+            || !reply.add_order.iter().rev().eq(&reply.delete_order)
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            project_id: reply.project_id,
+            graph_version: reply.graph_version,
+            root_task_id: reply.root_task_id,
+            failure: store::Failure {
+                reason: failure.reason,
+                help_request: failure.help_request,
+            },
+            tasks,
+            delete_order: reply.delete_order,
+            add_order: reply.add_order,
         })
     }
 }

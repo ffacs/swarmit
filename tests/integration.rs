@@ -77,6 +77,50 @@ fn publish(
 }
 
 #[test]
+fn admin_result_keeps_the_original_publication_when_the_head_advances() {
+    let mut s = Store::open(":memory:").unwrap();
+    s.configure_project("survey", &[source("docs", "v1")])
+        .unwrap();
+    let first = task(&mut s, "edit", &[("docs", Access::Write)], &[]);
+    task(&mut s, "edit-again", &[("docs", Access::Write)], &[&first]);
+    let mut saved = Vec::new();
+    for revision in ["v2", "v3"] {
+        let lease = claim(&mut s, "worker", revision);
+        let mut next = change(&lease, "docs", revision);
+        next.paths = vec!["report.md".into()];
+        saved.push(publish(&mut s, &lease, "worker", revision, &[next]).unwrap());
+    }
+    let result = s.get_task_result(admin("review"), &first).unwrap();
+    assert_eq!(result.delivery_id, saved[0].delivery_id);
+    assert_eq!(result.integrated_revision, saved[0].integrated_revision);
+    assert_ne!(result.integrated_revision, saved[1].integrated_revision);
+    assert_eq!(result.artifacts.len(), 1);
+    let published = &result.artifacts[0];
+    assert_eq!(published.id, "docs");
+    assert_eq!(published.base_revision.as_deref(), Some("v1"));
+    assert_eq!(published.result_revision, "v2");
+    assert_eq!(published.paths, ["report.md"]);
+    let json = String::from_utf8(result.encode_json().unwrap()).unwrap();
+    assert!(!json.contains("file:///") && !json.contains("uri"));
+    let member = Call {
+        role: Role::Member,
+        ..admin("review")
+    };
+    assert!(matches!(
+        s.get_task_result(member, &first),
+        Err(Error::Forbidden)
+    ));
+    let other = Call {
+        project: "other",
+        ..admin("review")
+    };
+    assert!(matches!(
+        s.get_task_result(other, &first),
+        Err(Error::Rejected(Rejection::MissingTask))
+    ));
+}
+
+#[test]
 fn independent_writes_merge_while_an_earlier_read_stays_pinned() {
     let temp = tempfile::NamedTempFile::new().unwrap();
     let clock = Clock::default();

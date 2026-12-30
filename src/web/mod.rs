@@ -70,6 +70,7 @@ pub fn router_with_shutdown(
         .route("/", get(page))
         .route("/style.css", get(style))
         .route("/app.mjs", script(include_str!("../../web/app.mjs")))
+        .route("/graph.mjs", script(include_str!("../../web/graph.mjs")))
         .route(
             "/project.mjs",
             script(include_str!("../../web/project.mjs")),

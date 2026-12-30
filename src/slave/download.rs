@@ -187,7 +187,7 @@ async fn receive(
             })
             .await?;
     }
-    if left != 0 || crate::hex(&hash.finalize()) != expected.sha256 {
+    if left != 0 || !expected.matches_sha256(&hash.finalize()) {
         return Err(Error::CorruptInput);
     }
     batch.disk(move || Ok(file.flush()?)).await

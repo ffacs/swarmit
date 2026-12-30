@@ -59,7 +59,7 @@ fn refused(reason: Rejection) -> Status {
     use Rejection::*;
     // Keep status messages bounded. Never reflect arbitrary input strings.
     let (code, message) = match &reason {
-        RequestConflict => (Code::AlreadyExists, reason.to_string()),
+        RequestConflict | InstanceConflict => (Code::AlreadyExists, reason.to_string()),
         MissingTask | MissingEdge => (Code::NotFound, reason.to_string()),
         AttachmentTooLarge | SplitTooLarge => (Code::ResourceExhausted, reason.to_string()),
         InvalidPayload | InvalidOutputs | InvalidFailure | InvalidScope | InvalidArtifact
@@ -81,6 +81,7 @@ fn refused(reason: Rejection) -> Status {
             "task is not an eligible leaf".into(),
         ),
         StaleFailure
+        | TaskNotDone
         | WrongSnapshot
         | UnavailableAttachment
         | StaleNode

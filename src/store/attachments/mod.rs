@@ -10,7 +10,7 @@ use super::*;
 mod transfer;
 mod upload;
 pub use transfer::Download;
-pub(super) use transfer::{bind, check_selection, inputs};
+pub(super) use transfer::{bind, check_selection, inputs, published};
 pub use upload::{PreparedUpload, Upload, UploadHeader};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +19,12 @@ pub struct Attachment {
     pub name: String,
     pub size_bytes: u64,
     pub sha256: String,
+}
+
+impl Attachment {
+    pub fn matches_sha256(&self, digest: &[u8]) -> bool {
+        digest.len() == 32 && crate::hex(digest) == self.sha256
+    }
 }
 
 pub(super) struct Storage {

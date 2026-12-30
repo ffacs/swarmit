@@ -1,5 +1,6 @@
 import { ProjectApi } from "./api.mjs";
-import { blockedTasks, issueText, readProject, state } from "./project.mjs";
+import { drawGraph } from "./graph.mjs";
+import { blockedTasks, elapsed, issueText, matchingTasks, readAttempts, readDashboard, state } from "./project.mjs";
 
 const byId = id => document.getElementById(id);
 const labels = {
@@ -16,7 +17,7 @@ const errors = {
 };
 const message = error => errors[error.code] || "无法同步项目，请检查与 Master 的连接。";
 let api, view, selected, timer;
-let history = false;
+let mode = "current";
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -25,17 +26,19 @@ function element(tag, text, className) {
   return node;
 }
 
+function taskLabel(task) {
+  return task.needs_answer ? "需要协助" : labels[state(task)];
+}
+
 function badge(task) {
-  const key = state(task);
-  const label = task.needs_answer ? "需要协助" : labels[key];
-  return element("span", label, "badge " + key.toLowerCase());
+  return element("span", taskLabel(task), "badge " + state(task).toLowerCase());
 }
 
 function disconnect(error) {
   clearTimeout(timer);
   api?.close();
   api = view = selected = undefined;
-  history = false;
+  mode = "current";
   byId("workspace").replaceChildren();
   byId("login").hidden = false;
   byId("login-error").textContent = error ? message(error) : "";
@@ -63,9 +66,21 @@ function openDashboard() {
   byId("workspace").append(byId("dashboard").content.cloneNode(true));
   byId("disconnect").onclick = () => disconnect();
   byId("reload").onclick = refresh;
-  byId("current").onclick = () => showTasks(false);
-  byId("history").onclick = () => showTasks(true);
-  byId("filter").onchange = () => showTasks(false);
+  for (const tab of ["current", "graph", "history"]) {
+    byId(tab).onclick = () => {
+      if (mode === "graph") byId("filter").value = "";
+      showTasks(tab, selected);
+    };
+  }
+  byId("filter").onchange = () => showTasks("current", selected);
+  byId("query").oninput = search;
+  byId("lookup").onsubmit = event => {
+    event.preventDefault();
+    const matches = search();
+    if (!matches.length) return;
+    const index = matches.findIndex(t => t.task_id === selected);
+    follow(matches[(index + 1) % matches.length].task_id);
+  };
   byId("back").onclick = () => byId("rows").querySelector('[aria-pressed="true"]')?.focus();
 }
 
@@ -75,7 +90,7 @@ async function refresh() {
   if (view) byId("reload").disabled = true;
   let next;
   try {
-    next = await readProject(client, view);
+    next = await readDashboard(client, view);
   } catch (error) {
     if (api !== client) return;
     if (!view || client.closed || error.denied) return disconnect(error);
@@ -94,7 +109,10 @@ async function refresh() {
     byId("updated").classList.remove("offline");
     byId("updated").textContent = "上次同步 " + new Date().toLocaleTimeString("zh-CN");
     renderSummary();
-    if (changed) showTasks(history, selected);
+    if (changed) showTasks(mode, selected);
+    else if (byId("attempts")?.dataset.refresh === "true") {
+      loadAttempts(view.status.tasks.find(t => t.task_id === selected), byId("attempts"));
+    }
   }
   byId("reload").disabled = false;
   timer = setTimeout(refresh, 5000);
@@ -111,22 +129,50 @@ function renderSummary() {
   byId("total").textContent = current.length;
   byId("progress").max = current.length || 1;
   byId("progress").value = counts.DONE;
+  byId("connections").textContent = view.activity?.waiting_connections ?? "—";
+  byId("leases").textContent = view.activity?.active_leases ?? "—";
+  byId("activity-note").textContent = !view.activity ? "暂时无法获取运行状态" :
+    counts.READY && view.activity.waiting_connections === "0" && view.activity.active_leases === "0" ?
+      "有任务已就绪，暂无 Slave 等待领取" : "";
 }
 
-function showTasks(past, target) {
-  history = past;
-  byId("history").setAttribute("aria-pressed", past);
-  byId("current").setAttribute("aria-pressed", !past);
+function search() {
+  const query = byId("query").value.trim();
+  const matches = matchingTasks(view, query);
+  const index = matches.findIndex(t => t.task_id === selected);
+  byId("matches").textContent = !query ? "" : !matches.length ? "未找到" :
+    index < 0 ? `${matches.length} 项` : `${index + 1} / ${matches.length}`;
+  byId("locate").disabled = !matches.length;
+  byId("locate").textContent = matches.length > 1 && index >= 0 ? "下一项" : "定位";
+  return matches;
+}
+
+function showTasks(tab, target) {
+  mode = tab;
+  const past = tab === "history", graph = tab === "graph";
+  for (const name of ["current", "graph", "history"]) {
+    byId(name).setAttribute("aria-pressed", name === tab);
+  }
   const filter = byId("filter");
-  filter.hidden = past;
+  filter.hidden = tab !== "current";
+  byId("labels").hidden = graph;
+  byId("direction").hidden = !graph;
   const tasks = past ? view.history : view.current;
+  const rows = byId("rows");
+  rows.classList.toggle("diagram", graph);
+  if (graph && tasks.length) {
+    const { canvas, buttons } = drawGraph(tasks, taskLabel, selectTask);
+    rows.replaceChildren(canvas);
+    const task = tasks.find(t => t.task_id === target) || tasks.find(t => t.status === "FAILED") || tasks[0];
+    selectTask(task, buttons.get(task.task_id));
+    return;
+  }
   let visible = tasks;
   if (!past) {
     // Keep failures visible even when independent tasks are still running.
     visible = filter.value ? tasks.filter(t => state(t) === filter.value) :
       [...tasks.filter(t => t.status === "FAILED"), ...tasks.filter(t => t.status !== "FAILED")];
   }
-  const rows = byId("rows");
   const list = document.createDocumentFragment();
   for (const task of visible) {
     const row = element("button", "", "row");
@@ -148,8 +194,9 @@ function showTasks(past, target) {
 
 function follow(id) {
   byId("filter").value = "";
-  showTasks(view.history.some(t => t.task_id === id), id);
-  byId("rows").querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest" });
+  const past = view.history.some(t => t.task_id === id);
+  showTasks(past ? "history" : mode === "graph" ? "graph" : "current", id);
+  byId("rows").querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 function taskLink(id, name) {
@@ -181,6 +228,7 @@ function blockedLinks(title, tasks) {
 
 function selectTask(task, row, clicked = false) {
   selected = task?.task_id;
+  search();
   const detail = byId("detail");
   detail.replaceChildren();
   if (!task) {
@@ -189,6 +237,17 @@ function selectTask(task, row, clicked = false) {
   }
   byId("rows").querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
   row.setAttribute("aria-pressed", "true");
+  if (mode === "graph") {
+    const rows = byId("rows");
+    for (const edge of rows.querySelectorAll(".edge")) {
+      edge.classList.toggle("active", edge.dataset.from === selected || edge.dataset.to === selected);
+    }
+    if (!clicked) {
+      const box = rows.getBoundingClientRect(), node = row.getBoundingClientRect();
+      rows.scrollLeft += node.left - box.left + (node.width - box.width) / 2;
+      rows.scrollTop += node.top - box.top + (node.height - box.height) / 2;
+    }
+  }
   const meta = element("div", "", "meta");
   meta.append(badge(task), element("span", "版本 " + task.node_version));
   detail.append(meta, element("code", task.task_id, "task-id"));
@@ -202,10 +261,67 @@ function selectTask(task, row, clicked = false) {
     const { direct, indirect } = blockedTasks(view, task);
     detail.append(blockedLinks("直接阻塞的任务", direct));
     if (indirect.length) detail.append(blockedLinks("间接阻塞的任务", indirect));
-  } else if (!history) {
+  } else if (mode !== "history") {
     detail.append(links("直接后续任务", view.successors.get(task.task_id) || []));
   }
+  if (view.role === "admin") {
+    const attempts = element("section", "", "links");
+    attempts.id = "attempts";
+    attempts.append(element("h3", "执行记录"), element("p", "正在读取…", "note"));
+    detail.append(attempts);
+    loadAttempts(task, attempts);
+  }
   if (clicked && byId("back").offsetWidth) byId("info").focus();
+}
+
+const outcomes = {
+  SUCCESS: ["已完成", "done"], FAILURE: ["失败", "failed"],
+  EXPIRED: ["租约过期", "waiting"], SPLIT: ["已拆分", "replaced"],
+};
+const localTime = ms => ms === null ? "未记录" : new Date(Number(ms)).toLocaleString("zh-CN");
+
+async function loadAttempts(task, panel) {
+  const client = api;
+  panel.dataset.refresh = "false";
+  let history;
+  try {
+    history = await readAttempts(client, task);
+  } catch (error) {
+    if (api !== client) return;
+    if (client.closed) return disconnect(error);
+    if (error.denied) {
+      view.role = "member";
+      view.failures.clear();
+      delete view.pendingList;
+      renderSummary();
+      showTasks(mode, selected);
+      return;
+    }
+  }
+  // Switching tasks, signing out and role changes all detach the old panel.
+  if (api !== client || !panel.isConnected || view.role !== "admin") return;
+  panel.dataset.refresh = String(!history || task.status === "RUNNING");
+  const attempts = history?.attempts;
+  panel.replaceChildren(element("h3", attempts?.length ? `执行记录（${attempts.length}）` : "执行记录"));
+  if (!attempts?.length) {
+    panel.append(element("p", attempts ? "暂无执行记录" : "暂未获取到此版本的执行记录，等待下次同步。", "note"));
+    return;
+  }
+  for (const attempt of attempts) {
+    const card = element("article", "", "attempt");
+    const [label, color] = outcomes[attempt.outcome] || ["运行中", "running"];
+    const meta = element("div", "", "meta");
+    meta.append(element("span", label, "badge " + color),
+      element("strong", `第 ${attempt.attempt_no} / ${attempt.attempt_limit} 次`),
+      element("span", elapsed(attempt, history.observed_at)));
+    card.append(meta, element("p", "执行者 " + attempt.holder));
+    const end = attempt.ended_at === null ? "租约到期 " + localTime(attempt.expires_at) :
+      "结束 " + localTime(attempt.ended_at);
+    card.append(element("p", "开始 " + localTime(attempt.started_at) + "\n" + end, "note"));
+    if (attempt.reason) card.append(element("p", attempt.reason, "reason"));
+    if (attempt.help_request) card.append(element("p", "Worker 提问：" + attempt.help_request));
+    panel.append(card);
+  }
 }
 
 function showFailure(task) {

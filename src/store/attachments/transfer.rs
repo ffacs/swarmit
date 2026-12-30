@@ -68,6 +68,21 @@ fn descriptor(row: &rusqlite::Row<'_>) -> rusqlite::Result<Attachment> {
     })
 }
 
+pub(in crate::store) fn published(
+    db: &Connection,
+    project: &str,
+    delivery: &str,
+) -> Result<Vec<Attachment>> {
+    Ok(db
+        .prepare(
+            "SELECT f.attachment_id,f.name,f.size_bytes,f.sha256
+             FROM delivery_attachments a JOIN attachments f USING(project_id,attachment_id)
+             WHERE a.project_id=?1 AND a.delivery_id=?2 ORDER BY a.position",
+        )?
+        .query_map([project, delivery], descriptor)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 pub(in crate::store) fn inputs(
     db: &Connection,
     project: &str,
@@ -226,6 +241,33 @@ impl Store {
             authorized_file(&self.db, call, binding, &reference, self.observed_at)?;
         Ok(Download {
             storage,
+            key,
+            descriptor,
+        })
+    }
+
+    pub fn download_task_attachment(
+        &self,
+        call: Call<'_>,
+        task: &str,
+        id: &str,
+    ) -> Result<Download> {
+        call.authorize(Role::Admin)?;
+        let (descriptor, key) = self
+            .db
+            .query_row(
+                "SELECT f.attachment_id,f.name,f.size_bytes,f.sha256,f.storage_key
+                 FROM deliveries d JOIN delivery_attachments a USING(project_id,delivery_id)
+                 JOIN attachments f USING(project_id,attachment_id)
+                 WHERE d.project_id=?1 AND d.task_id=?2 AND d.status='DONE'
+                   AND f.attachment_id=?3 AND f.task_id=d.task_id AND f.lease_id=d.lease_id",
+                [call.project, task, id],
+                |row| Ok((descriptor(row)?, row.get(4)?)),
+            )
+            .optional()?
+            .ok_or(Rejection::UnavailableAttachment)?;
+        Ok(Download {
+            storage: self.storage.clone().ok_or(Error::StorageUnavailable)?,
             key,
             descriptor,
         })

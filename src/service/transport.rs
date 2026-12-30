@@ -191,6 +191,29 @@ impl MasterService for Master {
         Master::get_task(self, request).await
     }
 
+    async fn export_task(
+        &self,
+        request: Request<rpc::ExportTaskRequest>,
+    ) -> Result<Response<rpc::ExportTaskResponse>, Status> {
+        Master::export_task(self, request).await
+    }
+
+    async fn get_task_result(
+        &self,
+        request: Request<rpc::GetTaskResultRequest>,
+    ) -> Result<Response<rpc::GetTaskResultResponse>, Status> {
+        Master::get_task_result(self, request).await
+    }
+
+    type DownloadTaskAttachmentStream = BoxStream<rpc::AttachmentChunk>;
+
+    async fn download_task_attachment(
+        &self,
+        request: Request<rpc::DownloadTaskAttachmentRequest>,
+    ) -> Result<Response<Self::DownloadTaskAttachmentStream>, Status> {
+        Master::download_task_attachment(self, request).await
+    }
+
     async fn add_task(
         &self,
         request: Request<rpc::AddTaskRequest>,

@@ -205,7 +205,7 @@ impl Reader {
         self.offset += bytes;
         self.hash.update(&data);
         let next = if self.offset == expected.size_bytes {
-            if crate::hex(&self.hash.finalize()) != expected.sha256 {
+            if !expected.matches_sha256(&self.hash.finalize()) {
                 return Err(store::Error::InconsistentStorage);
             }
             None
@@ -218,7 +218,7 @@ impl Reader {
 
 struct Outgoing {
     auth: Authorized,
-    binding: store::Binding,
+    binding: Option<store::Binding>,
     reads: Arc<Semaphore>,
     reader: Option<Reader>,
 }
@@ -241,7 +241,11 @@ impl Outgoing {
         let result = file_io(move || Ok((reader.next()?, slot))).await;
         // A client can pause before polling or lose its lease during disk I/O.
         // Check the live binding immediately before releasing each chunk.
-        check_transfer(&self.auth, &self.binding, false).await?;
+        if let Some(binding) = &self.binding {
+            check_transfer(&self.auth, binding, false).await?;
+        } else {
+            self.auth.check()?;
+        }
         let ((chunk, next), _slot) = result?;
         self.reader = next;
         Ok((!chunk.data.is_empty()).then_some((chunk, self)))
@@ -265,6 +269,30 @@ impl Master {
         let download = auth
             .execute(move |s, c| s.download_attachment(c, &key, &body.attachment_id))
             .await?;
+        Ok(self.stream_file(auth, Some(binding), download, available))
+    }
+
+    pub async fn download_task_attachment(
+        &self,
+        request: Request<rpc::DownloadTaskAttachmentRequest>,
+    ) -> Result<Response<tonic::codegen::BoxStream<rpc::AttachmentChunk>>, Status> {
+        let peer_limit = transport::receive_limit(request.metadata());
+        let (auth, body) =
+            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        let available = self.response_limit.min(peer_limit?) - 4;
+        let download = auth
+            .execute(move |s, c| s.download_task_attachment(c, &body.task_id, &body.attachment_id))
+            .await?;
+        Ok(self.stream_file(auth, None, download, available))
+    }
+
+    fn stream_file(
+        &self,
+        auth: Authorized,
+        binding: Option<store::Binding>,
+        download: store::Download,
+        available: usize,
+    ) -> Response<tonic::codegen::BoxStream<rpc::AttachmentChunk>> {
         let stream = Outgoing {
             auth,
             binding,
@@ -276,9 +304,9 @@ impl Master {
                 hash: Default::default(),
             }),
         };
-        Ok(Response::new(Box::pin(futures_util::stream::try_unfold(
+        Response::new(Box::pin(futures_util::stream::try_unfold(
             stream,
             Outgoing::next,
-        ))))
+        )))
     }
 }

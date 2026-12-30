@@ -88,6 +88,8 @@ impl From<AccessError> for Error {
                     | DuplicatePrerequisite(_)
                     | InvalidLocalId(_) => StatusCode::UNPROCESSABLE_ENTITY,
                     RequestConflict
+                    | InstanceConflict
+                    | TaskNotDone
                     | StaleFailure
                     | WrongSnapshot
                     | UnavailableAttachment

@@ -110,6 +110,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS active_task ON attempts(project_id, task_id) W
 CREATE INDEX IF NOT EXISTS expiring ON attempts(project_id, expires_at) WHERE ended_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS attempt_binding ON attempts(project_id, task_id, lease_id);
 
+-- Attempts from earlier Masters have no row here. Their start time is unknown.
+CREATE TABLE IF NOT EXISTS attempt_details (
+    project_id TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    instance_id TEXT,
+    started_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id,lease_id),
+    FOREIGN KEY (project_id,lease_id) REFERENCES attempts(project_id,lease_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS attempt_snapshots (
     project_id TEXT NOT NULL,
     lease_id TEXT NOT NULL,

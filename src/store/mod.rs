@@ -15,15 +15,18 @@ use tokio_util::sync::CancellationToken;
 use crate::artifact::Shared;
 use crate::schedule::{Dependency, Schedule, ScheduleError, Status, Task};
 
+mod activity;
 mod artifacts;
 mod attachments;
 mod delivery;
+mod export;
 mod failures;
 mod graph;
 mod integration;
 mod leases;
 mod maintenance;
 mod rejection;
+mod results;
 mod split;
 mod status;
 mod tasks;
@@ -33,6 +36,7 @@ pub use attachments::{Attachment, Download, PreparedUpload, Upload, UploadHeader
 pub use delivery::{
     CheckedDelivery, Delivered, DeliveryExtras, DeliveryPreflight, Outcome, RevisionCheck,
 };
+pub use export::TaskExport;
 pub use failures::{FailedTask, Failure};
 pub use graph::{ArtifactView, GraphView, TaskView};
 pub use integration::ArtifactChange;
@@ -41,6 +45,7 @@ pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Renewal};
 pub use maintenance::{
     Execution, MaintenanceInput, MaintenanceJob, MaintenanceProposal, MaintenanceResult, Operation,
 };
+pub use results::{PublishedArtifact, TaskResult};
 pub use status::{Decision, ProjectStatus, TaskDetails, TaskStatus};
 pub use tasks::{Access, Grant, NewTask, ProposedTask, TaskCreated, TaskDeleted};
 pub(crate) use tasks::{allows, valid_component, valid_path};
@@ -80,6 +85,8 @@ impl Call<'_> {
 pub enum Rejection {
     #[error("request ID reused with different content")]
     RequestConflict,
+    #[error("another instance of this Slave already holds a lease in this project")]
+    InstanceConflict,
     #[error("expected one UTF-8 JSON payload")]
     InvalidPayload,
     #[error("expected one UTF-8 JSON result")]
@@ -118,6 +125,8 @@ pub enum Rejection {
     Cycle,
     #[error("task does not exist in the active graph")]
     MissingTask,
+    #[error("task has no published result yet")]
+    TaskNotDone,
     #[error("task version changed")]
     StaleNode,
     #[error("task version changed and the task has direct successors")]

@@ -6,6 +6,10 @@ use super::*;
 #[serde(tag = "method", deny_unknown_fields)]
 pub(super) enum Operation {
     GetProjectStatus {},
+    GetProjectActivity {},
+    GetTaskHistory {
+        task_id: String,
+    },
     AddTask {
         depends_on: Vec<String>,
         // Transport the editor's text verbatim, including whitespace
@@ -30,16 +34,23 @@ struct FailureList {
 impl Operation {
     pub(super) fn role(&self) -> Role {
         match self {
-            Self::GetProjectStatus {} => Role::Member,
-            Self::AddTask { .. } | Self::ListFailedTasks {} | Self::DeleteTask { .. } => {
-                Role::Admin
-            }
+            Self::GetProjectStatus {} | Self::GetProjectActivity {} => Role::Member,
+            Self::GetTaskHistory { .. }
+            | Self::AddTask { .. }
+            | Self::ListFailedTasks {}
+            | Self::DeleteTask { .. } => Role::Admin,
         }
     }
 
     pub(super) async fn run(self, session: Session) -> Result<Response, Error> {
         match self {
             Self::GetProjectStatus {} => session.execute(|s, c| s.project_status(c)).await,
+            Self::GetProjectActivity {} => session.execute(|s, c| s.project_activity(c)).await,
+            Self::GetTaskHistory { task_id } => {
+                session
+                    .execute(move |s, c| s.task_history(c, &task_id))
+                    .await
+            }
             Self::AddTask {
                 depends_on,
                 payload_json,

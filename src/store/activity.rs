@@ -1,0 +1,96 @@
+use super::*;
+
+#[derive(Serialize)]
+pub(crate) struct ProjectActivity {
+    observed_at: i64,
+    waiting_connections: u64,
+    active_leases: u64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct TaskHistory {
+    task_id: String,
+    node_version: u64,
+    observed_at: i64,
+    attempts: Vec<Attempt>,
+}
+
+#[derive(Serialize)]
+struct Attempt {
+    attempt_no: u32,
+    attempt_limit: u32,
+    holder: String,
+    started_at: Option<i64>,
+    expires_at: i64,
+    ended_at: Option<i64>,
+    outcome: Option<String>,
+    reason: Option<String>,
+    help_request: Option<String>,
+}
+
+impl Store {
+    pub(crate) fn project_activity(&mut self, call: Call<'_>) -> Result<ProjectActivity> {
+        call.authorize(Role::Member)?;
+        let observed_at = self.reclaim_due(call.project)?;
+        // Only an idle WaitForTask stream owns a receiver. Assignment or
+        // cancellation drops it without a separate Slave registry or ping.
+        let waiting_connections = self
+            .dispatch_changes
+            .get(call.project)
+            .map_or(0, |changes| changes.receiver_count() as u64);
+        let active_leases = self.db.query_row(
+            "SELECT count(*) FROM attempts WHERE project_id=?1 AND ended_at IS NULL",
+            [call.project],
+            |row| row.get(0),
+        )?;
+        Ok(ProjectActivity {
+            observed_at,
+            waiting_connections,
+            active_leases,
+        })
+    }
+
+    pub(crate) fn task_history(&mut self, call: Call<'_>, task: &str) -> Result<TaskHistory> {
+        call.authorize(Role::Admin)?;
+        let observed_at = self.reclaim_due(call.project)?;
+        let node_version = self
+            .db
+            .query_row(
+                "SELECT node_version FROM tasks WHERE project_id=?1 AND task_id=?2",
+                [call.project, task],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Rejection::MissingTask)?;
+        // Attempt numbers can restart in legacy projects. The post-claim
+        // node version preserves the order even for equal timestamps.
+        let attempts = self
+            .db
+            .prepare(
+                "SELECT a.attempt_no,a.attempt_limit,a.holder,d.started_at,a.expires_at,
+                    a.ended_at,a.outcome,a.reason,a.help_request
+                 FROM attempts a LEFT JOIN attempt_details d USING(project_id,lease_id)
+                 WHERE a.project_id=?1 AND a.task_id=?2 ORDER BY a.node_version DESC",
+            )?
+            .query_map([call.project, task], |row| {
+                Ok(Attempt {
+                    attempt_no: row.get(0)?,
+                    attempt_limit: row.get(1)?,
+                    holder: row.get(2)?,
+                    started_at: row.get(3)?,
+                    expires_at: row.get(4)?,
+                    ended_at: row.get(5)?,
+                    outcome: row.get(6)?,
+                    reason: row.get(7)?,
+                    help_request: row.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(TaskHistory {
+            task_id: task.into(),
+            node_version,
+            observed_at,
+            attempts,
+        })
+    }
+}

@@ -4,8 +4,22 @@ use rpc::{claim_task_response::Result as Poll, wait_for_task_response::Result as
 use tokio::sync::watch;
 use tonic::codegen::BoxStream;
 
+fn instance_id(metadata: &MetadataMap) -> Result<Option<String>, Status> {
+    let mut values = metadata.get_all(INSTANCE_ID).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let invalid = || Status::invalid_argument("expected one UUID in swarmit-instance-id");
+    if values.next().is_some() {
+        return Err(invalid());
+    }
+    let id = uuid::Uuid::try_parse_ascii(value.as_bytes()).map_err(|_| invalid())?;
+    Ok(Some(id.to_string()))
+}
+
 struct DispatchStream {
     auth: Authorized,
+    instance: Option<String>,
     access: watch::Receiver<()>,
     shutdown: CancellationToken,
     limit: usize,
@@ -37,9 +51,12 @@ impl DispatchStream {
                 }
             }
             let limit = self.limit;
+            let instance = self.instance.clone();
             let (claim, idle) = self
                 .auth
-                .execute(move |s, c| s.dispatch(c, |s| claim_response(s, c, limit)))
+                .execute(move |s, c| {
+                    s.dispatch(c, |s| claim_response(s, c, instance.as_deref(), limit))
+                })
                 .await?;
             self.idle = idle;
             let event = match claim {
@@ -86,9 +103,11 @@ impl Master {
         request: Request<rpc::WaitForTaskRequest>,
         capacity: Result<usize, Status>,
     ) -> Result<Response<BoxStream<rpc::WaitForTaskResponse>>, Status> {
+        let instance = instance_id(request.metadata());
         let (auth, _) = self.request(request, Role::Slave, |r| (&r.project_id, &r.request_id))?;
         self.require_capacity(capacity)?;
         let stream = DispatchStream {
+            instance: instance?,
             access: auth.access_changes(),
             auth,
             shutdown: self.shutdown.clone(),
@@ -115,14 +134,16 @@ impl Master {
         request: Request<rpc::ClaimTaskRequest>,
         capacity: Result<usize, Status>,
     ) -> Result<Response<rpc::ClaimTaskResponse>, Status> {
+        let instance = instance_id(request.metadata());
         let (auth, _) = self.request(request, Role::Slave, |r| (&r.project_id, &r.request_id))?;
+        let instance = instance?;
         // Reject an incompatible Slave before it joins the queue, even
         // when the first task happens to be small. All admitted Slaves
         // must be able to take the oldest task in creation order.
         self.require_capacity(capacity)?;
         let limit = self.response_limit;
         let claim = auth
-            .execute(move |s, c| claim_response(s, c, limit))
+            .execute(move |s, c| claim_response(s, c, instance.as_deref(), limit))
             .await?;
         let result = match claim {
             store::Claim::Assigned(reply) => return Ok(Response::new(reply)),
@@ -175,9 +196,10 @@ impl From<store::Blocker> for rpc::Blocker {
 fn claim_response(
     s: &mut store::Store,
     call: store::Call<'_>,
+    instance: Option<&str>,
     limit: usize,
 ) -> store::Result<store::Claim<rpc::ClaimTaskResponse>> {
-    s.claim_with(call, limit, |task, now| {
+    s.claim_with(call, instance, limit, |task, now| {
         let expiry = task.expires_at;
         // Reserve the largest Protobuf varints for both timestamps. Even
         // after many renewals a replay must still fit the same client.
@@ -332,7 +354,7 @@ mod tests {
         clock.store(100, Ordering::Relaxed);
         let claim = call(Role::Slave, "two");
         assert!(matches!(
-            claim_response(&mut s, claim, 1024),
+            claim_response(&mut s, claim, None, 1024),
             Err(store::Error::AssignmentTooLarge)
         ));
         clock.store(99, Ordering::Relaxed);
@@ -362,12 +384,12 @@ mod tests {
             .unwrap()
             .task_id;
         let key = call(Role::Slave, "blocked");
-        let result = claim_response(&mut s, key, 1024).unwrap();
+        let result = claim_response(&mut s, key, None, 1024).unwrap();
         let Claim::Blocked { blockers, .. } = &result else {
             panic!()
         };
         assert_eq!(blockers[0].task_id, id);
-        assert_eq!(claim_response(&mut s, key, 2048).unwrap(), result);
+        assert_eq!(claim_response(&mut s, key, None, 2048).unwrap(), result);
         assert_eq!(s.schedule("survey").unwrap().next_ready(), None);
     }
 
@@ -409,7 +431,7 @@ mod tests {
             .unwrap();
         }
         let request = call(Role::Slave, "joined");
-        let Claim::Assigned(reply) = claim_response(&mut s, request, 2048).unwrap() else {
+        let Claim::Assigned(reply) = claim_response(&mut s, request, None, 2048).unwrap() else {
             panic!()
         };
         let Some(Poll::Assigned(a)) = reply.result.as_ref() else {
@@ -423,13 +445,13 @@ mod tests {
         for key in [request, call(Role::Slave, "reuse")] {
             for limit in [1024, 1250] {
                 assert!(matches!(
-                    claim_response(&mut s, key, limit),
+                    claim_response(&mut s, key, None, limit),
                     Err(store::Error::AssignmentTooLarge)
                 ));
             }
         }
         assert_eq!(
-            claim_response(&mut s, request, 2048).unwrap(),
+            claim_response(&mut s, request, None, 2048).unwrap(),
             Claim::Assigned(reply)
         );
     }

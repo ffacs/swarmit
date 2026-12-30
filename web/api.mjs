@@ -31,6 +31,14 @@ function validResult(method, result) {
   switch (method) {
     case "GetProjectStatus":
       return Array.isArray(result.tasks) && Array.isArray(result.pending_decisions);
+    case "GetProjectActivity":
+      return [result.waiting_connections, result.active_leases].every(n => id(n) && /^\d+$/.test(n));
+    case "GetTaskHistory":
+      return id(result.task_id) && id(result.node_version) && id(result.observed_at) &&
+        Array.isArray(result.attempts) && result.attempts.every(a =>
+          isRecord(a) && id(a.holder) && Number.isInteger(a.attempt_no) &&
+          Number.isInteger(a.attempt_limit) && id(a.expires_at) &&
+          (a.started_at === null || id(a.started_at)) && (a.ended_at === null || id(a.ended_at)));
     case "ListFailedTasks":
       return Array.isArray(result.tasks);
     case "AddTask":

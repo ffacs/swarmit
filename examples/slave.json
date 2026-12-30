@@ -1,0 +1,3 @@
+{
+  "worker": { "program": "../target/debug/examples/survey" }
+}

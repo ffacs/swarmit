@@ -1,0 +1,12 @@
+{
+  "grpc": "127.0.0.1:7331",
+  "web": "127.0.0.1:7330",
+  "state_dir": "../.swarmit/survey/state",
+  "access_file": "../.swarmit/survey/access.json",
+  "projects": [
+    {
+      "id": "survey",
+      "maintainer": { "program": "../target/debug/examples/survey" }
+    }
+  ]
+}

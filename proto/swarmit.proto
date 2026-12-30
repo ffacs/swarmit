@@ -9,6 +9,11 @@ service MasterService {
   rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
   // Administrator-only live read, including tasks retained in history.
   rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
+  // Administrator-only snapshot of a failed task and all active descendants.
+  rpc ExportTask(ExportTaskRequest) returns (ExportTaskResponse);
+  // Project administrators can retrieve published results of DONE tasks.
+  rpc GetTaskResult(GetTaskResultRequest) returns (GetTaskResultResponse);
+  rpc DownloadTaskAttachment(DownloadTaskAttachmentRequest) returns (stream AttachmentChunk);
   rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
@@ -16,6 +21,9 @@ service MasterService {
   // swarmit-response-bytes (defaults to 4 MiB). Each enrolled Slave must
   // accept the Master ceiling, which defaults to 256 MiB. Configuration
   // mismatches fail before looking at the queue or issuing a lease.
+  // Send one swarmit-instance-id UUID in metadata on both WaitForTask and
+  // ClaimTask. Keep it across reconnects. A different instance sharing a
+  // holder with a live lease is rejected with INSTANCE_CONFLICT.
   rpc WaitForTask(WaitForTaskRequest) returns (stream WaitForTaskResponse);
   rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
   // SPLIT uses the same receive-limit contract as ClaimTask. A mapping
@@ -112,6 +120,53 @@ message GetTaskResponse {
   // The original UTF-8 JSON bytes and explicit artifact grants.
   bytes payload = 5;
   repeated Grant scope = 6;
+}
+
+message ExportTaskRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+}
+
+message ExportTaskResponse {
+  string project_id = 1;
+  uint64 graph_version = 2;
+  string root_task_id = 3;
+  Failure failure = 4;
+  // Tasks in prerequisite-first order. Preserve outside prerequisite IDs.
+  repeated GetTaskResponse tasks = 5;
+  repeated string delete_order = 6;
+  repeated string add_order = 7;
+}
+
+message GetTaskResultRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+}
+
+message GetTaskResultResponse {
+  string task_id = 1;
+  string delivery_id = 2;
+  // Original JSON bytes, including an explicit null.
+  bytes outputs = 3;
+  repeated Attachment attachments = 4;
+  optional string integrated_revision = 5;
+  repeated PublishedArtifact artifacts = 6;
+}
+
+message PublishedArtifact {
+  string id = 1;
+  optional string base_revision = 2;
+  string result_revision = 3;
+  repeated string paths = 4;
+}
+
+message DownloadTaskAttachmentRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+  string attachment_id = 4;
 }
 
 // Task data is exactly one UTF-8 JSON value. Explicit null is the four

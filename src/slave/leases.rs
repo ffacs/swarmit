@@ -33,6 +33,14 @@ fn deadline(sent: Instant, observed: i64, expires: i64) -> Result<Instant> {
 }
 
 impl Remote {
+    fn identify<T>(&self, mut request: tonic::Request<T>) -> tonic::Request<T> {
+        request.metadata_mut().insert(
+            service::INSTANCE_ID,
+            self.instance.to_string().parse().expect("UUID is ASCII"),
+        );
+        request
+    }
+
     /// The stream can outlive a lease by any amount. Only the short
     /// exchange fetching the committed assignment counts toward its TTL.
     pub(super) async fn wait_for_task(&self, request_id: &str) -> Result<Option<Lease>> {
@@ -43,7 +51,7 @@ impl Remote {
         let mut stream = self
             .client
             .stream()
-            .wait_for_task(request)
+            .wait_for_task(self.identify(tonic::Request::new(request)))
             .await?
             .into_inner();
         let project_id = self.project();
@@ -82,7 +90,7 @@ impl Remote {
         let reply = self
             .client
             .unary(&request, |mut stub, req| async move {
-                stub.claim_task(req).await
+                stub.claim_task(self.identify(req)).await
             })
             .await?;
         match reply.body.result {

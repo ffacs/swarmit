@@ -1,13 +1,17 @@
 use anyhow::{Result, ensure};
 use clap::Subcommand;
 use swarmit::{
-    rpc::{GetTaskRequest, ListFailedTasksRequest, ListFailedTasksResponse, TaskState},
-    store::TaskDetails,
+    rpc::{
+        ExportTaskRequest, GetTaskRequest, ListFailedTasksRequest, ListFailedTasksResponse,
+        TaskState,
+    },
+    store::{TaskDetails, TaskExport},
 };
 
 use super::connect::{Project, json, text, utc};
 
 mod edit;
+mod result;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -23,6 +27,24 @@ pub enum Command {
         #[command(flatten)]
         project: Project,
     },
+    /// Export a failed task and its downstream tasks as one JSON document.
+    Export {
+        /// Failed task to rebuild.
+        #[arg(value_name = "ID")]
+        task_id: String,
+        #[command(flatten)]
+        project: Project,
+    },
+    /// Inspect a completed task's JSON outputs, files and published revisions.
+    Result(result::Task),
+    /// Download all published attachments without overwriting existing files.
+    Download {
+        #[command(flatten)]
+        task: result::Task,
+        /// Directory to create or populate with the attachment names.
+        #[arg(long, value_name = "DIR")]
+        output: std::path::PathBuf,
+    },
     /// List failed tasks, their open questions and blocked successors.
     Failures(Project),
 }
@@ -32,6 +54,8 @@ impl Command {
         match self {
             Self::Add(args) => args.run().await,
             Self::Delete(args) => args.run().await,
+            Self::Result(task) => task.run(None).await,
+            Self::Download { task, output } => task.run(Some(output)).await,
             Self::Show { task_id, project } => {
                 let s = project.open()?;
                 let body = GetTaskRequest {
@@ -45,6 +69,30 @@ impl Command {
                     |out, reply, machine| {
                         ensure!(reply.task_id == body.task_id, "unexpected task in response");
                         show(out, TaskDetails::try_from(reply)?, machine)
+                    },
+                )
+                .await
+            }
+            Self::Export { task_id, project } => {
+                let s = project.open()?;
+                let body = ExportTaskRequest {
+                    project_id: s.project.clone(),
+                    request_id: s.request_id.clone(),
+                    task_id,
+                };
+                s.invoke(
+                    &body,
+                    |mut client, request| async move { client.export_task(request).await },
+                    |out, reply, _| {
+                        ensure!(
+                            reply.project_id == body.project_id
+                                && reply.root_task_id == body.task_id,
+                            "unexpected project or task in export"
+                        );
+                        let export = TaskExport::try_from(reply)?;
+                        out.write_all(&export.encode_json()?)?;
+                        writeln!(out)?;
+                        Ok(())
                     },
                 )
                 .await

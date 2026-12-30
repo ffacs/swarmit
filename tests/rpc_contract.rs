@@ -8,7 +8,7 @@ fn roundtrip<T: Message + Default>(message: T) -> T {
 }
 
 #[test]
-fn contract_has_every_operation_and_only_three_streams_with_no_caller_claims() {
+fn contract_has_every_operation_and_only_four_streams_with_no_caller_claims() {
     let schema = FileDescriptorSet::decode(
         include_bytes!(concat!(env!("OUT_DIR"), "/swarmit.bin")).as_slice(),
     )
@@ -26,6 +26,9 @@ fn contract_has_every_operation_and_only_three_streams_with_no_caller_claims() {
     let names = [
         "GetProjectStatus",
         "GetTask",
+        "ExportTask",
+        "GetTaskResult",
+        "DownloadTaskAttachment",
         "AddTask",
         "DeleteTask",
         "ListFailedTasks",
@@ -66,14 +69,17 @@ fn contract_has_every_operation_and_only_three_streams_with_no_caller_claims() {
         assert_eq!(method.input_type(), format!(".swarmit.v1.{name}Request"));
         let output = match name {
             "UploadAttachment" => "Attachment".into(),
-            "DownloadAttachment" => "AttachmentChunk".into(),
+            "DownloadAttachment" | "DownloadTaskAttachment" => "AttachmentChunk".into(),
             _ => format!("{name}Response"),
         };
         assert_eq!(method.output_type(), format!(".swarmit.v1.{output}"));
         assert_eq!(method.client_streaming(), name == "UploadAttachment");
         assert_eq!(
             method.server_streaming(),
-            matches!(name, "WaitForTask" | "DownloadAttachment")
+            matches!(
+                name,
+                "WaitForTask" | "DownloadAttachment" | "DownloadTaskAttachment"
+            )
         );
         let identity = if name == "UploadAttachment" {
             "UploadHeader".into()
@@ -213,6 +219,7 @@ fn client_server_and_streaming_trait_are_generated() {
     let _service: Option<
         &dyn MasterService<
             WaitForTaskStream = BoxStream<WaitForTaskResponse>,
+            DownloadTaskAttachmentStream = BoxStream<AttachmentChunk>,
             DownloadAttachmentStream = BoxStream<AttachmentChunk>,
         >,
     > = None;

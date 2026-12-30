@@ -5,6 +5,7 @@ impl Rejection {
     pub fn code(&self) -> &'static str {
         match self {
             Self::RequestConflict => "REQUEST_CONFLICT",
+            Self::InstanceConflict => "INSTANCE_CONFLICT",
             Self::InvalidPayload => "INVALID_PAYLOAD",
             Self::InvalidOutputs => "INVALID_OUTPUTS",
             Self::InvalidFailure => "INVALID_FAILURE",
@@ -24,6 +25,7 @@ impl Rejection {
             Self::InvalidLocalId(..) => "INVALID_LOCAL_ID",
             Self::Cycle => "CYCLE",
             Self::MissingTask => "MISSING_TASK",
+            Self::TaskNotDone => "TASK_NOT_DONE",
             Self::StaleDeletion {
                 status: crate::schedule::Status::Failed,
                 ..

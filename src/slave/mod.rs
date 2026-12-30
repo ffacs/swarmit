@@ -103,6 +103,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Remote {
     project: String,
     client: service::Client,
+    instance: uuid::Uuid,
 }
 
 impl Remote {
@@ -111,7 +112,11 @@ impl Remote {
         if project.trim().is_empty() {
             return Err(Error::MissingProject);
         }
-        Ok(Self { project, client })
+        Ok(Self {
+            project,
+            client,
+            instance: uuid::Uuid::new_v4(),
+        })
     }
 
     pub fn project(&self) -> &str {

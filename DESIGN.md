@@ -122,13 +122,37 @@ The Master submits each maintenance proposal as one batch. If the graph version 
 
 ### 1.6 Web UI
 
-The Web UI is a read-only dashboard for one project. The Master serves the page and handles same-origin HTTP requests through the same [operations](#3-rpc-contracts) as the gRPC service. It checks the authenticated user's project permissions on every request, including replays.
+The Web UI is a read-only dashboard for one project. The Master serves the page and handles same-origin HTTP requests through the same project writer as the [gRPC service](#3-rpc-contracts). It checks the authenticated user's project permissions on every request, including replays.
 
-**Tasks.** View all project tasks, including those added directly by your agent. Filter by state and follow dependencies to see what is holding up a task. For example, in the [survey](#survey-brief) project, `count` can run while `pick` needs help and `writer` waits for both.
+**Slave activity.** The Web operation `GetProjectActivity` counts open idle `WaitForTask` subscriptions and unexpired leases in the project. Each stream releases its subscription on assignment or disconnect. A connection count can include several streams from one enrollment. A lease can outlive its connection. This view requires member access and uses no extra Slave ping.
+
+**Execution history.** Administrators can use the Web operation `GetTaskHistory` for the selected task, including retired tasks. The Master returns the current task version, observation time and attempts in descending claim version order. Each record includes the holder, attempt number and limit, start, expiry, end, outcome and any reason or help request. Start times before the upgrade are unknown. The browser checks the task ID and version before rendering and computes running durations from Master time. Neither Web operation stores a receipt or returns a lease ID, instance ID, payload or grant.
+
+**Tasks.** Filter tasks by state or search current and historical tasks by full or partial ID. The dependency diagram shows current nodes in topological layers with arrows from prerequisites to successors. Selecting a node highlights its adjacent edges and opens its details. For example, in the [survey](#survey-brief) project, `count` can run while `pick` needs help and `writer` waits for both.
 
 **Needs attention.** Members can see which tasks failed, whether the Worker asked for help and which successors are blocked. Administrators can [review a failed task](#42-human-intervention) and copy its ID, version, dependencies, failure reason and any question into a conversation with their own agent outside Swarmit.
 
 **Refresh.** Poll `GetProjectStatus` while the dashboard is open. Show failure details from `ListFailedTasks` only when the task ID and version match the current status. Derive successors from the current graph. If a status refresh fails, show the last successful update time and mark the view as stale. Clear restricted information when access is revoked.
+
+### 1.7 Deployment and access
+
+The [local survey](README.md#run-a-local-survey) supplies working [Master](examples/master.json) and [Slave](examples/slave.json) files. Validate the Master with `swarmit check --config examples/master.json`. This offline check loads the access list and initial artifacts without opening the live state or binding ports. Start the Master with `swarmit master --config examples/master.json`.
+
+**Storage.** Give a single Master exclusive use of a private, durable `state_dir`. It contains the SQLite database, lock and attachments. Stop the Master before copying the directory for backup. Restore the database and its matching attachment directory together. Keep the corresponding project configuration, access list and any shared artifact storage. Startup recovers leases and validates retained files. Relative configuration paths resolve from the configuration file's directory.
+
+**Access.** Create each credential with `swarmit token create --out <new-file>`. The command prints the SHA-256 digest for the access list. Use `swarmit token digest --token-file <file>` to recover that digest. Give only the intended caller the token file. The [setup script](examples/setup.sh) shows the full JSON format for `access_file`. Principal IDs and token digests must be unique. Each principal has at most one grant per configured project.
+
+| Project role | Allowed work |
+| --- | --- |
+| `member` | Read project status, the dependency diagram, waiting connection and active lease counts |
+| `admin` | All member views, execution and failure details, task contents and exports, published results and files, task creation and deletion |
+| `slave` | Wait for work, claim, renew, transfer assigned inputs and outputs, and deliver work under its enrollment |
+
+Use separate enrollments for parallel Slaves. Supply the CLI with `--token-file` and `--project` or `SWARMIT_TOKEN_FILE` and `SWARMIT_PROJECT`. On Unix, replace the access file atomically and send `SIGHUP` to the Master to reload it. A rejected file leaves the previous list active. Check the Master log for the reload outcome. Restart the Master for other configuration changes.
+
+**Network.** Defaults are loopback gRPC on port 7331 and loopback HTTP on 7330 for the dashboard. Set `web` to `null` to disable HTTP. The HTTP listener accepts only loopback addresses. To use a remote Slave, configure a non-loopback `grpc` address and `tls` with PEM `cert_file` and `key_file` paths. Set the client's `--master` or `SWARMIT_MASTER` to the matching HTTPS origin. For a private CA, supply `--ca-cert` or `SWARMIT_CA_CERT`. The Slave's `--response-bytes` must cover the Master's `response_bytes` limit, which defaults to 256 MiB.
+
+**Processes.** Replace the example project's `maintainer` and the Slave's `worker` with your own executables. A bare `program` is looked up on `PATH` and paths with directory components resolve relative to the configuration file. Arguments in `args` are literal. Each invocation receives one JSON object on stdin and must write one [agent response](#13-stateless-agent-calls) to stdout. Only `PATH` and variables selected by `env` pass through. Workers have no default timeout. Maintainers default to 30 minutes. Set a positive `timeout_ms` in the process object for a specific limit. A Slave may set `scratch` to an existing writable directory and `shared` to the mount holding the project's shared resources.
 
 ## 2. The task graph
 
@@ -319,6 +343,9 @@ The Master exposes project, administration and Slave operations. Task dispatch a
 service MasterService {
   rpc GetProjectStatus(GetProjectStatusRequest) returns (GetProjectStatusResponse);
   rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
+  rpc ExportTask(ExportTaskRequest) returns (ExportTaskResponse);
+  rpc GetTaskResult(GetTaskResultRequest) returns (GetTaskResultResponse);
+  rpc DownloadTaskAttachment(DownloadTaskAttachmentRequest) returns (stream AttachmentChunk);
   rpc AddTask(AddTaskRequest) returns (AddTaskResponse);
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
@@ -334,13 +361,16 @@ service MasterService {
 Every call carries `project_id` and `request_id`. The Master derives the caller from the authenticated connection and checks access within that project.
 
 - Members can read project status.
-- Administrators have member access and can call `GetTask`, `AddTask`, `DeleteTask` and `ListFailedTasks`. The user's agent needs this role to inspect task contents and revise nodes.
+- Administrators have member access and can call `GetTask`, `ExportTask`, `GetTaskResult`, `DownloadTaskAttachment`, `AddTask`, `DeleteTask` and `ListFailedTasks`. The user's agent needs this role to inspect task contents and revise nodes.
 - Enrolled Slaves receive assignments, renew their own leases, transfer files for their assignments and deliver results. The Master handles Maintainer proposals internally.
 
 | Method | Additional request fields | Successful response |
 | --- | --- | --- |
 | `GetProjectStatus` | None | [Project status](#project-status) with task progress and pending decisions |
 | `GetTask` | `task_id` | [Task details](#task-details) with the original payload, grants and current direct prerequisites |
+| `ExportTask` | Failed `task_id` | [Rebuild snapshot](#rebuild-snapshot) of the failed node and its current downstream tasks |
+| `GetTaskResult` | `task_id` | [Published results](#published-results) of a completed task |
+| `DownloadTaskAttachment` | Producer's `task_id` and `attachment_id` | Published attachment streamed in order |
 | `AddTask` | `depends_on`, `payload` and optional `scope` | New `task_id` and state |
 | `DeleteTask` | `task_id` and an optional `expected_node_version`, required for a failed leaf | `task_id` and `DELETED` |
 | `ListFailedTasks` | None | Current failures with their node versions and [details for review](#42-human-intervention) |
@@ -387,6 +417,18 @@ The Master reads `task_id`, `node_version`, `status`, `depends_on`, `payload` an
 
 The CLI's `--json` output embeds the original payload bytes as a JSON value, preserving whitespace, large numbers and explicit `null`. The separate `scope` array preserves grant order, access modes and paths. Each grant uses the same form as `task add --grant`.
 
+### Rebuild snapshot
+
+`ExportTask` is an administrator-only live read. It rejects a missing or retired root with `MISSING_TASK` and a current root outside `FAILED` with `STALE_FAILURE`. After settling expired leases, the writer traverses the failed node's active successors and reads their [task details](#task-details) from one snapshot. The reply includes `project_id`, `graph_version`, `root_task_id`, the failure reason and any question. The `tasks` array contains each affected task once. All direct prerequisite IDs are retained, including ones outside this set.
+
+`add_order` lists the original IDs in topological order, breaking ties by creation order. `delete_order` reverses it. The export neither reserves nor mutates the graph and stores no receipt. Preserve this document before editing because deleted edges disappear from live queries.
+
+### Published results
+
+`GetTaskResult` reads the unique successful delivery of a `DONE` task. A missing task returns `MISSING_TASK`. Other states return `TASK_NOT_DONE`. The response carries the original `outputs` bytes, `task_id`, `delivery_id`, attachment descriptors in delivery order and the recorded `integrated_revision` when available. The `artifacts` list gives each published ID, base and result revision and changed paths, ordered by ID. Subsequent changes to the integration head leave this record intact. Storage keys and private URIs stay on the Master.
+
+`DownloadTaskAttachment` checks the project, producer and attachment against that delivery. Staged and unrelated files return `UNAVAILABLE_ATTACHMENT`. The Master rechecks administrator access during streaming. Both result calls are read-only and store no receipts. The CLI verifies the full batch before publishing files individually with no overwrite. Empty files have a zero-length stream and still require the correct digest.
+
 ### Request identity and replay
 
 `GetProjectStatus` and `GetTask` are live reads. Each call, including a retry, checks the caller's current permissions and processes expired leases before reading the latest state. The request ID is for tracing. Neither call stores a replay receipt.
@@ -406,7 +448,7 @@ SQLite stores the request fingerprint and result before the Master replies. A st
 | Failure list or standalone `ClaimTask` returning `WAIT`, `BLOCKED` or `COMPLETE` | Return the recorded response. A fresh request needs a new ID. |
 | New or reused assignment, or successful renewal | If that lease is still current and live, return the same binding and current expiry without extending it. Otherwise return `LEASE_LOST`. Never allocate a new lease on replay. |
 | Successful upload | Return the original descriptor while the lease is live. After it ends, return `LEASE_LOST` and never recreate the file. |
-| Download | Store only a reference in the receipt. Recheck the live assignment on every replay and stream the same file from the start. |
+| Slave `DownloadAttachment` | Store only a reference in the receipt. Recheck the live assignment on every replay and stream the same file from the start. |
 | Successful delivery | Return the original `delivery_id`, `DONE` and any recorded snapshot ID, even though its lease has ended |
 
 A rejected deletion illustrates why the receipt matters. If D prevented removal of A, retrying the same request after D is gone still returns the original conflict. The administrator uses a new request ID to ask for a fresh decision.
@@ -470,6 +512,10 @@ The Slave checks out each commit in a separate working directory. Task B starts 
 
 #### Waiting for an assignment
 
+Each Slave process generates a UUID for its run and sends it as `swarmit-instance-id` metadata on both `WaitForTask` and `ClaimTask`. Reconnects reuse that ID. The Master saves it and the start time in `attempt_details` in the claim transaction. It checks the ID before returning a live assignment, including on replay and after a Master restart. A different instance of the same project enrollment receives `INSTANCE_CONFLICT` and exits. The holder keeps its original deadline. A fresh instance can claim again once the lease ends.
+
+The instance ID identifies a run within an authenticated enrollment. Legacy calls without metadata can resume only unmarked leases. Older attempts have unknown start times. Two legacy callers remain indistinguishable, so upgrade Slaves as well as the Master. Idle receipts have no lease and retain their original replay semantics.
+
 An idle Slave opens `WaitForTask` with its `project_id` and a fresh `request_id`. The Master checks access and receive capacity, then evaluates the project. If the Slave has to wait, the stream reports the initial state and sends updates only when that state or the blockers change. The Slave keeps the stream open without polling. The wait leaves the writer free and makes no SQLite writes. A project change or the nearest lease deadline wakes the scheduler. An access list reload triggers a permission check on the open stream.
 
 When work is ready, the Master selects a waiting Slave and commits the lease and claim receipt atomically. It sends `ASSIGNED(task_id, lease_id)` and closes the stream. The Slave immediately calls `ClaimTask` with the original `project_id` and `request_id` to retrieve the full assignment. It adds the Master's remaining lease duration (`expires_at - observed_at`) to the local start time of this short exchange, allowing for clock precision. This excludes the idle wait and accounts for the full round trip.
@@ -478,7 +524,7 @@ When work is ready, the Master selects a waiting Slave and commits the lease and
 
 The Master serializes stream dispatch and standalone `ClaimTask` calls through the same project writer under Section 2.3.
 
-1. Resolve replays, then reclaim expired leases. If this Slave already holds a valid lease in this project, persist the new request ID's binding to that lease before returning the original assignment and current expiry. This does not extend the lease or start another attempt.
+1. Resolve replays, then reclaim expired leases. If this Slave instance already holds a valid lease in this project, persist the new request ID's binding to that lease before returning the original assignment and current expiry. This does not extend the lease or start another attempt.
 2. Inspect the head of `ReadyQueue` without removing it. Identify the committed deliveries of its direct prerequisites and pin the permitted artifact revisions from the current snapshot. If the queue is empty, use the table below.
 3. Generate a unique `lease_id`. In one SQLite transaction, count one new attempt, set the task to `RUNNING` and bind its post-transition node version to the lease. Save the holder, expiry, bases, assignment and request receipt. Store inputs as delivery references so saved assignments and receipts do not duplicate the input data.
 4. After commit, dequeue the node, update memory and send the binding on the stream or return the full assignment for a standalone claim. If the transaction fails, leave the node at the head. Execution and uploads occur outside the transaction.
@@ -694,7 +740,7 @@ In the [survey example](#reporting-a-failure), `count` can finish while `pick` b
 
 **Agree on revised instructions.** The user reviews the failure on the dashboard and discusses it with their own agent outside Swarmit. Suppose the user confirms that only quotes from `r42` and `r57` are approved for export `r1`. The agent uses its project administrator credential to revise the affected work.
 
-Before deleting any nodes, the agent calls [`GetTask`](#task-details) for `pick` and `writer`. It checks the reviewed version and saves both payloads, the grants and the direct prerequisites so it can map old task IDs to their replacements.
+Before deleting any nodes, the agent calls [`ExportTask`](#rebuild-snapshot) for `pick`. It checks the reviewed version and saves the payloads, grants and direct prerequisites of both `pick` and `writer` so it can map old task IDs to their replacements.
 
 1. **Delete affected tasks from the leaves inward.** Only a `PENDING` or `FAILED` task with no active successors is [eligible for deletion](#21-adding-tasks-changing-dependencies-and-deleting-tasks). The agent calls `DeleteTask` for the waiting `writer` first. If the user reviewed version 3 of `pick`, the agent then deletes `pick` with `expected_node_version` set to 3. The Master removes `pick` from the failure list and retains both deleted tasks in history.
 2. **Add new tasks in dependency order.** The agent calls `AddTask` with `prepare` as the prerequisite, the approved source IDs and export revision in the payload, and the required artifact scope. It then adds a new writing task with `count` and the new quote selection task ID as prerequisites. The Master gives each new task its own ID. It never reconnects dependencies automatically after deletion.
@@ -837,7 +883,8 @@ No agent session needs to survive a restart. Restored work must still pass the v
 | Scenario | Expected result |
 | --- | --- |
 | A Slave is waiting while the Master commits `SUCCESS` for the preparation task | Keep the count task unavailable until preparation reaches `DONE`. Its assignment then includes the preparation result in `inputs`, pins the responses and preserves the original payload. |
-| Two Slaves wait for a single ready task | One receives a valid lease. The other receives `WAIT`. |
+| Two separate enrollments wait for a single ready task | One receives a valid lease. The other receives `WAIT`. |
+| Two instances of one enrollment wait for a single ready task | One starts the Worker. The other exits with `INSTANCE_CONFLICT`. |
 | Retry the same `AddTask` after a timeout, then repeat a claim | Create one task and return the same attempt's assignment on replay. |
 | Deletion of A races creation of a task depending on A | At most one succeeds. No dangling dependency remains. |
 | Claim transaction rolls back | The head remains `PENDING` and can be claimed next. |

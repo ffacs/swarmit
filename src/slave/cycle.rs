@@ -10,7 +10,10 @@ use crate::{agent::Agent, store::Delivered};
 impl<A: Agent> Runner<A> {
     /// Cancellation interrupts idle waits and requests a
     /// clean Worker shutdown. An unresolved delivery retains its request.
-    pub async fn run(self, shutdown: &CancellationToken) -> Result<()> {
+    pub async fn run(mut self, shutdown: &CancellationToken) -> Result<()> {
+        // Independent runners can be built from clones of the same Remote.
+        // Keep this ID through every reconnect and recovery in this loop.
+        self.remote.instance = uuid::Uuid::new_v4();
         let project_id = self.remote.project();
         let mut stopped = None;
         let mut rejected = None;

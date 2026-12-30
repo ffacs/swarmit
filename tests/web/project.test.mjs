@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ProjectApi } from "../../web/api.mjs";
-import { blockedTasks, issueText, readProject, state } from "../../web/project.mjs";
+import { blockedTasks, elapsed, issueText, readAttempts, readDashboard, readProject, state } from "../../web/project.mjs";
 
 const failed = {
   task_id: "pick", status: "FAILED", node_version: "9007199254740993", depends_on: ["prepare"],
@@ -145,4 +145,48 @@ test("a lost failure list is replayed only while the reviewed graph is current",
   const next = await readProject(api, second);
   assert.notEqual(requests[3], requests[5]);
   assert.equal(next.failures.size, 1);
+});
+
+test("dashboard counts update independently and a demotion clears administrator data", async () => {
+  const activity = (role, waiting_connections) => Response.json({
+    role, result: { waiting_connections, active_leases: "0", observed_at: "22" },
+  });
+  const { api, methods } = session(
+    status([failed]), details(record), activity("admin", "1"),
+    status([failed]), activity("member", "0"),
+    status([failed], "member"), new Response(null, { status: 503 }),
+  );
+  const first = await readDashboard(api);
+  assert.equal(first.activity.waiting_connections, "1");
+  assert.equal(first.failures.size, 1);
+  const next = await readDashboard(api, first);
+  assert.equal(next.role, "member");
+  assert.equal(next.failures.size, 0);
+  assert.equal(next.activity.waiting_connections, "0");
+  const unavailable = await readDashboard(api, next);
+  assert.equal(unavailable.activity, undefined);
+  assert.equal(methods.filter(method => method === "GetProjectActivity").length, 3);
+  assert.ok(!methods.includes("GetTaskHistory"));
+});
+
+test("execution records belong to one selected task version and use the Master's time", async () => {
+  const attempt = {
+    holder: "node", attempt_no: 2, attempt_limit: 3, outcome: null,
+    started_at: "5000", ended_at: null, expires_at: "120000",
+  };
+  const history = (fields = {}, role = "admin") => Response.json({
+    role, result: { task_id: failed.task_id, node_version: failed.node_version,
+      observed_at: "69000", attempts: [attempt], ...fields },
+  });
+  const { api, requests } = session(
+    status([failed]), history({ task_id: "other" }), history({ node_version: "99" }),
+    history({}, "member"), history(),
+  );
+  await api.prepare({ method: "GetProjectStatus" }).send();
+  for (let i = 0; i < 3; i++) assert.equal(await readAttempts(api, failed), null);
+  const record = await readAttempts(api, failed);
+  assert.deepEqual(JSON.parse(requests.at(-1)).operation, { method: "GetTaskHistory", task_id: "pick" });
+  assert.equal(elapsed(record.attempts[0], record.observed_at), "1 分 4 秒");
+  assert.equal(elapsed({ ...attempt, ended_at: "5500" }, "69000"), "500 毫秒");
+  assert.equal(elapsed({ ...attempt, started_at: null }, "69000"), "用时未记录");
 });

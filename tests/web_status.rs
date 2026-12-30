@@ -57,6 +57,156 @@ async fn polls_share_the_live_writer_without_ever_consuming_an_assignment() {
 }
 
 #[tokio::test]
+async fn activity_counts_wait_streams_and_live_leases_without_exposing_execution_details() {
+    use swarmit::rpc::{WaitForTaskRequest, wait_for_task_response::Result as Event};
+    use tokio_stream::StreamExt;
+
+    let clock = Clock::default();
+    let time = clock.clone();
+    let (server, auth, writer, thread) = support::setup(move || Ok(time.open(":memory:"))).await;
+    let app = api(&auth, &writer);
+    let activity = || {
+        call(
+            &app,
+            "member",
+            "poll",
+            json!({"method":"GetProjectActivity"}),
+            200,
+        )
+    };
+    let mut wait = server
+        .wait_for_task(support::request(
+            "worker",
+            WaitForTaskRequest {
+                project_id: "survey".into(),
+                request_id: "idle".into(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        wait.next().await.unwrap().unwrap().result,
+        Some(Event::Complete(_))
+    ));
+    assert_eq!(
+        activity().await["result"],
+        json!({"observed_at":"0","waiting_connections":"1","active_leases":"0"})
+    );
+    drop(wait);
+    assert_eq!(activity().await["result"]["waiting_connections"], "0");
+    clock.set(11);
+    let task = writer
+        .call(|s| {
+            let id = add(s, "start", b"42", &[]);
+            claim(s, "worker", "claim");
+            Ok(id)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        activity().await["result"],
+        json!({"observed_at":"11","waiting_connections":"0","active_leases":"1"})
+    );
+    let history = json!({"method":"GetTaskHistory","task_id":task});
+    for who in ["member", "worker"] {
+        call(&app, who, "history", history.clone(), 403).await;
+    }
+    let read = || call(&app, "owner", "history", history.clone(), 200);
+    let first = read().await;
+    assert_eq!(first["result"]["task_id"], task);
+    assert_eq!(
+        first["result"]["attempts"][0],
+        json!({
+            "attempt_no":1,"attempt_limit":3,"holder":"worker","started_at":"11","expires_at":"111",
+            "ended_at":null,"outcome":null,"reason":null,"help_request":null,
+        })
+    );
+    clock.set(111);
+    assert_eq!(activity().await["result"]["active_leases"], "0");
+    clock.set(120);
+    let work = writer
+        .call(|s| Ok(claim(s, "next", "claim")))
+        .await
+        .unwrap();
+    clock.set(134);
+    writer
+        .call(move |s| {
+            s.deliver_task(
+                slave("next", "fail"),
+                &work.binding,
+                &Outcome::Failure {
+                    reason: "no source".into(),
+                    help_request: Some("which file?".into()),
+                },
+            )
+        })
+        .await
+        .unwrap();
+    let latest = read().await;
+    let attempts = &latest["result"]["attempts"];
+    assert_eq!(attempts.as_array().unwrap().len(), 2);
+    assert_eq!(attempts[0]["holder"], "next");
+    assert_eq!(attempts[0]["started_at"], "120");
+    assert_eq!(attempts[0]["ended_at"], "134");
+    assert_eq!(attempts[0]["reason"], "no source");
+    assert_eq!(attempts[0]["help_request"], "which file?");
+    assert_eq!(attempts[1]["outcome"], "EXPIRED");
+    assert_eq!(attempts[1]["ended_at"], "111");
+    let version = latest["result"]["node_version"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    writer
+        .call(move |s| s.delete_task(admin("remove"), &task, Some(version)))
+        .await
+        .unwrap();
+    assert_eq!(read().await["result"]["attempts"], *attempts);
+    call(
+        &app,
+        "owner",
+        "history",
+        json!({"method":"GetTaskHistory","task_id":"absent"}),
+        404,
+    )
+    .await;
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_attempts_keep_their_history_without_an_invented_start_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("before.db");
+    let id = {
+        let mut s = Clock::default().open(&path);
+        let id = add(&mut s, "legacy", b"true", &[]);
+        let task = claim(&mut s, "worker", "claim");
+        success(&mut s, "worker", "success", &task, b"null");
+        id
+    };
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE attempt_details")
+        .unwrap();
+    let (_, auth, writer, thread) = support::setup(move || Store::open(path)).await;
+    let app = api(&auth, &writer);
+    let history = call(
+        &app,
+        "owner",
+        "legacy",
+        json!({"method":"GetTaskHistory","task_id":id}),
+        200,
+    )
+    .await;
+    let attempt = &history["result"]["attempts"][0];
+    assert!(attempt["started_at"].is_null());
+    assert_eq!(attempt["ended_at"], "0");
+    assert_eq!(attempt["outcome"], "SUCCESS");
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn removed_requirement_operations_and_filters_are_rejected() {
     let (_, auth, writer, thread) = support::setup(|| Store::open(":memory:")).await;
     let app = api(&auth, &writer);

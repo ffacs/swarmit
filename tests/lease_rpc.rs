@@ -41,6 +41,87 @@ fn beat(a: &Assignment, key: &str) -> RenewLeaseRequest {
 }
 
 #[tokio::test]
+async fn instance_checks_survive_restart_and_apply_to_replays_until_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("master.db");
+    let clock = Clock::default();
+    let open = || {
+        let path = path.clone();
+        let clock = clock.clone();
+        move || Ok(clock.open(path))
+    };
+    let (server, _, writer, thread) = setup(open()).await;
+    writer
+        .call(|s| Ok(add(s, "add", b"42", &[])))
+        .await
+        .unwrap();
+    let instance = uuid::Uuid::new_v4().to_string();
+    let replica = uuid::Uuid::new_v4().to_string();
+    let req = |key: &str, id: &str| {
+        let mut req = request("worker", poll(key));
+        req.metadata_mut()
+            .insert("swarmit-instance-id", id.parse().unwrap());
+        req
+    };
+    let mut duplicate = req("bad", &instance);
+    duplicate
+        .metadata_mut()
+        .append("swarmit-instance-id", replica.parse().unwrap());
+    for invalid in [duplicate, req("bad", "bad")] {
+        assert_eq!(
+            server.claim_task(invalid).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+    }
+    let Some(Poll::Assigned(first)) = server
+        .claim_task(req("claim", &instance))
+        .await
+        .unwrap()
+        .into_inner()
+        .result
+    else {
+        panic!()
+    };
+    thread.shutdown().await.unwrap();
+    let (server, _, _, thread) = setup(open()).await;
+    clock.set(50);
+    for refused in [
+        req("claim", &replica),
+        req("fresh", &replica),
+        request("worker", poll("legacy")),
+    ] {
+        let error = server.claim_task(refused).await.unwrap_err();
+        assert_eq!(rejection(&error).unwrap().code, "INSTANCE_CONFLICT");
+    }
+    for key in ["claim", "reconnect"] {
+        let Some(Poll::Assigned(same)) = server
+            .claim_task(req(key, &instance))
+            .await
+            .unwrap()
+            .into_inner()
+            .result
+        else {
+            panic!()
+        };
+        assert_eq!(same.lease_id, first.lease_id);
+        assert_eq!(same.expires_at, first.expires_at);
+    }
+    clock.set(first.expires_at);
+    let Some(Poll::Assigned(new)) = server
+        .claim_task(req("takeover", &replica))
+        .await
+        .unwrap()
+        .into_inner()
+        .result
+    else {
+        panic!()
+    };
+    assert_ne!(new.lease_id, first.lease_id);
+    assert_eq!(new.task_id, first.task_id);
+    thread.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn only_the_holder_can_renew_and_replays_report_the_current_remaining_time() {
     let clock = Clock::default();
     let time = clock.clone();
