@@ -80,6 +80,7 @@ fn task_details_follow_status_edges_after_split_and_deletion() {
                 depends_on: vec![],
                 scope: vec![],
             },
+            options: Default::default(),
         }],
     };
     let result = store
@@ -160,6 +161,7 @@ fn status_preserves_split_history_and_separates_admin_questions() {
                 depends_on: vec![],
                 scope: vec![],
             },
+            options: Default::default(),
         }],
     };
     let receipt = store

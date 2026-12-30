@@ -40,6 +40,7 @@ impl Master {
                     snapshot_id: body.snapshot_id,
                     attachment_ids: body.attachment_ids,
                     artifacts: body.artifacts.into_iter().map(Into::into).collect(),
+                    diagnostics: body.diagnostics,
                 };
                 let limit = self.response_limit;
                 match auth
@@ -120,7 +121,8 @@ impl From<store::Delivered> for rpc::DeliverTaskResponse {
 fn outcome(body: &mut rpc::DeliverTaskRequest) -> Result<store::Outcome, Rejection> {
     let has_success =
         body.outputs.is_some() || !body.attachment_ids.is_empty() || !body.artifacts.is_empty();
-    let has_failure = body.reason.is_some() || body.help_request.is_some();
+    let has_failure =
+        body.reason.is_some() || body.help_request.is_some() || body.diagnostics.is_some();
     match body.outcome() {
         rpc::Outcome::Success if !has_failure && body.tasks.is_empty() => {
             Ok(store::Outcome::Success {
@@ -154,6 +156,9 @@ fn outcome(body: &mut rpc::DeliverTaskRequest) -> Result<store::Outcome, Rejecti
                         depends_on: child.depends_on,
                         payload: child.payload.expect("checked presence"),
                         scope,
+                    },
+                    options: store::TaskOptions {
+                        timeout_ms: child.timeout_ms,
                     },
                 })
                 .collect();

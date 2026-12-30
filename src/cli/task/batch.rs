@@ -556,6 +556,7 @@ impl PatchRebuild {
                 payload: Some(detail.payload),
                 depends_on: detail.depends_on,
                 scope: detail.scope.into_iter().map(Into::into).collect(),
+                timeout_ms: detail.timeout_ms,
             };
             if let Some(p) = patch {
                 if let Some(name) = p.name {
@@ -623,6 +624,7 @@ fn task(mut fields: JsonFields<'_>, id: String, exported: bool) -> Result<rpc::B
             .into_iter()
             .map(|g| g.0.into())
             .collect(),
+        timeout_ms: fields.optional("timeout_ms")?,
     };
     Ok(fields.finish(node)?)
 }

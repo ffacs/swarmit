@@ -217,6 +217,7 @@ async fn status_preserves_split_history_waiting_inputs_and_visible_blockers() {
                     depends_on: vec![],
                     scope: vec![],
                 },
+                options: Default::default(),
             };
             add(s, "parent", b"null", &[]);
             let original = claim(s, "worker", "first");
@@ -310,6 +311,7 @@ async fn add(client: &mut Client, key: &str, data: Vec<u8>, depends_on: Vec<Stri
         payload: Some(data),
         depends_on,
         scope: vec![],
+        ..Default::default()
     };
     client
         .add_task(request("owner", body))
@@ -677,6 +679,7 @@ async fn a_failed_task_and_its_waiting_successor_can_be_rebuilt_over_the_same_se
         request_id: "renew".into(),
         task_id: root.clone(),
         lease_id: a.lease_id.clone(),
+        ..Default::default()
     };
     let beat = client
         .renew_lease(request("worker", renewal))

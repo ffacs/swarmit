@@ -18,7 +18,7 @@ use crate::{
 pub struct Runner<A> {
     pub(super) remote: Remote,
     agent: Arc<A>,
-    scratch: PathBuf,
+    pub(super) scratch: PathBuf,
     shared: Option<Shared>,
 }
 
@@ -45,6 +45,15 @@ impl<A: Agent> Runner<A> {
         task: Arc<Assignment>,
         cancel: &CancellationToken,
     ) -> Result<Submission> {
+        self.execute_with_progress(task, None, cancel).await
+    }
+
+    pub(super) async fn execute_with_progress(
+        &self,
+        task: Arc<Assignment>,
+        progress_file: Option<PathBuf>,
+        cancel: &CancellationToken,
+    ) -> Result<Submission> {
         active(cancel)?;
         let remote = self.remote.clone();
         let shared = self.shared.clone();
@@ -55,9 +64,10 @@ impl<A: Agent> Runner<A> {
         // The supervisor retains the working directory while the process
         // is being reaped, even if the caller drops the execute future.
         let result = tokio::spawn(async move {
-            let (work, request) = remote
+            let (work, mut request) = remote
                 .prepare_inputs(task.clone(), &scratch, shared, &stop)
                 .await?;
+            request.progress_file = progress_file;
             let project = remote.project.clone();
             let result = work.collect(remote, agent, request, &stop).await;
             if let Err(error) = work.close().await {
@@ -126,6 +136,16 @@ impl Prepared {
         active(cancel)?;
         let task = self.task.clone();
         let id = uuid::Uuid::new_v4().to_string();
-        blocking(move || remote.delivery(&id, &task, result.outcome, files, artifacts)).await
+        blocking(move || {
+            remote.delivery_with_diagnostics(
+                &id,
+                &task,
+                result.outcome,
+                files,
+                artifacts,
+                result.diagnostics,
+            )
+        })
+        .await
     }
 }

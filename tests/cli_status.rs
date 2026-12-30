@@ -92,6 +92,7 @@ async fn task_history_maps_splits_and_blocked_successors() {
                     depends_on: vec![],
                     scope: vec![],
                 },
+                options: Default::default(),
             };
             add(s, "task", b"true", &[]);
             let assignment = claim(s, "worker", "take");

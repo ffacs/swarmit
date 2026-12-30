@@ -136,6 +136,7 @@ async fn only_named_fields_define_permissions_and_active_dependencies() {
                 payload: Some(b"42".to_vec()),
                 depends_on: vec![id.into()],
                 scope: scope.iter().cloned().map(Into::into).collect(),
+                ..Default::default()
             },
         ))
         .await

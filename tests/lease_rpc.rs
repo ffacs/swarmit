@@ -37,6 +37,7 @@ fn beat(a: &Assignment, key: &str) -> RenewLeaseRequest {
         request_id: key.into(),
         task_id: a.task_id.clone(),
         lease_id: a.lease_id.clone(),
+        ..Default::default()
     }
 }
 

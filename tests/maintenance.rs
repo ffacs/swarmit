@@ -40,6 +40,7 @@ fn new_node(id: &str, deps: &[&str]) -> Operation {
                 depends_on: deps.iter().map(|s| s.to_string()).collect(),
                 scope: vec![],
             },
+            options: Default::default(),
         },
     }
 }

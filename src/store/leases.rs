@@ -41,6 +41,7 @@ pub struct Assignment<Data = Vec<u8>> {
     pub scope: Vec<Grant>,
     pub last_failure: Option<Failure>,
     pub retry_hint: Option<String>,
+    pub timeout_ms: Option<u64>,
 }
 
 // A dispatch needs the wire size of each JSON value, whereas a claim
@@ -68,6 +69,20 @@ impl InlineData for usize {
 pub struct Renewal {
     pub lease_id: String,
     pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u32>,
+}
+
+impl Progress {
+    pub fn is_empty(&self) -> bool {
+        self.message.is_none() && self.percent.is_none()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,11 +438,22 @@ impl Store {
             .query_row([call.project, &binding.task_id], |r| r.get(0))
             .optional()?
             .flatten();
+        let timeout_ms: Option<u64> = db
+            .prepare_cached(
+                "SELECT timeout_ms FROM task_options WHERE project_id=?1 AND task_id=?2",
+            )?
+            .query_row([call.project, &binding.task_id], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .optional()?
+            .flatten()
+            .map(|ms| ms as u64);
         Ok(Assignment {
             snapshot_id,
             artifacts,
             last_failure: failures::last_failure(db, call.project, &binding.task_id)?,
             retry_hint,
+            timeout_ms,
             inputs: delivery::current_inputs(db, call.project, &binding.task_id, budget)?,
             input_attachments,
             binding,
@@ -441,9 +467,40 @@ impl Store {
     }
 
     pub fn renew_lease(&mut self, call: Call<'_>, binding: &Binding) -> Result<Renewal> {
+        self.renew_lease_with_progress(call, binding, None)
+    }
+
+    pub fn renew_lease_with_progress(
+        &mut self,
+        call: Call<'_>,
+        binding: &Binding,
+        progress: Option<&Progress>,
+    ) -> Result<Renewal> {
+        const MAX_PROGRESS_MESSAGE_BYTES: usize = 512;
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum RenewInput<'a> {
+            Basic(&'a Binding),
+            WithProgress(&'a Binding, &'a Progress),
+        }
+        let progress = progress.filter(|p| !p.is_empty());
+        let input = match progress {
+            Some(p) => RenewInput::WithProgress(binding, p),
+            None => RenewInput::Basic(binding),
+        };
         let duration = self.policy.duration_ms;
         let mut renewed = None;
-        self.write(call, Role::Slave, "RenewLease", binding, |db, _, now| {
+        self.write(call, Role::Slave, "RenewLease", &input, |db, _, now| {
+            if let Some(p) = progress {
+                if p.percent.is_some_and(|pct| pct > 100) {
+                    return Err(Rejection::InvalidDelivery.into());
+                }
+                if let Some(msg) = &p.message
+                    && (msg.trim().is_empty() || msg.len() > MAX_PROGRESS_MESSAGE_BYTES)
+                {
+                    return Err(Rejection::InvalidDelivery.into());
+                }
+            }
             let current = live_expiry(db, call, binding, now)?;
             let deadline = current.max(now.checked_add(duration).ok_or(Error::InvalidPolicy)?);
             db.prepare_cached(
@@ -455,6 +512,23 @@ impl Store {
                  ON CONFLICT(project_id,lease_id) DO UPDATE SET last_heartbeat_at=excluded.last_heartbeat_at",
             )?
             .execute(params![call.project, binding.lease_id, now])?;
+            if let Some(p) = progress {
+                db.prepare_cached(
+                    "INSERT INTO lease_progress(project_id, lease_id, message, percent, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(project_id, lease_id) DO UPDATE SET
+                       message=COALESCE(excluded.message, lease_progress.message),
+                       percent=COALESCE(excluded.percent, lease_progress.percent),
+                       updated_at=excluded.updated_at",
+                )?
+                .execute(params![
+                    call.project,
+                    binding.lease_id,
+                    p.message.as_deref(),
+                    p.percent.map(i64::from),
+                    now
+                ])?;
+            }
             renewed = Some(deadline);
             Ok(((), |_: &mut Schedule| {}))
         })?;

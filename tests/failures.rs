@@ -52,6 +52,7 @@ fn help_stops_immediately_and_rebuilt_tasks_reuse_only_their_declared_inputs() {
                 help_request: Some("Which IDs?".into())
             },
             successors: vec![writer.clone()],
+            diagnostics: None,
         }]
     );
     assert_eq!(store.schedule("survey").unwrap().next_ready(), None);
@@ -536,4 +537,109 @@ fn update_task_edits_pending_task_in_place_with_cycle_and_queue_checks() {
         ),
         Err(Error::Rejected(Rejection::NotPending))
     ));
+}
+
+#[test]
+fn progress_diagnostics_and_per_task_timeout_roundtrip_end_to_end() {
+    let clock = Clock::default();
+    let mut store = clock.open(":memory:");
+    let created = store
+        .add_task_with_options(
+            admin("add-t"),
+            &NewTask {
+                payload: b"{\"work\":1}".to_vec(),
+                depends_on: vec![],
+                scope: vec![],
+            },
+            Some("Timed work"),
+            &TaskOptions {
+                timeout_ms: Some(45_000),
+            },
+        )
+        .unwrap();
+    let id = created.task_id;
+    let details = store.get_task(admin("show"), &id).unwrap();
+    assert_eq!(details.timeout_ms, Some(45_000));
+
+    // Update timeout_ms in-place before claim.
+    store
+        .update_task(
+            admin("upd-timeout"),
+            &id,
+            &TaskUpdate {
+                expected_node_version: 1,
+                timeout_ms: Some(90_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let a = claim(&mut store, "s", "claim");
+    assert_eq!(a.timeout_ms, Some(90_000));
+
+    // Report live progress via lease renewal.
+    clock.set(10);
+    store
+        .renew_lease_with_progress(
+            slave("s", "p1"),
+            &a.binding,
+            Some(&Progress {
+                message: Some("Running unit tests (3/10)".into()),
+                percent: Some(30),
+            }),
+        )
+        .unwrap();
+    let activity = store.project_activity(admin("act"), true).unwrap();
+    let slaves = activity.slaves.unwrap();
+    assert_eq!(slaves.len(), 1);
+    assert_eq!(
+        slaves[0].progress_message.as_deref(),
+        Some("Running unit tests (3/10)")
+    );
+    assert_eq!(slaves[0].progress_percent, Some(30));
+    assert_eq!(slaves[0].progress_updated_at, Some(10));
+
+    // Invalid progress (>100%) is rejected.
+    assert!(matches!(
+        store.renew_lease_with_progress(
+            slave("s", "p-bad"),
+            &a.binding,
+            Some(&Progress {
+                message: None,
+                percent: Some(101),
+            }),
+        ),
+        Err(Error::Rejected(Rejection::InvalidDelivery))
+    ));
+
+    // Deliver FAILURE with rich multi-line diagnostics.
+    let diag = "stderr:\npanicked at src/main.rs:42: assertion failed\nstack backtrace:\n  0: foo";
+    store
+        .deliver_with(
+            slave("s", "fail-diag"),
+            &a.binding,
+            &Outcome::Failure {
+                reason: "Tests failed".into(),
+                help_request: Some("Fix test fixture?".into()),
+            },
+            &DeliveryExtras {
+                snapshot_id: Some(a.snapshot_id.clone()),
+                diagnostics: Some(diag.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let failed = store.list_failed_tasks(admin("list-fail")).unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].diagnostics.as_deref(), Some(diag));
+
+    let history = store.task_history(admin("hist"), &id).unwrap();
+    assert_eq!(history.attempts.len(), 1);
+    assert_eq!(history.attempts[0].diagnostics.as_deref(), Some(diag));
+    assert_eq!(
+        history.attempts[0].progress_message.as_deref(),
+        Some("Running unit tests (3/10)")
+    );
+    assert_eq!(history.attempts[0].progress_percent, Some(30));
 }

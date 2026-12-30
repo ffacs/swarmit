@@ -210,6 +210,7 @@ async fn crash_recovery_replays_the_committed_renewal_and_lease() {
                 request_id: "renew".into(),
                 task_id: first.task_id.clone(),
                 lease_id: first.lease_id.clone(),
+                ..Default::default()
             },
         )
     };

@@ -315,8 +315,10 @@ fn stage(
     for op in &proposal.operations {
         if let Operation::AddNode { node } = op {
             tasks::validate(db, project, &node.task)?;
+            tasks::validate_options(&node.options)?;
             let (id, _) = tasks::insert_node(db, project, &node.task)?;
             tasks::insert_name(db, project, &id, node.name.as_deref())?;
+            tasks::insert_options(db, project, &id, &node.options)?;
             mapping.insert(node.id.clone(), id);
         }
     }

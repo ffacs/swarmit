@@ -62,6 +62,9 @@ fn review(export: TaskExport) -> Rebuild {
                     payload: detail.payload,
                     scope: detail.scope,
                 },
+                options: TaskOptions {
+                    timeout_ms: detail.timeout_ms,
+                },
             })
             .collect(),
         replace_subgraph: false,
@@ -84,6 +87,7 @@ fn deep_chain_and_wide_join_survive_export_rebuild_and_restart() {
             payload: id.to_string().into_bytes(),
             scope: vec![],
         },
+        options: Default::default(),
     };
     let mut batch = vec![node(0, vec![])];
     for id in 1..DEPTH + WIDTH {

@@ -1,7 +1,7 @@
 // Shared bounded subprocess runner for Swarmit CLI agent backends.
 import { spawn } from "node:child_process";
 
-const MAX_DIAG_BYTES = 8192;
+const MAX_DIAG_BYTES = 16384;
 
 export function appendBounded(current, chunk) {
   const next = current + chunk.toString("utf8");
@@ -12,7 +12,18 @@ export function appendBounded(current, chunk) {
 export function summarizeDiagnostic(stderr, stdout) {
   const text = (stderr.trim() || stdout.trim()).replace(/\s+/g, " ");
   if (!text) return "";
-  return text.length > 240 ? `${text.slice(0, 237)}...` : text;
+  return text.length > 800 ? `${text.slice(0, 797)}...` : text;
+}
+
+export function fullDiagnostic(stderr, stdout) {
+  const parts = [];
+  if (stderr && stderr.trim()) parts.push(`stderr:\n${stderr.trim()}`);
+  if (stdout && stdout.trim()) parts.push(`stdout:\n${stdout.trim()}`);
+  const combined = parts.join("\n\n");
+  if (!combined) return undefined;
+  return combined.length > MAX_DIAG_BYTES
+    ? combined.slice(combined.length - MAX_DIAG_BYTES)
+    : combined;
 }
 
 export function runProcess(bin, args, { cwd, prompt, env, signal, captureFullStdout = false }) {

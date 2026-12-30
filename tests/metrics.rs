@@ -202,6 +202,7 @@ fn batch_and_split_entries_start_waiting_only_when_dispatchable() {
             depends_on: deps.into_iter().map(String::from).collect(),
             scope: vec![],
         },
+        options: Default::default(),
     };
     let created = s
         .add_tasks(
@@ -218,6 +219,7 @@ fn batch_and_split_entries_start_waiting_only_when_dispatchable() {
             id: n.id,
             name: n.name,
             task: n.task,
+            options: Default::default(),
         })
         .collect();
     s.deliver_task(

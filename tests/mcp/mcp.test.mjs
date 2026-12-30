@@ -603,11 +603,14 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
           name: "New Name",
           payload_json: '{"big":9007199254740993}',
           depends_on: [],
+          timeout_ms: 45000,
         },
       })).result.content[0].text,
     );
     assert.ok(updateOut.argv.includes("update"));
     assert.ok(updateOut.argv.includes("--clear-depends-on"));
+    assert.ok(updateOut.argv.includes("--timeout-ms"));
+    assert.ok(updateOut.argv.includes("45000"));
     assert.equal(updateOut.stdin_raw, '{"big":9007199254740993}');
     assert.deepEqual(updateOut.argv.slice(-2), ["--", "pend-1"]);
 

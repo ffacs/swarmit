@@ -136,6 +136,9 @@ impl Status {
                                         started_at: sl.started_at,
                                         last_heartbeat_at: sl.last_heartbeat_at,
                                         expires_at: sl.expires_at,
+                                        progress_message: sl.progress_message,
+                                        progress_percent: sl.progress_percent,
+                                        progress_updated_at: sl.progress_updated_at,
                                     })
                                     .collect()
                             }),
@@ -247,6 +250,12 @@ fn activity(out: &mut dyn Write, project: &str, a: &ProjectActivity) -> Result<(
             }
             if let Some(exp) = sl.expires_at {
                 write!(out, "  expires {}", utc(exp))?;
+            }
+            if let Some(pct) = sl.progress_percent {
+                write!(out, "  {pct}%")?;
+            }
+            if let Some(msg) = &sl.progress_message {
+                write!(out, "  {}", text(msg))?;
             }
             writeln!(out)?;
         }

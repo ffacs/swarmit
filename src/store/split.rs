@@ -59,11 +59,13 @@ pub(super) fn replace(
             return Err(Rejection::InvalidLocalId(child.id.clone()).into());
         }
         tasks::validate(db, project, &child.task)?;
+        tasks::validate_options(&child.options)?;
         if child.task.scope.iter().any(|c| !tasks::covers(&scope, c)) {
             return Err(Rejection::InvalidScope.into());
         }
         let (id, creation_order) = tasks::insert_node(db, project, &child.task)?;
         tasks::insert_name(db, project, &id, child.name.as_deref())?;
+        tasks::insert_options(db, project, &id, &child.options)?;
         nodes.push(Task {
             id: id.clone(),
             creation_order,

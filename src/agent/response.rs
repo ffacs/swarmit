@@ -1,5 +1,7 @@
 use super::{AgentError, AgentResult, AgentRole, Result, WorkerResult};
-use crate::store::{Grant, MaintenanceProposal, NewTask, Operation, Outcome, ProposedTask};
+use crate::store::{
+    Grant, MaintenanceProposal, NewTask, Operation, Outcome, ProposedTask, TaskOptions,
+};
 
 use crate::json::input::{Fields, InputError, array, decode};
 
@@ -17,6 +19,7 @@ impl From<InputError> for AgentError {
 
 fn proposed(raw: &str) -> Result<ProposedTask> {
     let mut fields = Fields::read(raw)?;
+    let timeout_ms: Option<u64> = fields.optional("timeout_ms")?;
     let node = ProposedTask {
         id: fields.require("id")?,
         name: fields.optional("name")?,
@@ -27,6 +30,7 @@ fn proposed(raw: &str) -> Result<ProposedTask> {
                 decode::<Grant>("scope entry", s)
             })?,
         },
+        options: TaskOptions { timeout_ms },
     };
     Ok(fields.finish(node)?)
 }
@@ -44,6 +48,7 @@ fn operation(raw: &str) -> Result<Operation> {
 fn worker(mut fields: Fields<'_>) -> Result<WorkerResult> {
     let mut files = vec![];
     let mut artifacts = vec![];
+    let mut diagnostics = None;
     let outcome = match fields.require::<String>("outcome")?.as_str() {
         "SUCCESS" => {
             files = fields.ids("files")?;
@@ -55,6 +60,7 @@ fn worker(mut fields: Fields<'_>) -> Result<WorkerResult> {
         "FAILURE" => {
             let reason: String = fields.require("reason")?;
             let help_request: Option<String> = fields.optional("help_request")?;
+            diagnostics = fields.optional("diagnostics")?;
             if reason.trim().is_empty()
                 || help_request.as_deref().is_some_and(|q| q.trim().is_empty())
             {
@@ -74,6 +80,7 @@ fn worker(mut fields: Fields<'_>) -> Result<WorkerResult> {
         outcome,
         files,
         artifacts,
+        diagnostics,
     })?)
 }
 

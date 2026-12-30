@@ -5,7 +5,7 @@ import path from "node:path";
 
 import { buildPrompt } from "../protocol.mjs";
 import { schemaForRole } from "../schemas.mjs";
-import { runProcess, summarizeDiagnostic } from "./process.mjs";
+import { fullDiagnostic, runProcess, summarizeDiagnostic } from "./process.mjs";
 
 const VALID_SANDBOXES = new Set([
   "read-only",
@@ -102,11 +102,13 @@ export const codexBackend = {
       }
       if (result.code !== 0) {
         const detail = summarizeDiagnostic(result.stderr, result.stdout);
-        throw new Error(
+        const err = new Error(
           detail
             ? `codex exited with code ${result.code}: ${detail}`
             : `codex exited with code ${result.code}`,
         );
+        err.diagnostics = fullDiagnostic(result.stderr, result.stdout);
+        throw err;
       }
 
       let message = "";

@@ -1,6 +1,6 @@
 // Gemini CLI (`gemini -p`) backend for Swarmit Worker and Maintainer roles.
 import { buildPrompt } from "../protocol.mjs";
-import { runProcess, summarizeDiagnostic } from "./process.mjs";
+import { fullDiagnostic, runProcess, summarizeDiagnostic } from "./process.mjs";
 
 const VALID_SANDBOXES = new Set([
   "read-only",
@@ -94,11 +94,13 @@ export const geminiBackend = {
     }
     if (result.code !== 0) {
       const detail = summarizeDiagnostic(result.stderr, result.stdout);
-      throw new Error(
+      const err = new Error(
         detail
           ? `gemini exited with code ${result.code}: ${detail}`
           : `gemini exited with code ${result.code}`,
       );
+      err.diagnostics = fullDiagnostic(result.stderr, result.stdout);
+      throw err;
     }
 
     return extractGeminiOutput(result.stdout);

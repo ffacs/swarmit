@@ -19,7 +19,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const STDERR_TAIL_BYTES: usize = 8 * 1024;
+const STDERR_TAIL_BYTES: usize = 16 * 1024;
 #[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_millis(1_500);
 
@@ -120,10 +120,31 @@ impl Process {
     }
 
     pub(crate) fn deadline(&self, default: Option<Duration>) -> Result<Option<Instant>> {
+        self.effective_deadline(default, None)
+    }
+
+    pub(crate) fn effective_deadline(
+        &self,
+        default: Option<Duration>,
+        task_timeout_ms: Option<u64>,
+    ) -> Result<Option<Instant>> {
         self.validate()?;
-        self.timeout_ms
-            .map(Duration::from_millis)
-            .or(default)
+        if let Some(ms) = task_timeout_ms
+            && (ms == 0
+                || ms > i64::MAX as u64
+                || Instant::now()
+                    .checked_add(Duration::from_millis(ms))
+                    .is_none())
+        {
+            return Err(ProcessError::Configuration);
+        }
+        let configured = match (self.timeout_ms, task_timeout_ms) {
+            (Some(a), Some(b)) => Some(Duration::from_millis(a.min(b))),
+            (Some(a), None) => Some(Duration::from_millis(a)),
+            (None, Some(b)) => Some(Duration::from_millis(b)),
+            (None, None) => default,
+        };
+        configured
             .map(|timeout| {
                 Instant::now()
                     .checked_add(timeout)
@@ -139,6 +160,19 @@ impl Process {
         cancel: &CancellationToken,
         deadline: Option<Instant>,
     ) -> Result<Vec<u8>> {
+        self.run_until_with_env(request, cwd, cancel, deadline, &[])
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    pub(crate) async fn run_until_with_env(
+        &self,
+        request: Vec<u8>,
+        cwd: &Path,
+        cancel: &CancellationToken,
+        deadline: Option<Instant>,
+        extra_env: &[(&str, &std::ffi::OsStr)],
+    ) -> std::result::Result<Vec<u8>, (ProcessError, Option<String>)> {
         let mut command = Command::new(&self.program);
         command
             .args(&self.args)
@@ -153,6 +187,9 @@ impl Process {
                 command.env(name, value);
             }
         }
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
         // Each invocation owns its own process group. Helpers inheriting a
         // pipe must not survive a timeout and keep the Worker alive.
         #[cfg(unix)]
@@ -162,7 +199,9 @@ impl Process {
         let limit = self.max_output_bytes;
         let program = self.program.clone();
         tokio::spawn(async move {
-            let mut child = start(command, &token, deadline).await?;
+            let mut child = start(command, &token, deadline)
+                .await
+                .map_err(|e| (e, None))?;
             let stderr = child.stderr.take().expect("piped stderr");
             let stderr_task = tokio::spawn(drain_tail(stderr, STDERR_TAIL_BYTES));
             let result = tokio::select! {
@@ -172,38 +211,42 @@ impl Process {
                 done = exchange(&mut child, request, limit) => done,
             };
             if result.is_err() && child.id().is_some() {
-                terminate(&mut child).await?;
+                terminate(&mut child).await.map_err(|e| (e, None))?;
             }
-            if let Err(ref error) = result
-                && matches!(
+            if let Err(error) = result {
+                let mut diagnostics = None;
+                if matches!(
                     error,
                     ProcessError::Exit(_) | ProcessError::Timeout | ProcessError::TooLarge
-                )
-            {
-                let tail = match tokio::time::timeout(Duration::from_millis(50), stderr_task).await
-                {
-                    Ok(Ok(bytes)) => bytes,
-                    _ => Vec::new(),
-                };
-                if !tail.is_empty() {
-                    let message = String::from_utf8_lossy(&tail);
-                    let trimmed = message.trim();
-                    if !trimmed.is_empty() {
-                        tracing::warn!(
-                            program = %program,
-                            %error,
-                            stderr = %trimmed,
-                            "agent process stderr"
-                        );
+                ) {
+                    let tail =
+                        match tokio::time::timeout(Duration::from_millis(50), stderr_task).await {
+                            Ok(Ok(bytes)) => bytes,
+                            _ => Vec::new(),
+                        };
+                    if !tail.is_empty() {
+                        let message = String::from_utf8_lossy(&tail);
+                        let trimmed = message.trim();
+                        if !trimmed.is_empty() {
+                            tracing::warn!(
+                                program = %program,
+                                %error,
+                                stderr = %trimmed,
+                                "agent process stderr"
+                            );
+                            diagnostics = Some(trimmed.to_owned());
+                        }
                     }
+                } else {
+                    stderr_task.abort();
                 }
-            } else {
-                stderr_task.abort();
+                return Err((error, diagnostics));
             }
-            result
+            stderr_task.abort();
+            Ok(result.expect("checked ok"))
         })
         .await
-        .map_err(|_| ProcessError::Supervisor)?
+        .map_err(|_| (ProcessError::Supervisor, None))?
     }
 }
 

@@ -33,6 +33,19 @@ impl Remote {
         attachment_ids: Vec<String>,
         artifacts: Vec<ArtifactChange>,
     ) -> Result<Submission> {
+        self.delivery_with_diagnostics(request_id, task, outcome, attachment_ids, artifacts, None)
+    }
+
+    pub fn delivery_with_diagnostics(
+        &self,
+        request_id: &str,
+        task: &Assignment,
+        outcome: Outcome,
+        attachment_ids: Vec<String>,
+        artifacts: Vec<ArtifactChange>,
+        diagnostics: Option<String>,
+    ) -> Result<Submission> {
+        const MAX_DIAGNOSTICS_BYTES: usize = 16 * 1024;
         if request_id.trim().is_empty() {
             return Err(Error::InvalidDelivery("missing request ID"));
         }
@@ -65,6 +78,17 @@ impl Remote {
                 body.outcome = rpc::Outcome::Failure.into();
                 body.reason = Some(reason);
                 body.help_request = help_request;
+                body.diagnostics = diagnostics.and_then(|d| {
+                    let trimmed = d.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let mut end = trimmed.len().min(MAX_DIAGNOSTICS_BYTES);
+                    while end > 0 && !trimmed.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    Some(trimmed[..end].to_owned())
+                });
             }
             Outcome::Split { tasks } => {
                 body.outcome = rpc::Outcome::Split.into();
@@ -76,6 +100,7 @@ impl Remote {
                         depends_on: p.task.depends_on,
                         payload: Some(p.task.payload),
                         scope: p.task.scope.into_iter().map(Into::into).collect(),
+                        timeout_ms: p.options.timeout_ms,
                     })
                     .collect();
             }

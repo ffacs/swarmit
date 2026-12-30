@@ -186,8 +186,18 @@ impl Master {
             task_id: body.task_id,
             lease_id: body.lease_id,
         };
+        let progress = store::Progress {
+            message: body.progress_message,
+            percent: body.progress_percent,
+        };
         let (lease, observed_at) = auth
-            .execute(move |s, c| Ok((s.renew_lease(c, &binding)?, s.observed_at())))
+            .execute(move |s, c| {
+                let p = (!progress.is_empty()).then_some(&progress);
+                Ok((
+                    s.renew_lease_with_progress(c, &binding, p)?,
+                    s.observed_at(),
+                ))
+            })
             .await?;
         Ok(Response::new(rpc::RenewLeaseResponse {
             lease_id: lease.lease_id,
@@ -330,6 +340,7 @@ fn assignment<Data>(
         artifacts: task.artifacts.into_iter().map(Into::into).collect(),
         last_failure: task.last_failure.map(Into::into),
         retry_hint: task.retry_hint,
+        timeout_ms: task.timeout_ms,
         name: task.name,
         attempt_no: task.attempt_no,
         attempt_limit: task.attempt_limit,

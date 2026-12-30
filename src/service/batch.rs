@@ -23,6 +23,9 @@ fn parse(tasks: &mut Vec<rpc::BatchTask>) -> Result<Vec<store::BatchTask>, store
                 scope,
                 depends_on: node.depends_on,
             },
+            options: store::TaskOptions {
+                timeout_ms: node.timeout_ms,
+            },
         })
         .collect())
 }

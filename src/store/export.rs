@@ -65,9 +65,10 @@ fn active_details(
     order: &[String],
 ) -> Result<Vec<TaskDetails>> {
     let mut query = db.prepare_cached(
-        "SELECT ids.key,t.node_version,t.payload,t.scope,n.name
+        "SELECT ids.key,t.node_version,t.payload,t.scope,n.name,o.timeout_ms
          FROM json_each(?2) ids CROSS JOIN tasks t
          LEFT JOIN task_names n ON n.project_id=t.project_id AND n.task_id=t.task_id
+         LEFT JOIN task_options o ON o.project_id=t.project_id AND o.task_id=t.task_id
          WHERE t.project_id=?1 AND t.task_id=ids.value",
     )?;
     let mut rows = query.query(params![project, serde_json::to_string(order)?])?;
@@ -84,6 +85,7 @@ fn active_details(
             depends_on: node.dependencies.iter().cloned().collect(),
             payload: row.get(2)?,
             scope: serde_json::from_slice(&row.get::<_, Vec<u8>>(3)?)?,
+            timeout_ms: row.get::<_, Option<i64>>(5)?.map(|ms| ms as u64),
         });
     }
     tasks

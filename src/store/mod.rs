@@ -47,7 +47,7 @@ pub use failures::{FailedTask, Failure};
 pub use graph::{ArtifactView, GraphView, TaskView};
 pub use integration::ArtifactChange;
 pub(crate) use leases::Idle;
-pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Renewal};
+pub use leases::{Assignment, Binding, Blocker, Claim, LeasePolicy, Progress, Renewal};
 pub use maintenance::{
     Execution, MaintenanceInput, MaintenanceJob, MaintenanceProposal, MaintenanceResult, Operation,
 };
@@ -55,8 +55,8 @@ pub use metrics::ProjectMetrics;
 pub use results::{PublishedArtifact, TaskResult};
 pub use status::{Decision, ProjectStatus, TaskDetails, TaskStatus};
 pub use tasks::{
-    Access, Grant, NewTask, ProposedTask, TaskCancelled, TaskCreated, TaskDeleted, TaskRetried,
-    TaskUpdate, TaskUpdated,
+    Access, Grant, NewTask, ProposedTask, TaskCancelled, TaskCreated, TaskDeleted, TaskOptions,
+    TaskRetried, TaskUpdate, TaskUpdated,
 };
 pub(crate) use tasks::{allows, valid_component, valid_path};
 

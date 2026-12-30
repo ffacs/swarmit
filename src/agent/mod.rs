@@ -32,6 +32,8 @@ pub struct AgentRequest {
     pub system_prompt: String,
     pub context: String,
     pub tools: Vec<String>,
+    pub timeout_ms: Option<u64>,
+    pub progress_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug)]
@@ -47,12 +49,20 @@ pub struct WorkerResult {
     pub files: Vec<String>,
     /// IDs to publish from the isolated working copies.
     pub artifacts: Vec<String>,
+    /// Optional bounded diagnostic log tail on FAILURE.
+    pub diagnostics: Option<String>,
 }
 
 #[derive(Debug, Error)]
 pub enum AgentError {
     #[error(transparent)]
     Process(#[from] ProcessError),
+    #[error("{source}")]
+    ProcessWithDiagnostics {
+        #[source]
+        source: ProcessError,
+        diagnostics: String,
+    },
     #[error("invalid agent JSON in {part} at line {line}, column {column}")]
     Json {
         part: &'static str,
@@ -107,15 +117,33 @@ impl Agent for Process {
         cancel: &CancellationToken,
     ) -> Result<AgentResult> {
         let role = request.role;
-        let deadline = self.deadline(match role {
-            AgentRole::Worker => None,
-            AgentRole::Maintainer => Some(process::DEFAULT_TIMEOUT),
-        })?;
+        let task_timeout = request.timeout_ms;
+        let progress_file = request.progress_file.clone();
+        let deadline = self.effective_deadline(
+            match role {
+                AgentRole::Worker => None,
+                AgentRole::Maintainer => Some(process::DEFAULT_TIMEOUT),
+            },
+            task_timeout,
+        )?;
         let input = codec(cancel, deadline, move || request.encode()).await?;
         check_active(cancel, deadline)?;
+        let mut extra_env: Vec<(&str, &std::ffi::OsStr)> = Vec::new();
+        if let Some(ref path) = progress_file {
+            extra_env.push(("SWARMIT_PROGRESS_FILE", path.as_os_str()));
+        }
         // Process cancellation has its own reaping guarantee. Never drop
         // this future on a timer in the surrounding protocol layer.
-        let reply = self.run_until(input, workspace, cancel, deadline).await?;
+        let reply = self
+            .run_until_with_env(input, workspace, cancel, deadline, &extra_env)
+            .await
+            .map_err(|(source, diag)| match diag {
+                Some(diagnostics) => AgentError::ProcessWithDiagnostics {
+                    source,
+                    diagnostics,
+                },
+                None => AgentError::Process(source),
+            })?;
         codec(cancel, deadline, move || AgentResult::parse(role, &reply)).await
     }
 }
@@ -190,6 +218,8 @@ struct WorkerContext<'a> {
     last_failure: Option<&'a Failure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_hint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_ms: Option<u64>,
 }
 
 impl AgentRequest {
@@ -199,6 +229,8 @@ impl AgentRequest {
             system_prompt: prompts::system(role),
             context: String::from_utf8(json::encode(context)?).map_err(|_| AgentError::Object)?,
             tools: vec![],
+            timeout_ms: None,
+            progress_file: None,
         })
     }
 
@@ -254,7 +286,7 @@ impl AgentRequest {
                     .ok_or(AgentError::MissingInput)?,
             });
         }
-        Self::new(
+        let mut req = Self::new(
             AgentRole::Worker,
             &WorkerContext {
                 project_id: project,
@@ -269,7 +301,10 @@ impl AgentRequest {
                 artifacts,
                 last_failure: task.last_failure.as_ref(),
                 retry_hint: task.retry_hint.as_deref(),
+                timeout_ms: task.timeout_ms,
             },
-        )
+        )?;
+        req.timeout_ms = task.timeout_ms;
+        Ok(req)
     }
 }

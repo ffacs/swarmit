@@ -8,6 +8,8 @@ pub struct BatchTask {
     pub task: NewTask,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "TaskOptions::is_default")]
+    pub options: TaskOptions,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,8 +190,10 @@ fn stage(
             return Err(Rejection::InvalidLocalId(node.id.clone()).into());
         }
         tasks::validate(db, project, &node.task)?;
+        tasks::validate_options(&node.options)?;
         let (id, order) = tasks::insert_node(db, project, &node.task)?;
         tasks::insert_name(db, project, &id, node.name.as_deref())?;
+        tasks::insert_options(db, project, &id, &node.options)?;
         mapping.insert(node.id.clone(), id);
         orders.push(order);
     }

@@ -42,6 +42,8 @@ pub struct TaskDetails {
     #[serde(serialize_with = "graph::json_value")]
     pub payload: Vec<u8>,
     pub scope: Vec<Grant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 impl TaskDetails {
@@ -50,11 +52,12 @@ impl TaskDetails {
     }
 
     pub(super) fn load(db: &Connection, project: &str, task: &str) -> Result<Self> {
-        let (node_version, status, payload, scope, name) = db
+        let (node_version, status, payload, scope, name, timeout_ms) = db
             .prepare_cached(
-                "SELECT node_version,status,payload,scope,name FROM tasks
-                 LEFT JOIN task_names USING(project_id,task_id)
-                 WHERE project_id=?1 AND task_id=?2",
+                "SELECT t.node_version,t.status,t.payload,t.scope,n.name,o.timeout_ms FROM tasks t
+                 LEFT JOIN task_names n USING(project_id,task_id)
+                 LEFT JOIN task_options o USING(project_id,task_id)
+                 WHERE t.project_id=?1 AND t.task_id=?2",
             )?
             .query_row([project, task], |r| {
                 Ok((
@@ -63,6 +66,7 @@ impl TaskDetails {
                     r.get(2)?,
                     r.get::<_, Vec<u8>>(3)?,
                     r.get(4)?,
+                    r.get::<_, Option<i64>>(5)?.map(|ms| ms as u64),
                 ))
             })
             .optional()?
@@ -86,6 +90,7 @@ impl TaskDetails {
             depends_on,
             payload,
             scope: serde_json::from_slice(&scope)?,
+            timeout_ms,
         })
     }
 }

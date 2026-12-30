@@ -20,6 +20,7 @@ fn node(id: &str, deps: &[&str]) -> BatchTask {
             payload: b"null".to_vec(),
             scope: vec![],
         },
+        options: Default::default(),
     }
 }
 

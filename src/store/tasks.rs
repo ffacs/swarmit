@@ -40,6 +40,19 @@ pub struct NewTask {
     pub scope: Vec<Grant>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl TaskOptions {
+    pub fn is_default(&self) -> bool {
+        self.timeout_ms.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProposedTask {
     pub id: String,
@@ -47,6 +60,8 @@ pub struct ProposedTask {
     pub name: Option<String>,
     #[serde(flatten)]
     pub task: NewTask,
+    #[serde(flatten, default)]
+    pub options: TaskOptions,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,6 +103,10 @@ pub struct TaskUpdate {
     pub scope: Option<Vec<Grant>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depends_on: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_timeout_ms: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -177,6 +196,32 @@ pub(super) fn connect(db: &Connection, project: &str, source: &str, target: &str
     Ok(())
 }
 
+pub(super) fn validate_options(options: &TaskOptions) -> Result<()> {
+    if let Some(ms) = options.timeout_ms
+        && (ms == 0 || ms > i64::MAX as u64)
+    {
+        return Err(Rejection::InvalidPayload.into());
+    }
+    Ok(())
+}
+
+pub(super) fn insert_options(
+    db: &Connection,
+    project: &str,
+    task: &str,
+    options: &TaskOptions,
+) -> Result<()> {
+    validate_options(options)?;
+    if let Some(ms) = options.timeout_ms {
+        db.prepare_cached(
+            "INSERT INTO task_options(project_id, task_id, timeout_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_id, task_id) DO UPDATE SET timeout_ms=excluded.timeout_ms",
+        )?
+        .execute(params![project, task, ms as i64])?;
+    }
+    Ok(())
+}
+
 pub(super) fn insert_name(
     db: &Connection,
     project: &str,
@@ -220,21 +265,38 @@ impl Store {
         task: &NewTask,
         name: Option<&str>,
     ) -> Result<TaskCreated> {
-        // Unnamed requests keep the original NewTask fingerprint.
+        self.add_task_with_options(call, task, name, &TaskOptions::default())
+    }
+
+    pub fn add_task_with_options(
+        &mut self,
+        call: Call<'_>,
+        task: &NewTask,
+        name: Option<&str>,
+        options: &TaskOptions,
+    ) -> Result<TaskCreated> {
+        // Unnamed requests with default options keep the original NewTask fingerprint.
         #[derive(Serialize)]
         struct Creation<'a> {
             #[serde(flatten)]
             task: &'a NewTask,
             #[serde(skip_serializing_if = "Option::is_none")]
             name: Option<&'a str>,
+            #[serde(flatten)]
+            options: &'a TaskOptions,
         }
         self.write(
             call,
             Role::Admin,
             "AddTask",
-            &Creation { task, name },
+            &Creation {
+                task,
+                name,
+                options,
+            },
             |db, schedule, _| {
                 validate(db, call.project, task)?;
+                validate_options(options)?;
                 for id in &task.depends_on {
                     // The scheduling index excludes DELETED and REPLACED history.
                     if schedule.and_then(|s| s.node(id)).is_none() {
@@ -244,6 +306,7 @@ impl Store {
                 bump_graph(db, call.project)?;
                 let (id, order) = insert_node(db, call.project, task)?;
                 insert_name(db, call.project, &id, name)?;
+                insert_options(db, call.project, &id, options)?;
                 metrics::added(db, call.project, schedule, &id, &task.depends_on)?;
                 for dep in &task.depends_on {
                     connect(db, call.project, dep, &id)?;
@@ -488,11 +551,21 @@ impl Store {
                 if update.clear_name && update.name.is_some() {
                     return Err(Rejection::InvalidName.into());
                 }
+                if update.clear_timeout_ms && update.timeout_ms.is_some() {
+                    return Err(Rejection::InvalidPayload.into());
+                }
+                if let Some(ms) = update.timeout_ms
+                    && (ms == 0 || ms > i64::MAX as u64)
+                {
+                    return Err(Rejection::InvalidPayload.into());
+                }
                 if update.name.is_none()
                     && !update.clear_name
                     && update.payload.is_none()
                     && update.scope.is_none()
                     && update.depends_on.is_none()
+                    && update.timeout_ms.is_none()
+                    && !update.clear_timeout_ms
                 {
                     return Err(Rejection::InvalidPayload.into());
                 }
@@ -583,6 +656,18 @@ impl Store {
                     } else if !was_ready && now_ready {
                         metrics::enqueue(db, call.project, task)?;
                     }
+                }
+                if update.clear_timeout_ms {
+                    db.execute(
+                        "UPDATE task_options SET timeout_ms=NULL WHERE project_id=?1 AND task_id=?2",
+                        [call.project, task],
+                    )?;
+                } else if let Some(ms) = update.timeout_ms {
+                    db.execute(
+                        "INSERT INTO task_options(project_id, task_id, timeout_ms) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(project_id, task_id) DO UPDATE SET timeout_ms=excluded.timeout_ms",
+                        params![call.project, task, ms as i64],
+                    )?;
                 }
                 let next_version: u64 = db.query_row(
                     "UPDATE tasks SET node_version=node_version+1

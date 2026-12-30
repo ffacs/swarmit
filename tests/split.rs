@@ -12,6 +12,7 @@ fn child(id: &str, deps: &[&str]) -> ProposedTask {
             payload: format!(" \"{id}\" ").into_bytes(),
             scope: vec![],
         },
+        options: Default::default(),
     }
 }
 

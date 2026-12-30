@@ -35,6 +35,7 @@ async fn large_project_idle_and_single_change_polls_fit_in_one_kib() {
                     payload: b"null".to_vec(),
                     scope: vec![],
                 },
+                options: Default::default(),
             })
             .collect();
         s.add_tasks(admin("seed"), &tasks)?;
@@ -141,6 +142,7 @@ async fn rollbacks_leave_no_marker_and_retirement_also_updates_historical_links(
                     payload: b"null".to_vec(),
                     scope: vec![],
                 },
+                options: Default::default(),
             };
             assert!(matches!(
                 s.add_tasks(admin("rejected"), &[task]),

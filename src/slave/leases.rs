@@ -139,6 +139,17 @@ impl Remote {
         binding: &store::Binding,
         until: Instant,
     ) -> Result<Renewal> {
+        self.renew_with_progress(request_id, binding, None, until)
+            .await
+    }
+
+    pub async fn renew_with_progress(
+        &self,
+        request_id: &str,
+        binding: &store::Binding,
+        progress: Option<&store::Progress>,
+        until: Instant,
+    ) -> Result<Renewal> {
         if Instant::now() >= until {
             return Err(Error::LeaseLost);
         }
@@ -147,6 +158,8 @@ impl Remote {
             request_id: request_id.into(),
             task_id: binding.task_id.clone(),
             lease_id: binding.lease_id.clone(),
+            progress_message: progress.and_then(|p| p.message.clone()),
+            progress_percent: progress.and_then(|p| p.percent),
         };
         let result = self
             .client

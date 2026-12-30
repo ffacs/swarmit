@@ -38,6 +38,15 @@ impl Drop for Heartbeat {
 
 impl Remote {
     pub fn heartbeat(&self, lease: &Lease, shutdown: &CancellationToken) -> Result<Heartbeat> {
+        self.heartbeat_with_progress(lease, None, shutdown)
+    }
+
+    pub(super) fn heartbeat_with_progress(
+        &self,
+        lease: &Lease,
+        progress_file: Option<std::path::PathBuf>,
+        shutdown: &CancellationToken,
+    ) -> Result<Heartbeat> {
         if shutdown.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -59,13 +68,67 @@ impl Remote {
             tokio::select! {
                 biased;
                 _ = signal.cancelled() => Ok(()),
-                result = maintain(deadline, |id, until| async move {
-                    remote.renew(&id, binding, until).await
+                result = maintain(deadline, |id, until| {
+                    let progress = progress_file.as_deref().and_then(read_progress);
+                    async move {
+                        remote
+                            .renew_with_progress(&id, binding, progress.as_ref(), until)
+                            .await
+                    }
                 }) => result,
             }
         });
         Ok(Heartbeat { stop, handle })
     }
+}
+
+pub(super) fn read_progress(path: &std::path::Path) -> Option<store::Progress> {
+    use std::io::Read;
+    const MAX_FILE_BYTES: u64 = 4096;
+    const MAX_MSG_BYTES: usize = 512;
+    let file = std::fs::File::open(path).ok()?;
+    let mut raw = Vec::new();
+    file.take(MAX_FILE_BYTES).read_to_end(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sanitize_msg = |s: &str| -> Option<String> {
+        let cleaned: String = s
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let mut end = cleaned.len().min(MAX_MSG_BYTES);
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(cleaned[..end].to_owned())
+    };
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(obj) = val.as_object()
+    {
+        let message = obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .and_then(sanitize_msg);
+        let percent = obj
+            .get("percent")
+            .and_then(|v| v.as_u64())
+            .filter(|&p| p <= 100)
+            .map(|p| p as u32);
+        let progress = store::Progress { message, percent };
+        return (!progress.is_empty()).then_some(progress);
+    }
+    let line = trimmed.lines().last().and_then(sanitize_msg)?;
+    Some(store::Progress {
+        message: Some(line),
+        percent: None,
+    })
 }
 
 async fn maintain<F: Future<Output = Result<Renewal>>>(

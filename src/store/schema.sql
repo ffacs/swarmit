@@ -64,6 +64,15 @@ CREATE TABLE IF NOT EXISTS task_retry_overrides (
     FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, task_id)
 ) STRICT;
 
+-- Optional per-task execution settings such as per-task timeout.
+CREATE TABLE IF NOT EXISTS task_options (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    timeout_ms INTEGER CHECK (timeout_ms IS NULL OR timeout_ms > 0),
+    PRIMARY KEY (project_id, task_id),
+    FOREIGN KEY (project_id, task_id) REFERENCES tasks(project_id, task_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS dependencies (
     project_id TEXT NOT NULL,
     task_id TEXT NOT NULL,
@@ -160,6 +169,24 @@ CREATE TABLE IF NOT EXISTS lease_heartbeats (
     last_heartbeat_at INTEGER NOT NULL,
     PRIMARY KEY (project_id,lease_id),
     FOREIGN KEY (project_id,lease_id) REFERENCES attempts(project_id,lease_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS lease_progress (
+    project_id TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    message TEXT,
+    percent INTEGER CHECK (percent IS NULL OR (percent >= 0 AND percent <= 100)),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, lease_id),
+    FOREIGN KEY (project_id, lease_id) REFERENCES attempts(project_id, lease_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS attempt_diagnostics (
+    project_id TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    diagnostics TEXT NOT NULL,
+    PRIMARY KEY (project_id, lease_id),
+    FOREIGN KEY (project_id, lease_id) REFERENCES attempts(project_id, lease_id)
 ) STRICT;
 
 -- Only time spent ready for dispatch counts as queue wait. A claim binds

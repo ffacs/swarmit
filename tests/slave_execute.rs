@@ -122,6 +122,7 @@ async fn failed_invocations_do_not_deliver_a_result_or_consume_the_lease() {
                     },
                     files: vec!["not-a-success".into()],
                     artifacts: vec![],
+                    diagnostics: None,
                 })),
                 _ => call.send(reply(
                     br#"{"outcome":"SUCCESS","outputs":null,"files":["../escape"]}"#,

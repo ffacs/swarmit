@@ -412,6 +412,7 @@ fn admission_is_bounded_and_a_lease_can_be_renewed_or_access_revoked_during_io()
                     task_id: deliver.task_id.clone(),
                     lease_id: deliver.lease_id.clone(),
                     request_id: "renew".into(),
+                    ..Default::default()
                 };
                 server
                     .renew_lease(request("worker", renewal))

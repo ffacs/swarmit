@@ -73,8 +73,13 @@ impl Master {
                     depends_on: body.depends_on,
                     scope,
                 };
-                auth.execute(move |s, c| s.add_named_task(c, &task, body.name.as_deref()))
-                    .await?
+                let options = store::TaskOptions {
+                    timeout_ms: body.timeout_ms,
+                };
+                auth.execute(move |s, c| {
+                    s.add_task_with_options(c, &task, body.name.as_deref(), &options)
+                })
+                .await?
             }
             Err(reason) => {
                 let digest = rejected_digest(body).await?;
@@ -191,6 +196,8 @@ impl Master {
                         scope: body.scope,
                         replace_depends_on: body.replace_depends_on,
                         depends_on: body.depends_on,
+                        timeout_ms: body.timeout_ms,
+                        clear_timeout_ms: body.clear_timeout_ms,
                     })
                     .await?;
                     return Ok(Response::new(
@@ -210,6 +217,8 @@ impl Master {
                     payload: body.payload,
                     scope,
                     depends_on,
+                    timeout_ms: body.timeout_ms,
+                    clear_timeout_ms: body.clear_timeout_ms,
                 };
                 auth.execute(move |s, c| s.update_task(c, &body.task_id, &update))
                     .await?
@@ -257,6 +266,7 @@ impl From<store::TaskDetails> for rpc::GetTaskResponse {
             depends_on: task.depends_on,
             payload: task.payload,
             scope: task.scope.into_iter().map(Into::into).collect(),
+            timeout_ms: task.timeout_ms,
         }
     }
 }
@@ -288,6 +298,7 @@ impl TryFrom<rpc::GetTaskResponse> for store::TaskDetails {
             depends_on: reply.depends_on,
             payload: reply.payload,
             scope: scope(&reply.scope).map_err(|_| Status::data_loss("invalid task scope"))?,
+            timeout_ms: reply.timeout_ms,
         })
     }
 }
@@ -346,6 +357,7 @@ impl From<store::FailedTask> for rpc::FailedTask {
             failed_at: failed.failed_at,
             failure: Some(failed.failure.into()),
             successors: failed.successors,
+            diagnostics: failed.diagnostics,
         }
     }
 }

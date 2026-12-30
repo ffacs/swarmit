@@ -15,6 +15,8 @@ pub struct FailedTask {
     pub failed_at: i64,
     pub failure: Failure,
     pub successors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<String>,
 }
 
 pub(super) struct Release {
@@ -107,9 +109,10 @@ impl Store {
             let expired = leases::expire(db, call.project, now)?;
             // A FAILED transition follows the final attempt's post-claim version.
             let mut query = db.prepare(
-                "SELECT t.task_id,t.node_version,a.attempt_no,a.attempt_limit,a.ended_at,a.reason,a.help_request
+                "SELECT t.task_id,t.node_version,a.attempt_no,a.attempt_limit,a.ended_at,a.reason,a.help_request,ad.diagnostics
                  FROM tasks t JOIN attempts a ON a.project_id=t.project_id AND a.task_id=t.task_id
                    AND a.node_version=t.node_version-1
+                 LEFT JOIN attempt_diagnostics ad ON ad.project_id=a.project_id AND ad.lease_id=a.lease_id
                  WHERE t.project_id=?1 AND t.status='FAILED' ORDER BY a.ended_at,t.creation_order",
             )?;
             let mut failed = Vec::new();
@@ -127,6 +130,7 @@ impl Store {
                     failed_at: row.get(4)?,
                     failure: Failure { reason: row.get(5)?, help_request: row.get(6)? },
                     successors,
+                    diagnostics: row.get(7)?,
                 });
             }
             Ok((failed, move |schedule: &mut Schedule| {

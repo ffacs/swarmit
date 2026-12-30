@@ -714,7 +714,7 @@ export function validateAndEncodeResponse(role, rawOrObject, { mode = "schema" }
   return encoded;
 }
 
-export function sanitizeReason(message, maxLength = 400) {
+export function sanitizeReason(message, maxLength = 1000) {
   const normalized = String(message ?? "")
     .replace(/[\r\n\t]+/g, " ")
     .replace(/\s+/g, " ")
@@ -723,9 +723,14 @@ export function sanitizeReason(message, maxLength = 400) {
   return safe.length > maxLength ? `${safe.slice(0, maxLength - 3)}...` : safe;
 }
 
-export function workerFailureJson(message) {
-  return JSON.stringify({
+export function workerFailureJson(message, diagnostics) {
+  const payload = {
     outcome: "FAILURE",
     reason: sanitizeReason(message),
-  });
+  };
+  if (typeof diagnostics === "string" && diagnostics.trim().length > 0) {
+    const trimmed = diagnostics.trim();
+    payload.diagnostics = trimmed.length > 16384 ? trimmed.slice(trimmed.length - 16384) : trimmed;
+  }
+  return JSON.stringify(payload);
 }

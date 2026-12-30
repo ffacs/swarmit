@@ -112,7 +112,15 @@ function encodeTaskPayload(args, label) {
 }
 
 function encodeTaskList(tasks, label = "tasks") {
-  const allowed = new Set(["id", "name", "depends_on", "payload", "payload_json", "scope"]);
+  const allowed = new Set([
+    "id",
+    "name",
+    "depends_on",
+    "payload",
+    "payload_json",
+    "scope",
+    "timeout_ms",
+  ]);
   return tasks.map((item, idx) => {
     const entryLabel = `${label}[${idx}]`;
     const obj = assertPlainObject(item, entryLabel);
@@ -132,6 +140,16 @@ function encodeTaskList(tasks, label = "tasks") {
     parts.push(`"payload":${encodeTaskPayload(obj, entryLabel)}`);
     if (obj.scope !== undefined) {
       parts.push(`"scope":${JSON.stringify(normalizeScope(obj.scope, `${entryLabel}.scope`))}`);
+    }
+    if (obj.timeout_ms !== undefined) {
+      if (
+        typeof obj.timeout_ms !== "number" ||
+        !Number.isSafeInteger(obj.timeout_ms) ||
+        obj.timeout_ms < 1
+      ) {
+        throw new ValidationError(`${entryLabel}.timeout_ms must be a positive safe integer`);
+      }
+      parts.push(`"timeout_ms":${obj.timeout_ms}`);
     }
     return `{${parts.join(",")}}`;
   });
@@ -639,6 +657,11 @@ export const TOOL_DEFINITIONS = [
           items: GRANT_SCHEMA,
           description: "Shared file or Git repository grants for this task.",
         },
+        timeout_ms: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional per-task execution timeout in milliseconds.",
+        },
         request_id: REQUEST_ID_PROP,
       },
     },
@@ -691,6 +714,11 @@ export const TOOL_DEFINITIONS = [
               scope: {
                 type: "array",
                 items: GRANT_SCHEMA,
+              },
+              timeout_ms: {
+                type: "integer",
+                minimum: 1,
+                description: "Optional per-task execution timeout in milliseconds.",
               },
             },
           },
@@ -920,6 +948,11 @@ export const TOOL_DEFINITIONS = [
           type: "array",
           items: GRANT_SCHEMA,
           description: "Replacement list of shared artifact grants (pass [] to clear all grants).",
+        },
+        timeout_ms: {
+          type: ["integer", "null"],
+          minimum: 1,
+          description: "Optional per-task timeout in milliseconds, or null to clear.",
         },
         request_id: REQUEST_ID_PROP,
       },
@@ -1213,6 +1246,16 @@ export function buildCliInvocation(toolName, rawArgs, config) {
       for (const grant of normalizeScope(args.scope, "scope")) {
         argv.push("--grant", JSON.stringify(grant));
       }
+      if (args.timeout_ms !== undefined) {
+        if (
+          typeof args.timeout_ms !== "number" ||
+          !Number.isSafeInteger(args.timeout_ms) ||
+          args.timeout_ms < 1
+        ) {
+          throw new ValidationError("timeout_ms must be a positive safe integer");
+        }
+        argv.push("--timeout-ms", String(args.timeout_ms));
+      }
       argv.push(...common);
       const stdin = encodeTaskPayload(args, "arguments");
       return { argv, stdin };
@@ -1318,12 +1361,21 @@ export function buildCliInvocation(toolName, rawArgs, config) {
         Object.prototype.hasOwnProperty.call(args, "payload_json") && args.payload_json !== undefined;
       const hasDependsOn = args.depends_on !== undefined;
       const hasScope = args.scope !== undefined;
+      const hasTimeout =
+        Object.prototype.hasOwnProperty.call(args, "timeout_ms") && args.timeout_ms !== undefined;
       if (hasPayload && hasPayloadJson) {
         throw new ValidationError("Provide at most one of payload or payload_json");
       }
-      if (!hasName && !hasPayload && !hasPayloadJson && !hasDependsOn && !hasScope) {
+      if (
+        !hasName &&
+        !hasPayload &&
+        !hasPayloadJson &&
+        !hasDependsOn &&
+        !hasScope &&
+        !hasTimeout
+      ) {
         throw new ValidationError(
-          "Provide at least one field to update (name, payload/payload_json, depends_on, or scope)",
+          "Provide at least one field to update (name, payload/payload_json, depends_on, scope, or timeout_ms)",
         );
       }
       const argv = [
@@ -1362,6 +1414,20 @@ export function buildCliInvocation(toolName, rawArgs, config) {
           for (const grant of grants) {
             argv.push("--grant", JSON.stringify(grant));
           }
+        }
+      }
+      if (hasTimeout) {
+        if (args.timeout_ms === null) {
+          argv.push("--clear-timeout-ms");
+        } else {
+          if (
+            typeof args.timeout_ms !== "number" ||
+            !Number.isSafeInteger(args.timeout_ms) ||
+            args.timeout_ms < 1
+          ) {
+            throw new ValidationError("timeout_ms must be a positive safe integer or null");
+          }
+          argv.push("--timeout-ms", String(args.timeout_ms));
         }
       }
       argv.push(...common, "--", taskId);

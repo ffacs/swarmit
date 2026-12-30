@@ -1,7 +1,7 @@
 // Claude Code CLI (`claude -p`) backend for Swarmit Worker and Maintainer roles.
 import { buildPrompt } from "../protocol.mjs";
 import { schemaForRole } from "../schemas.mjs";
-import { runProcess, summarizeDiagnostic } from "./process.mjs";
+import { fullDiagnostic, runProcess, summarizeDiagnostic } from "./process.mjs";
 
 const VALID_SANDBOXES = new Set([
   "read-only",
@@ -117,11 +117,13 @@ export const claudeBackend = {
     }
     if (result.code !== 0) {
       const detail = summarizeDiagnostic(result.stderr, result.stdout);
-      throw new Error(
+      const err = new Error(
         detail
           ? `claude exited with code ${result.code}: ${detail}`
           : `claude exited with code ${result.code}`,
       );
+      err.diagnostics = fullDiagnostic(result.stderr, result.stdout);
+      throw err;
     }
 
     return extractClaudeOutput(result.stdout);

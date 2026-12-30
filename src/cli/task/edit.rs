@@ -26,6 +26,9 @@ pub struct Add {
     /// One JSON object with id, access (read or write) and optional paths. Repeat per grant.
     #[arg(long = "grant", value_name = "JSON")]
     grants: Vec<String>,
+    /// Optional per-task execution timeout in milliseconds.
+    #[arg(long, value_name = "MS")]
+    timeout_ms: Option<u64>,
     #[command(flatten)]
     pub(super) project: Project,
 }
@@ -62,6 +65,7 @@ impl Add {
             depends_on: self.depends_on,
             scope,
             payload: Some(payload),
+            timeout_ms: self.timeout_ms,
         };
         s.invoke(
             &body,
@@ -151,6 +155,12 @@ pub struct Update {
     /// Clear all artifact grants.
     #[arg(long, conflicts_with = "grants")]
     clear_scope: bool,
+    /// Optional per-task execution timeout in milliseconds.
+    #[arg(long, value_name = "MS", conflicts_with = "clear_timeout_ms")]
+    timeout_ms: Option<u64>,
+    /// Clear the per-task execution timeout.
+    #[arg(long, conflicts_with = "timeout_ms")]
+    clear_timeout_ms: bool,
     #[command(flatten)]
     pub(super) project: Project,
 }
@@ -281,6 +291,8 @@ impl Update {
             scope,
             replace_depends_on,
             depends_on: self.depends_on,
+            timeout_ms: self.timeout_ms,
+            clear_timeout_ms: self.clear_timeout_ms,
         };
         s.invoke(
             &body,

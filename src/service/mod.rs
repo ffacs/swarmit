@@ -142,6 +142,9 @@ impl Master {
                 started_at: slave.started_at,
                 last_heartbeat_at: slave.last_heartbeat_at,
                 expires_at: slave.expires_at,
+                progress_message: slave.progress_message,
+                progress_percent: slave.progress_percent,
+                progress_updated_at: slave.progress_updated_at,
             })
             .collect();
         auth.check()?;
@@ -181,6 +184,9 @@ impl Master {
                     outcome: a.outcome,
                     reason: a.reason,
                     help_request: a.help_request,
+                    diagnostics: a.diagnostics,
+                    progress_message: a.progress_message,
+                    progress_percent: a.progress_percent,
                 })
                 .collect(),
         };

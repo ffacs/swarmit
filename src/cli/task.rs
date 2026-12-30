@@ -156,6 +156,9 @@ impl Command {
                                     outcome: a.outcome,
                                     reason: a.reason,
                                     help_request: a.help_request,
+                                    diagnostics: a.diagnostics,
+                                    progress_message: a.progress_message,
+                                    progress_percent: a.progress_percent,
                                 })
                                 .collect(),
                         };
@@ -238,6 +241,19 @@ fn history(out: &mut dyn std::io::Write, h: &TaskHistory, machine: bool) -> Resu
         if let Some(help) = &a.help_request {
             writeln!(out, "    help_request: {}", text(help))?;
         }
+        if a.progress_message.is_some() || a.progress_percent.is_some() {
+            write!(out, "    progress:")?;
+            if let Some(pct) = a.progress_percent {
+                write!(out, " {pct}%")?;
+            }
+            if let Some(msg) = &a.progress_message {
+                write!(out, " {}", text(msg))?;
+            }
+            writeln!(out)?;
+        }
+        if let Some(diag) = &a.diagnostics {
+            writeln!(out, "    diagnostics: {}", text(diag))?;
+        }
     }
     Ok(())
 }
@@ -268,6 +284,9 @@ fn show(out: &mut dyn std::io::Write, task: TaskDetails, machine: bool) -> Resul
     writeln!(out, "  Depends on  {}", text(&deps))?;
     writeln!(out, "  Payload     {}", text(payload))?;
     writeln!(out, "  Scope       {}", text(&scope))?;
+    if let Some(ms) = task.timeout_ms {
+        writeln!(out, "  Timeout     {ms} ms")?;
+    }
     Ok(())
 }
 
@@ -320,6 +339,9 @@ fn failures(
             task.attempts_allowed,
             utc(task.failed_at)
         )?;
+        if let Some(diag) = task.diagnostics {
+            writeln!(out, "  diagnostics: {}", text(&diag))?;
+        }
     }
     Ok(())
 }

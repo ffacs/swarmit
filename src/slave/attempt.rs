@@ -30,7 +30,18 @@ impl<A: Agent> Runner<A> {
         prior_rejection: Option<String>,
         shutdown: &CancellationToken,
     ) -> Result<Delivered> {
-        let heartbeat = self.remote.heartbeat(&lease, shutdown)?;
+        let progress_temp = if prior_rejection.is_none() {
+            tempfile::Builder::new()
+                .prefix("progress-")
+                .tempfile_in(&self.scratch)
+                .ok()
+        } else {
+            None
+        };
+        let progress_path = progress_temp.as_ref().map(|f| f.path().to_path_buf());
+        let heartbeat =
+            self.remote
+                .heartbeat_with_progress(&lease, progress_path.clone(), shutdown)?;
         let signal = heartbeat.cancellation();
         let span = tracing::info_span!(
             "attempt",
@@ -41,15 +52,19 @@ impl<A: Agent> Runner<A> {
         let result = async {
             match prior_rejection {
                 Some(code) => {
-                    self.report(&lease.task, rejected(&code), &signal, shutdown)
+                    self.report(&lease.task, rejected(&code), None, &signal, shutdown)
                         .await
                 }
-                None => self.complete(Arc::new(lease.task), &signal, shutdown).await,
+                None => {
+                    self.complete(Arc::new(lease.task), progress_path, &signal, shutdown)
+                        .await
+                }
             }
         }
         .instrument(span)
         .await;
         let renewal = heartbeat.finish().await;
+        drop(progress_temp);
         // Only cancellation needs a cause from the heartbeat. A renewal
         // can observe LEASE_LOST after a commit even if every reply to the
         // delivery is lost. Only delivery itself can settle that question.
@@ -62,20 +77,38 @@ impl<A: Agent> Runner<A> {
     async fn complete(
         &self,
         task: Arc<Assignment>,
+        progress_file: Option<std::path::PathBuf>,
         cancel: &CancellationToken,
         shutdown: &CancellationToken,
     ) -> Result<Delivered> {
-        let (reason, refusal) = match self.execute(task.clone(), cancel).await {
+        let (reason, diagnostics, refusal) = match self
+            .execute_with_progress(task.clone(), progress_file, cancel)
+            .await
+        {
             Ok(submission) => match publish(submission, cancel, shutdown).await {
                 Err(Error::Rpc(status)) => match correctable(&status) {
-                    Some(code) => (rejected_with_detail(&code, status.message()), Some(status)),
+                    Some(code) => (
+                        rejected_with_detail(&code, status.message()),
+                        None,
+                        Some(status),
+                    ),
                     None => return Err(status.into()),
                 },
                 other => return other,
             },
-            Err(e) => (local_failure(e)?.into_owned(), None),
+            Err(Error::Agent(AgentError::ProcessWithDiagnostics {
+                source,
+                diagnostics,
+            })) => (
+                local_failure(Error::Agent(AgentError::Process(source)))?.into_owned(),
+                Some(diagnostics),
+                None,
+            ),
+            Err(e) => (local_failure(e)?.into_owned(), None, None),
         };
-        let reported = self.report(&task, reason, cancel, shutdown).await;
+        let reported = self
+            .report(&task, reason, diagnostics, cancel, shutdown)
+            .await;
         // The final lookup can recover a rejection *after* renewal has
         // stopped. If the correction never went out, keep the refusal so
         // the cycle can check for the same live binding. A sent report
@@ -90,6 +123,7 @@ impl<A: Agent> Runner<A> {
         &self,
         task: &Assignment,
         reason: String,
+        diagnostics: Option<String>,
         cancel: &CancellationToken,
         shutdown: &CancellationToken,
     ) -> Result<Delivered> {
@@ -97,7 +131,7 @@ impl<A: Agent> Runner<A> {
         tracing::warn!(%reason, "reporting attempt failure");
         // No delivery was sent, or its rejection has a durable receipt.
         // Report once with a new ID and never invent a request for help.
-        let failure = self.remote.delivery(
+        let failure = self.remote.delivery_with_diagnostics(
             &uuid::Uuid::new_v4().to_string(),
             task,
             Outcome::Failure {
@@ -106,6 +140,7 @@ impl<A: Agent> Runner<A> {
             },
             vec![],
             vec![],
+            diagnostics,
         )?;
         publish(failure, cancel, shutdown).await
     }
@@ -119,13 +154,20 @@ fn local_failure(error: Error) -> Result<Cow<'static, str>> {
         return Err(error);
     }
     Ok(match error {
-        Error::Agent(AgentError::Process(ProcessError::Timeout)) => {
-            Cow::Borrowed("Worker timed out")
+        Error::Agent(AgentError::Process(ProcessError::Timeout))
+        | Error::Agent(AgentError::ProcessWithDiagnostics {
+            source: ProcessError::Timeout,
+            ..
+        }) => Cow::Borrowed("Worker timed out"),
+        Error::Agent(AgentError::Process(ProcessError::TooLarge))
+        | Error::Agent(AgentError::ProcessWithDiagnostics {
+            source: ProcessError::TooLarge,
+            ..
+        }) => Cow::Borrowed("Worker output exceeded the configured limit"),
+        Error::Agent(AgentError::Process(_))
+        | Error::Agent(AgentError::ProcessWithDiagnostics { .. }) => {
+            Cow::Borrowed("Worker process failed")
         }
-        Error::Agent(AgentError::Process(ProcessError::TooLarge)) => {
-            Cow::Borrowed("Worker output exceeded the configured limit")
-        }
-        Error::Agent(AgentError::Process(_)) => Cow::Borrowed("Worker process failed"),
         Error::Agent(AgentError::Json { part, line, column }) => Cow::Owned(format!(
             "Invalid Worker JSON in {part} at line {line}, column {column}"
         )),

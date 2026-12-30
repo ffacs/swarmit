@@ -17,6 +17,12 @@ pub struct SlaveActivity {
     pub started_at: Option<i64>,
     pub last_heartbeat_at: Option<i64>,
     pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_percent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_updated_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +44,12 @@ pub struct Attempt {
     pub outcome: Option<String>,
     pub reason: Option<String>,
     pub help_request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_percent: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -96,15 +108,20 @@ impl Store {
                         started_at: None,
                         last_heartbeat_at: None,
                         expires_at: None,
+                        progress_message: None,
+                        progress_percent: None,
+                        progress_updated_at: None,
                     },
                 );
             }
         }
         let mut active_leases = 0;
         let mut statement = self.db.prepare_cached(
-            "SELECT a.holder,a.task_id,d.started_at,h.last_heartbeat_at,a.expires_at
+            "SELECT a.holder,a.task_id,d.started_at,h.last_heartbeat_at,a.expires_at,
+                    p.message,p.percent,p.updated_at
              FROM attempts a LEFT JOIN attempt_details d USING(project_id,lease_id)
              LEFT JOIN lease_heartbeats h USING(project_id,lease_id)
+             LEFT JOIN lease_progress p USING(project_id,lease_id)
              WHERE a.project_id=?1 AND a.ended_at IS NULL",
         )?;
         let mut rows = statement.query([project])?;
@@ -121,6 +138,9 @@ impl Store {
                     started_at: row.get(2)?,
                     last_heartbeat_at: row.get(3)?,
                     expires_at: row.get(4)?,
+                    progress_message: row.get(5)?,
+                    progress_percent: row.get::<_, Option<i64>>(6)?.map(|p| p as u32),
+                    progress_updated_at: row.get(7)?,
                 },
             );
         }
@@ -150,8 +170,11 @@ impl Store {
             .db
             .prepare(
                 "SELECT a.attempt_no,a.attempt_limit,a.holder,d.started_at,a.expires_at,
-                    a.ended_at,a.outcome,a.reason,a.help_request
+                    a.ended_at,a.outcome,a.reason,a.help_request,ad.diagnostics,
+                    p.message,p.percent
                  FROM attempts a LEFT JOIN attempt_details d USING(project_id,lease_id)
+                 LEFT JOIN attempt_diagnostics ad USING(project_id,lease_id)
+                 LEFT JOIN lease_progress p USING(project_id,lease_id)
                  WHERE a.project_id=?1 AND a.task_id=?2 ORDER BY a.node_version DESC",
             )?
             .query_map([call.project, task], |row| {
@@ -165,6 +188,9 @@ impl Store {
                     outcome: row.get(6)?,
                     reason: row.get(7)?,
                     help_request: row.get(8)?,
+                    diagnostics: row.get(9)?,
+                    progress_message: row.get(10)?,
+                    progress_percent: row.get::<_, Option<i64>>(11)?.map(|p| p as u32),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;

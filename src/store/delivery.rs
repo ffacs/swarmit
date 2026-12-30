@@ -42,6 +42,8 @@ pub struct DeliveryExtras {
     pub artifacts: Vec<ArtifactChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<String>,
 }
 
 // Preserve the exact fingerprint of existing two-field submissions.
@@ -265,6 +267,15 @@ fn stage(
     {
         return Err(Rejection::InvalidDelivery.into());
     }
+    if !matches!(outcome, Outcome::Failure { .. }) && extras.diagnostics.is_some() {
+        return Err(Rejection::InvalidDelivery.into());
+    }
+    const MAX_DIAGNOSTICS_BYTES: usize = 16 * 1024;
+    if let Some(diag) = &extras.diagnostics
+        && diag.len() > MAX_DIAGNOSTICS_BYTES
+    {
+        return Err(Rejection::InvalidDelivery.into());
+    }
     let pins = assigned(db, project, binding, outcome, extras)?;
     let delivery_id = uuid::Uuid::new_v4().to_string();
     let mut replacements = BTreeMap::new();
@@ -316,6 +327,16 @@ fn stage(
         } => {
             let update =
                 failures::report(db, project, binding, now, reason, help_request.as_deref())?;
+            if let Some(diag) = &extras.diagnostics
+                && !diag.trim().is_empty()
+            {
+                db.execute(
+                    "INSERT INTO attempt_diagnostics(project_id, lease_id, diagnostics)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(project_id, lease_id) DO UPDATE SET diagnostics=excluded.diagnostics",
+                    params![project, binding.lease_id, diag],
+                )?;
+            }
             (None, Publication::Release(update))
         }
         Outcome::Split { tasks } => {

@@ -141,7 +141,7 @@ export async function executeAdapter({ rawInput, options, cwd = process.cwd(), e
     if (request.role === "worker") {
       return {
         exitCode: 0,
-        stdout: `${workerFailureJson(error.message)}\n`,
+        stdout: `${workerFailureJson(error.message, error.diagnostics)}\n`,
         stderr: "",
       };
     }

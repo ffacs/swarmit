@@ -148,6 +148,9 @@ message SlaveActivity {
   optional int64 started_at = 4;
   optional int64 last_heartbeat_at = 5;
   optional int64 expires_at = 6;
+  optional string progress_message = 7;
+  optional uint32 progress_percent = 8;
+  optional int64 progress_updated_at = 9;
 }
 
 message GetProjectActivityResponse {
@@ -175,6 +178,9 @@ message Attempt {
   optional string outcome = 7;
   optional string reason = 8;
   optional string help_request = 9;
+  optional string diagnostics = 10;
+  optional string progress_message = 11;
+  optional uint32 progress_percent = 12;
 }
 
 message GetTaskHistoryResponse {
@@ -252,6 +258,7 @@ message GetTaskResponse {
   bytes payload = 5;
   repeated Grant scope = 6;
   optional string name = 7;
+  optional uint64 timeout_ms = 8;
 }
 
 message ExportTaskRequest {
@@ -315,6 +322,8 @@ message AddTaskRequest {
   repeated Grant scope = 5;
   // Visible to all members. Never inferred from the private payload.
   optional string name = 6;
+  // Optional per-task execution timeout in milliseconds.
+  optional uint64 timeout_ms = 7;
 }
 
 message AddTaskResponse {
@@ -328,6 +337,7 @@ message BatchTask {
   optional bytes payload = 3;
   repeated Grant scope = 4;
   optional string name = 5;
+  optional uint64 timeout_ms = 6;
 }
 
 message AddTasksRequest {
@@ -420,6 +430,8 @@ message UpdateTaskRequest {
   repeated Grant scope = 9;
   bool replace_depends_on = 10;
   repeated string depends_on = 11;
+  optional uint64 timeout_ms = 12;
+  bool clear_timeout_ms = 13;
 }
 
 message UpdateTaskResponse {
@@ -452,6 +464,7 @@ message FailedTask {
   Failure failure = 6;
   reserved 7;
   repeated string successors = 8;
+  optional string diagnostics = 9;
 }
 
 message WaitForTaskRequest {
@@ -511,6 +524,7 @@ message Assignment {
   uint32 attempt_no = 15;
   uint32 attempt_limit = 16;
   optional string retry_hint = 17;
+  optional uint64 timeout_ms = 18;
 }
 
 enum ArtifactKind {
@@ -551,6 +565,8 @@ message RenewLeaseRequest {
   string request_id = 2;
   string task_id = 3;
   string lease_id = 4;
+  optional string progress_message = 5;
+  optional uint32 progress_percent = 6;
 }
 
 message RenewLeaseResponse {
@@ -581,6 +597,8 @@ message DeliverTaskRequest {
   optional string reason = 10;
   optional string help_request = 11;
   repeated ProposedTask tasks = 12;
+  // Optional bounded diagnostic log tail (admin-visible) on FAILURE.
+  optional string diagnostics = 13;
 }
 
 message ProposedTask {
@@ -589,6 +607,7 @@ message ProposedTask {
   optional bytes payload = 3;
   repeated Grant scope = 4;
   optional string name = 5;
+  optional uint64 timeout_ms = 6;
 }
 
 message ArtifactChange {

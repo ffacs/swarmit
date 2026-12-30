@@ -176,6 +176,7 @@ fn invalid_selections_and_non_success_fields_preserve_staging_until_corrected() 
                 scope: vec![],
                 payload: b"true".to_vec(),
             },
+            options: Default::default(),
         }],
     };
     for (key, outcome) in [("fail", &failure), ("split", &split)] {
