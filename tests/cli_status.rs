@@ -243,6 +243,41 @@ async fn status_supports_current_only_incremental_cursor_and_wait() {
     assert_eq!(woken["tasks"][0]["status"], "DONE");
     assert_ne!(woken["cursor"].as_str().unwrap(), cursor);
 
+    // --wait --since <latest_cursor> --until-complete must still return immediately
+    // when an existing FAILED task is already present (even on an empty delta).
+    writer
+        .call(|s| {
+            let _ = add(s, "broken", b"3", &[]);
+            let taken = claim(s, "worker", "take-broken");
+            s.deliver_task(
+                slave("worker", "fail-broken"),
+                &taken.binding,
+                &Outcome::Failure {
+                    reason: "boom".into(),
+                    help_request: Some("help".into()),
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let failed_cur =
+        json(client(dir.path(), &live.endpoint, "member").args(["status", "--current-only"])).await;
+    let failed_cursor = failed_cur["cursor"].as_str().unwrap().to_owned();
+    let immediate = json(client(dir.path(), &live.endpoint, "member").args([
+        "status",
+        "--wait",
+        "--current-only",
+        "--since",
+        &failed_cursor,
+        "--until-complete",
+        "--timeout-ms",
+        "2000",
+    ]))
+    .await;
+    assert_eq!(immediate["timed_out"], false);
+    assert_eq!(immediate["cursor"], failed_cursor);
+
     live.close().await;
     thread.shutdown().await.unwrap();
 }

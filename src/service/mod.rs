@@ -247,20 +247,22 @@ impl Master {
                 "timeout_ms must be at most {MAX_WAIT_MS}"
             )));
         }
-        let wait = store::StatusWait {
+        let wait = Arc::new(store::StatusWait {
             since_cursor: body.since_cursor,
             since_graph_version: body.since_graph_version,
             task_ids: body.task_ids,
             until_complete: body.until_complete,
             current_only: body.current_only,
-        };
+        });
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(u64::from(body.timeout_ms));
         let mut access = auth.access_changes();
+        let mut final_check = body.timeout_ms == 0;
         loop {
             let spec = wait.clone();
+            let immediate = final_check || tokio::time::Instant::now() >= deadline;
             match auth
-                .execute(move |s, c| s.status_wait_check(c, &spec))
+                .execute(move |s, c| s.status_wait_check(c, &spec, immediate))
                 .await?
             {
                 store::StatusWaitCheck::Ready(dash) => {
@@ -271,55 +273,44 @@ impl Master {
                     auth.check()?;
                     return Ok(Response::new(reply));
                 }
+                store::StatusWaitCheck::TimedOut(dash) => {
+                    let reply = rpc::WaitForStatusResponse {
+                        status: Some(dash.into()),
+                        timed_out: true,
+                    };
+                    auth.check()?;
+                    return Ok(Response::new(reply));
+                }
                 store::StatusWaitCheck::Pending {
                     mut changes,
                     expiry,
                 } => {
-                    if body.timeout_ms == 0 || tokio::time::Instant::now() >= deadline {
-                        let since = wait.since_cursor.clone();
-                        let current_only = wait.current_only;
-                        let dash = auth
-                            .execute(move |s, c| s.dashboard(c, since.as_deref(), current_only))
-                            .await?;
-                        let reply = rpc::WaitForStatusResponse {
-                            status: Some(dash.into()),
-                            timed_out: true,
-                        };
-                        auth.check()?;
-                        return Ok(Response::new(reply));
-                    }
                     let wake_expiry = async {
                         match expiry {
                             Some(end) => tokio::time::sleep_until(end.into()).await,
                             None => std::future::pending().await,
                         }
                     };
-                    let timed_out = tokio::select! {
-                        biased;
-                        _ = self.shutdown.cancelled() => return Err(Status::unavailable("Master stopping")),
-                        _ = access.changed() => {
-                            auth.check()?;
-                            false
+                    tokio::pin!(wake_expiry);
+                    let wait_deadline = tokio::time::sleep_until(deadline);
+                    tokio::pin!(wait_deadline);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = self.shutdown.cancelled() => return Err(Status::unavailable("Master stopping")),
+                            _ = access.changed() => {
+                                auth.check()?;
+                            }
+                            _ = &mut wait_deadline => {
+                                final_check = true;
+                                break;
+                            }
+                            result = changes.changed() => {
+                                result.map_err(|_| Status::unavailable("writer stopped"))?;
+                                break;
+                            }
+                            _ = &mut wake_expiry => break,
                         }
-                        _ = tokio::time::sleep_until(deadline) => true,
-                        result = changes.changed() => {
-                            result.map_err(|_| Status::unavailable("writer stopped"))?;
-                            false
-                        }
-                        _ = wake_expiry => false,
-                    };
-                    if timed_out {
-                        let since = wait.since_cursor.clone();
-                        let current_only = wait.current_only;
-                        let dash = auth
-                            .execute(move |s, c| s.dashboard(c, since.as_deref(), current_only))
-                            .await?;
-                        let reply = rpc::WaitForStatusResponse {
-                            status: Some(dash.into()),
-                            timed_out: true,
-                        };
-                        auth.check()?;
-                        return Ok(Response::new(reply));
                     }
                 }
             }

@@ -25,10 +25,22 @@ pub struct StatusWait {
 
 pub(crate) enum StatusWaitCheck {
     Ready(Dashboard),
+    TimedOut(Dashboard),
     Pending {
         changes: watch::Receiver<u64>,
         expiry: Option<Instant>,
     },
+}
+
+fn cursor_matches(since: &str, epoch: &str, current_only: bool, revision: u64) -> bool {
+    let Some(rest) = since.strip_prefix(epoch) else {
+        return false;
+    };
+    let mid = if current_only { ".true." } else { ".false." };
+    let Some(rev) = rest.strip_prefix(mid) else {
+        return false;
+    };
+    rev.parse::<u64>().ok() == Some(revision) && rev == revision.to_string()
 }
 
 impl Store {
@@ -36,12 +48,12 @@ impl Store {
         &mut self,
         call: Call<'_>,
         wait: &StatusWait,
+        materialize_if_pending: bool,
     ) -> Result<StatusWaitCheck> {
         call.authorize(Role::Member)?;
         let project = call.project;
         let start = Instant::now();
         let now = self.reclaim_due(project)?;
-        let dash = self.dashboard(call, wait.since_cursor.as_deref(), wait.current_only)?;
         let any_explicit = wait.since_cursor.is_some()
             || wait.since_graph_version.is_some()
             || !wait.task_ids.is_empty()
@@ -49,38 +61,57 @@ impl Store {
         let wait_complete = wait.until_complete || !any_explicit;
 
         let mut ready = false;
-        if let Some(since) = wait.since_cursor.as_deref()
-            && dash.cursor != since
-        {
-            ready = true;
+        if let Some(since) = wait.since_cursor.as_deref() {
+            let current: Option<(String, u64)> = self
+                .db
+                .prepare_cached(
+                    "SELECT epoch,revision FROM dashboard_projects WHERE project_id=?1",
+                )?
+                .query_row([project], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let unchanged = current.as_ref().is_some_and(|(epoch, revision)| {
+                cursor_matches(since, epoch, wait.current_only, *revision)
+            });
+            if !unchanged {
+                ready = true;
+            }
         }
-        if let Some(ver) = wait.since_graph_version
-            && dash.status.graph_version > ver
-        {
-            ready = true;
+        if !ready && let Some(since_ver) = wait.since_graph_version {
+            let version: u64 = self
+                .db
+                .prepare_cached("SELECT graph_version FROM projects WHERE project_id=?1")?
+                .query_row([project], |r| r.get(0))
+                .optional()?
+                .unwrap_or(0);
+            if version > since_ver {
+                ready = true;
+            }
         }
-        if wait_complete
-            && (dash.status.project_complete || !dash.status.pending_decisions.is_empty())
-        {
-            ready = true;
+        if !ready && wait_complete {
+            let has_failed: bool = self
+                .db
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE project_id=?1 AND status='FAILED')",
+                )?
+                .query_row([project], |r| r.get(0))?;
+            if has_failed || status::complete(&self.db, project)? {
+                ready = true;
+            }
         }
         if !ready && !wait.task_ids.is_empty() {
             let mut all_settled = true;
-            let mut stmt = self
-                .db
-                .prepare_cached("SELECT status FROM tasks WHERE project_id=?1 AND task_id=?2")?;
-            for id in &wait.task_ids {
-                let state: Option<Status> =
-                    stmt.query_row([project, id], |r| r.get(0)).optional()?;
-                match state {
-                    Some(Status::Failed) => {
-                        ready = true;
-                        break;
+            if let Some(schedule) = self.schedules.get(project) {
+                for id in &wait.task_ids {
+                    match schedule.node(id).map(|node| node.status) {
+                        Some(Status::Failed) => {
+                            ready = true;
+                            break;
+                        }
+                        Some(Status::Pending | Status::Running) => {
+                            all_settled = false;
+                        }
+                        _ => (),
                     }
-                    Some(Status::Pending | Status::Running) => {
-                        all_settled = false;
-                    }
-                    _ => (),
                 }
             }
             if all_settled {
@@ -88,7 +119,22 @@ impl Store {
             }
         }
         if ready {
+            let dash = self.dashboard_after_reclaim(
+                project,
+                now,
+                wait.since_cursor.as_deref(),
+                wait.current_only,
+            )?;
             return Ok(StatusWaitCheck::Ready(dash));
+        }
+        if materialize_if_pending {
+            let dash = self.dashboard_after_reclaim(
+                project,
+                now,
+                wait.since_cursor.as_deref(),
+                wait.current_only,
+            )?;
+            return Ok(StatusWaitCheck::TimedOut(dash));
         }
         let expires_at: Option<i64> = self
             .db
@@ -96,8 +142,10 @@ impl Store {
                 "SELECT min(expires_at) FROM attempts WHERE project_id=?1 AND ended_at IS NULL",
             )?
             .query_row([project], |r| r.get(0))?;
-        let expiry =
-            expires_at.and_then(|end| start.checked_add(Duration::from_millis(end.abs_diff(now))));
+        let expiry = expires_at.and_then(|end| {
+            let delta = u64::try_from(end.saturating_sub(now)).unwrap_or(0);
+            start.checked_add(Duration::from_millis(delta))
+        });
         let changes = self.subscribe_status(project);
         Ok(StatusWaitCheck::Pending { changes, expiry })
     }
@@ -111,6 +159,16 @@ impl Store {
         call.authorize(Role::Member)?;
         let project = call.project;
         let observed_at = self.reclaim_due(project)?;
+        self.dashboard_after_reclaim(project, observed_at, since, current_only)
+    }
+
+    fn dashboard_after_reclaim(
+        &mut self,
+        project: &str,
+        observed_at: i64,
+        since: Option<&str>,
+        current_only: bool,
+    ) -> Result<Dashboard> {
         let db = self.db.transaction()?;
         let (epoch, revision): (String, u64) = match db
             .query_row(
