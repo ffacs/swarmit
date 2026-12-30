@@ -338,3 +338,94 @@ async fn enforce_both_input_and_encoded_request_limits_before_transmission() {
         .await;
     }
 }
+
+#[tokio::test]
+async fn cancel_task_ends_running_lease_and_marks_task_failed_for_rebuild() {
+    let (master, _, writer, thread) = support::setup(|| Store::open(":memory:")).await;
+    let live = grpc::Running::start(master).await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = || client(dir.path(), &live.endpoint, "owner");
+
+    let (root, child) = writer
+        .call(|s| {
+            let root = common::add(s, "root", b"{\"step\":1}", &[]);
+            let child = common::add(s, "child", b"{\"step\":2}", &[&root]);
+            Ok((root, child))
+        })
+        .await
+        .unwrap();
+
+    // Cannot cancel a PENDING task
+    failure(owner().args(["task", "cancel", &root]), "NOT_RUNNING").await;
+
+    // Claim the task so it becomes RUNNING
+    let claimed = writer
+        .call(|s| Ok(common::claim(s, "worker", "c1")))
+        .await
+        .unwrap();
+    assert_eq!(claimed.binding.task_id, root);
+
+    // Non-admin cannot cancel
+    failure(
+        client(dir.path(), &live.endpoint, "member").args(["task", "cancel", &root]),
+        "PermissionDenied",
+    )
+    .await;
+
+    // Blank reason rejected
+    failure(
+        owner().args(["task", "cancel", &root, "--reason", "   "]),
+        "INVALID_FAILURE",
+    )
+    .await;
+
+    // Admin cancels with reason; replaying same request-id returns same receipt
+    let cancel_args = [
+        "task",
+        "cancel",
+        &root,
+        "--reason",
+        "superseded by user",
+        "--request-id",
+        "cancel-1",
+    ];
+    let cancelled = json(owner().args(cancel_args)).await;
+    assert_eq!(cancelled["task_id"], root);
+    assert_eq!(cancelled["status"], "FAILED");
+    assert_eq!(cancelled["node_version"], 3);
+    assert_eq!(json(owner().args(cancel_args)).await, cancelled);
+
+    // Original Slave lease is immediately revoked
+    let renew_err = writer
+        .call({
+            let binding = claimed.binding.clone();
+            move |s| s.renew_lease(common::slave("worker", "r1"), &binding)
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        renew_err,
+        swarmit::writer::WriterError::Store(swarmit::store::Error::Rejected(
+            swarmit::store::Rejection::LeaseLost
+        ))
+    ));
+
+    // Appears in failures with downstream child intact and exportable
+    let failures = json(owner().args(["task", "failures"])).await;
+    assert_eq!(failures["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(failures["tasks"][0]["task_id"], root);
+    assert_eq!(
+        failures["tasks"][0]["failure"]["reason"],
+        "superseded by user"
+    );
+    assert_eq!(
+        failures["tasks"][0]["successors"],
+        serde_json::json!([child])
+    );
+
+    let exported = json(owner().args(["task", "export", &root])).await;
+    assert_eq!(exported["tasks"].as_array().unwrap().len(), 2);
+
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}

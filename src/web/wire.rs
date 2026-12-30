@@ -101,6 +101,7 @@ impl From<AccessError> for Error {
                     | StaleDeletion { .. }
                     | StaleGraph
                     | NotPending
+                    | NotRunning
                     | StaleArtifact
                     | LeaseLost
                     | MissingPrerequisite(_)

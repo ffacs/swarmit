@@ -54,7 +54,7 @@ pub use maintenance::{
 pub use metrics::ProjectMetrics;
 pub use results::{PublishedArtifact, TaskResult};
 pub use status::{Decision, ProjectStatus, TaskDetails, TaskStatus};
-pub use tasks::{Access, Grant, NewTask, ProposedTask, TaskCreated, TaskDeleted};
+pub use tasks::{Access, Grant, NewTask, ProposedTask, TaskCancelled, TaskCreated, TaskDeleted};
 pub(crate) use tasks::{allows, valid_component, valid_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +151,8 @@ pub enum Rejection {
     StaleGraph,
     #[error("maintenance can only edit a pending task")]
     NotPending,
+    #[error("only a running task can be cancelled")]
+    NotRunning,
     #[error("dependency does not exist")]
     MissingEdge,
     #[error("artifact revision changed")]

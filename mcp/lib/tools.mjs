@@ -743,6 +743,31 @@ export const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "swarmit_task_cancel",
+    readOnly: false,
+    description:
+      "Cancel a currently RUNNING task (requires admin role): terminates its active lease so the Slave aborts execution, and marks the task FAILED without automatic retry while keeping downstream tasks intact for patch-rebuild or deletion.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["task_id"],
+      properties: {
+        task_id: { type: "string", description: "Running task ID to cancel." },
+        reason: {
+          type: "string",
+          description: "Optional non-blank reason recorded on the ended attempt.",
+        },
+        request_id: REQUEST_ID_PROP,
+      },
+    },
+  },
+  {
     name: "swarmit_task_download",
     readOnly: false,
     description:
@@ -972,6 +997,17 @@ export function buildCliInvocation(toolName, rawArgs, config) {
           throw new ValidationError("expected_node_version must be a positive safe integer");
         }
         argv.push("--expected-node-version", String(args.expected_node_version));
+      }
+      argv.push(...common, "--", taskId);
+      return { argv, stdin: undefined };
+    }
+
+    case "swarmit_task_cancel": {
+      const taskId = assertNonBlankString(args.task_id, "task_id");
+      const argv = ["task", "cancel"];
+      const reason = optionalNonBlankString(args.reason, "reason");
+      if (reason !== undefined) {
+        argv.push("--reason", reason);
       }
       argv.push(...common, "--", taskId);
       return { argv, stdin: undefined };

@@ -89,6 +89,61 @@ pub struct Delete {
     project: Project,
 }
 
+#[derive(Args)]
+pub struct Cancel {
+    /// Running task ID to cancel.
+    #[arg(value_name = "ID")]
+    task_id: String,
+    /// Optional non-blank reason recorded on the ended attempt.
+    #[arg(long)]
+    reason: Option<String>,
+    #[command(flatten)]
+    project: Project,
+}
+
+impl Cancel {
+    pub async fn run(self) -> Result<()> {
+        let s = self.project.open()?;
+        let body = rpc::CancelTaskRequest {
+            project_id: s.project.clone(),
+            request_id: s.request_id.clone(),
+            task_id: self.task_id,
+            reason: self.reason,
+        };
+        s.invoke(
+            &body,
+            |mut client, request| async move { client.cancel_task(request).await },
+            |out, reply, machine| {
+                ensure!(
+                    reply.task_id == body.task_id,
+                    "unexpected task in cancellation receipt"
+                );
+                let status = TaskState::try_from(reply.status)?;
+                ensure!(status == TaskState::Failed, "invalid cancellation receipt");
+                if machine {
+                    return json(
+                        out,
+                        json!({
+                            "task_id": reply.task_id,
+                            "status": status.as_str_name(),
+                            "node_version": reply.node_version,
+                        }),
+                    );
+                }
+                writeln!(
+                    out,
+                    "{}  version {}  {}",
+                    text(&reply.task_id),
+                    reply.node_version,
+                    status.as_str_name()
+                )?;
+                Ok(())
+            },
+        )
+        .await
+    }
+}
+
 impl Delete {
     pub async fn run(self) -> Result<()> {
         let s = self.project.open()?;

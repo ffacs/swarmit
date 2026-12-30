@@ -96,6 +96,7 @@ fn refused(reason: Rejection) -> Status {
         | StaleDeletion { .. }
         | StaleGraph
         | NotPending
+        | NotRunning
         | StaleArtifact
         | LeaseLost => (Code::FailedPrecondition, reason.to_string()),
     };

@@ -59,6 +59,13 @@ pub struct TaskDeleted {
     pub status: Status,
 }
 
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskCancelled {
+    pub task_id: String,
+    pub status: Status,
+    pub node_version: u64,
+}
+
 pub(super) fn bump_graph(db: &Connection, project: &str) -> Result<()> {
     db.execute(
         "INSERT INTO projects(project_id, graph_version) VALUES (?1,1)
@@ -287,6 +294,74 @@ impl Store {
                         status: Status::Deleted,
                     },
                     move |schedule: &mut Schedule| schedule.apply_delete(task),
+                ))
+            },
+        )
+    }
+
+    /// Terminate the active lease of a RUNNING task and mark it FAILED without
+    /// automatic retry so downstream tasks remain intact for export/rebuild.
+    pub fn cancel_task(
+        &mut self,
+        call: Call<'_>,
+        task: &str,
+        reason: Option<&str>,
+    ) -> Result<TaskCancelled> {
+        self.write(
+            call,
+            Role::Admin,
+            "CancelTask",
+            &(task, reason),
+            |db, _, now| {
+                let reason = match reason {
+                    Some(text) if text.trim().is_empty() => {
+                        return Err(Rejection::InvalidFailure.into());
+                    }
+                    Some(text) => text,
+                    None => "Cancelled by administrator",
+                };
+                let expired = leases::expire(db, call.project, now)?;
+                let status: Option<Status> = db
+                    .query_row(
+                        "SELECT status FROM tasks WHERE project_id=?1 AND task_id=?2",
+                        [call.project, task],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match status {
+                    None => return Err(Rejection::MissingTask.into()),
+                    Some(Status::Running) => (),
+                    Some(_) => return Err(Rejection::NotRunning.into()),
+                }
+                let updated = db.execute(
+                    "UPDATE attempts SET outcome='FAILURE', ended_at=?3, reason=?4, help_request=NULL
+                     WHERE project_id=?1 AND task_id=?2 AND ended_at IS NULL",
+                    params![call.project, task, now, reason],
+                )?;
+                if updated != 1 {
+                    return Err(Rejection::NotRunning.into());
+                }
+                let node_version: u64 = db.query_row(
+                    "UPDATE tasks SET status='FAILED', node_version=node_version+1
+                     WHERE project_id=?1 AND task_id=?2 AND status='RUNNING'
+                     RETURNING node_version",
+                    [call.project, task],
+                    |r| r.get(0),
+                )?;
+                let cancelled_id = task.to_owned();
+                let project = call.project.to_owned();
+                Ok((
+                    TaskCancelled {
+                        task_id: cancelled_id.clone(),
+                        status: Status::Failed,
+                        node_version,
+                    },
+                    move |schedule: &mut Schedule| {
+                        for update in expired {
+                            update.publish(&project, schedule);
+                        }
+                        schedule.apply_release(cancelled_id, Status::Failed);
+                    },
                 ))
             },
         )

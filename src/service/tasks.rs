@@ -119,6 +119,23 @@ impl Master {
         Ok(Response::new(reply))
     }
 
+    pub async fn cancel_task(
+        &self,
+        request: Request<rpc::CancelTaskRequest>,
+    ) -> Result<Response<rpc::CancelTaskResponse>, Status> {
+        let (auth, body) =
+            self.request(request, Role::Admin, |r| (&r.project_id, &r.request_id))?;
+        let cancelled = auth
+            .execute(move |s, c| s.cancel_task(c, &body.task_id, body.reason.as_deref()))
+            .await?;
+        auth.check()?;
+        Ok(Response::new(rpc::CancelTaskResponse {
+            task_id: cancelled.task_id,
+            status: rpc::TaskState::from(cancelled.status).into(),
+            node_version: cancelled.node_version,
+        }))
+    }
+
     pub async fn list_failed_tasks(
         &self,
         request: Request<rpc::ListFailedTasksRequest>,

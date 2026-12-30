@@ -26,6 +26,8 @@ pub enum Command {
     PatchRebuild(batch::PatchRebuild),
     /// Delete a pending or failed task with no remaining successors.
     Delete(edit::Delete),
+    /// Cancel a running task (revokes its active lease and marks it FAILED without retry).
+    Cancel(edit::Cancel),
     /// Inspect a task's payload, grants and direct prerequisites as a project administrator.
     Show {
         /// Task ID from the dashboard, status or task failures.
@@ -72,6 +74,7 @@ impl Command {
             Self::Rebuild(args) => args.rebuild().await,
             Self::PatchRebuild(args) => args.run().await,
             Self::Delete(args) => args.run().await,
+            Self::Cancel(args) => args.run().await,
             Self::Result(task) => task.run(None).await,
             Self::Download { task, output } => task.run(Some(output)).await,
             Self::Show { task_id, project } => {

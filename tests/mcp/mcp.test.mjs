@@ -227,7 +227,7 @@ test("listTools and buildCliInvocation enforce read-only mode and strict inputs"
   const all = listTools({ readOnly: false });
   const ro = listTools({ readOnly: true });
   assert.equal(all.length, TOOL_DEFINITIONS.length);
-  assert.equal(all.length, 16);
+  assert.equal(all.length, 17);
   assert.equal(ro.length, 10);
   assert.deepEqual(
     ro.map((t) => t.name),
@@ -315,7 +315,7 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
 
     // 2. List tools
     const listed = await client.request(4, "tools/list");
-    assert.equal(listed.result.tools.length, 16);
+    assert.equal(listed.result.tools.length, 17);
 
     // 3. Status & metrics
     const statusRes = await client.request(5, "tools/call", {
@@ -520,6 +520,15 @@ test("MCP stdio server handles lifecycle, all 11 tools, exact big integers, refu
     assert.equal(delRefusedParsed.error.retryable, false);
     assert.equal(delRefusedParsed.error.replay_same_request_id, false);
     assert.deepEqual(delRefusedParsed.error.refusal.related_task_ids, ["child-1"]);
+
+    const cancelOut = JSON.parse(
+      (await client.request("15b", "tools/call", {
+        name: "swarmit_task_cancel",
+        arguments: { task_id: "run-1", reason: "no longer needed" },
+      })).result.content[0].text,
+    );
+    assert.deepEqual(cancelOut.argv.slice(0, 4), ["task", "cancel", "--reason", "no longer needed"]);
+    assert.deepEqual(cancelOut.argv.slice(-2), ["--", "run-1"]);
 
     // 10. task_download confined inside --download-root
     const dlOk = JSON.parse(

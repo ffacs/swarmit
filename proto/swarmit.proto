@@ -29,6 +29,8 @@ service MasterService {
   // Replace exactly one reviewed failed subtree, retaining its history.
   rpc RebuildTasks(RebuildTasksRequest) returns (RebuildTasksResponse);
   rpc DeleteTask(DeleteTaskRequest) returns (DeleteTaskResponse);
+  // Administrator-only cancellation of a RUNNING task (ends its lease and marks it FAILED).
+  rpc CancelTask(CancelTaskRequest) returns (CancelTaskResponse);
   rpc ListFailedTasks(ListFailedTasksRequest) returns (ListFailedTasksResponse);
   // Advertise the per-message receive limit as a decimal byte count in
   // swarmit-response-bytes (defaults to 4 MiB). Each enrolled Slave must
@@ -369,6 +371,20 @@ message DeleteTaskResponse {
   // Keep the entire list of successors
   // in the response body so that it can exceed HTTP/2 header limits.
   Rejection refusal = 3;
+}
+
+message CancelTaskRequest {
+  string project_id = 1;
+  string request_id = 2;
+  string task_id = 3;
+  // Optional non-blank explanation recorded on the terminated attempt.
+  optional string reason = 4;
+}
+
+message CancelTaskResponse {
+  string task_id = 1;
+  TaskState status = 2;
+  uint64 node_version = 3;
 }
 
 message ListFailedTasksRequest {

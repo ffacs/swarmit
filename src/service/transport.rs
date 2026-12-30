@@ -277,6 +277,13 @@ impl MasterService for Master {
         Master::delete_task(self, request).await
     }
 
+    async fn cancel_task(
+        &self,
+        request: Request<rpc::CancelTaskRequest>,
+    ) -> Result<Response<rpc::CancelTaskResponse>, Status> {
+        Master::cancel_task(self, request).await
+    }
+
     async fn list_failed_tasks(
         &self,
         request: Request<rpc::ListFailedTasksRequest>,

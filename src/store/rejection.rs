@@ -36,6 +36,7 @@ impl Rejection {
             Self::StaleNode | Self::StaleDeletion { .. } => "STALE_NODE",
             Self::StaleGraph => "STALE_GRAPH",
             Self::NotPending => "NOT_PENDING",
+            Self::NotRunning => "NOT_RUNNING",
             Self::MissingEdge => "MISSING_EDGE",
             Self::StaleArtifact => "STALE_ARTIFACT",
             Self::HasDependents(..) => "HAS_DEPENDENTS",
