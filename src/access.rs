@@ -87,7 +87,10 @@ struct Config {
 #[serde(deny_unknown_fields)]
 struct Account {
     id: String,
-    key_sha256: String,
+    #[serde(default)]
+    key_sha256: Option<String>,
+    #[serde(default)]
+    public_key: Option<String>,
     grants: Vec<Object<Membership>>,
 }
 #[derive(Deserialize)]
@@ -192,15 +195,26 @@ impl Authority {
         let mut users = Users::new();
         let mut identities = HashSet::new();
         for Object(account) in config.principals {
-            if account.id.trim().is_empty()
-                || !identities.insert(account.id.clone())
-                || !matches!(
-                    account.key_sha256.parse(),
-                    Ok(russh::keys::ssh_key::Fingerprint::Sha256(_))
-                )
-            {
+            if account.id.trim().is_empty() || !identities.insert(account.id.clone()) {
                 return Err(ConfigError::Invalid);
             }
+            let key = match (account.key_sha256, account.public_key) {
+                (Some(fp), None) => {
+                    if !matches!(fp.parse(), Ok(russh::keys::ssh_key::Fingerprint::Sha256(_))) {
+                        return Err(ConfigError::Invalid);
+                    }
+                    Credential(fp.into())
+                }
+                (None, Some(line)) => {
+                    let parsed =
+                        PublicKey::from_openssh(line.trim()).map_err(|_| ConfigError::Invalid)?;
+                    if parsed.algorithm() != Algorithm::Ed25519 {
+                        return Err(ConfigError::Invalid);
+                    }
+                    Credential::from_key(&parsed)
+                }
+                _ => return Err(ConfigError::Invalid),
+            };
             let mut roles = HashMap::new();
             for Object(membership) in account.grants {
                 if !self.projects.contains(&membership.project_id) {
@@ -216,7 +230,6 @@ impl Authority {
                     return Err(ConfigError::Invalid);
                 }
             }
-            let key = Credential(account.key_sha256.into());
             if users
                 .insert(
                     key,

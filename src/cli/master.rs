@@ -62,7 +62,7 @@ impl MasterFile {
         #[cfg(unix)]
         jobs.spawn(reload::run(
             hangup,
-            config.authorized_keys.clone(),
+            config.access_source(),
             authority.clone(),
             stop.clone(),
         ));

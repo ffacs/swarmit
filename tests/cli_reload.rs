@@ -140,3 +140,73 @@ async fn invalid_reload_is_atomic_redacted_and_recoverable() {
     .await;
     live.shutdown().await;
 }
+
+#[tokio::test]
+async fn access_policy_enforces_roles_and_reloads_on_sighup() {
+    let home = Home::new();
+    let policy_path = home.config().join("access.json");
+    let initial = serde_json::json!({
+        "principals": [
+            {
+                "id": "owner",
+                "public_key": support::key("owner").public_key().to_openssh().unwrap(),
+                "grants": [{"project_id": "survey", "role": "admin"}]
+            },
+            {
+                "id": "reader",
+                "key_sha256": support::credential("member").sha256(),
+                "grants": [{"project_id": "survey", "role": "member"}]
+            }
+        ]
+    });
+    fs::write(&policy_path, initial.to_string()).unwrap();
+
+    let mut cfg = config(&home);
+    cfg.as_object_mut().unwrap().remove("authorized_keys");
+    cfg["access_policy"] = serde_json::json!("access.json");
+
+    let mut live = Running::start(&home, &cfg).await;
+
+    // Owner (admin) can add tasks; reader (member) can read status but cannot add tasks.
+    cli::json(
+        live.cli(&home, "owner")
+            .args(["task", "add", "--payload", "true"]),
+    )
+    .await;
+    cli::json(live.cli(&home, "member").arg("status")).await;
+    cli::failure(
+        live.cli(&home, "member")
+            .args(["task", "add", "--payload", "true"]),
+        "PermissionDenied",
+    )
+    .await;
+
+    // Hot-reload policy to demote owner to member and revoke reader.
+    let updated = serde_json::json!({
+        "principals": [
+            {
+                "id": "owner",
+                "key_sha256": support::credential("owner").sha256(),
+                "grants": [{"project_id": "survey", "role": "member"}]
+            }
+        ]
+    });
+    let next = home.config().join("access.next");
+    fs::write(&next, updated.to_string()).unwrap();
+    fs::rename(next, &policy_path).unwrap();
+    live.signal(libc::SIGHUP);
+    live.event("access policy reloaded").await;
+
+    cli::json(live.cli(&home, "owner").arg("status")).await;
+    cli::failure(
+        live.cli(&home, "owner").args(["task", "failures"]),
+        "PermissionDenied",
+    )
+    .await;
+    cli::failure(
+        live.cli(&home, "member").arg("status"),
+        "SSH authentication rejected",
+    )
+    .await;
+    live.shutdown().await;
+}

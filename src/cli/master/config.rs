@@ -41,11 +41,20 @@ pub struct Check {
     pub json: bool,
 }
 
+#[derive(Clone)]
+pub(super) enum AccessSource {
+    Keys(PathBuf),
+    Policy(PathBuf),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     pub state_dir: PathBuf,
-    pub authorized_keys: PathBuf,
+    #[serde(default)]
+    pub authorized_keys: Option<PathBuf>,
+    #[serde(default)]
+    pub access_policy: Option<PathBuf>,
     pub shared: Option<PathBuf>,
     #[serde(default = "default_ssh")]
     pub ssh: SocketAddr,
@@ -102,8 +111,20 @@ impl MasterFile {
         config.state_dir =
             daemon::resolve(&base, &config.state_dir).context("invalid state_dir")?;
         validate_state_dir(&config.state_dir).context("invalid state_dir")?;
-        config.authorized_keys =
-            daemon::resolve(&base, &config.authorized_keys).context("invalid authorized_keys")?;
+        ensure!(
+            config.authorized_keys.is_some() ^ config.access_policy.is_some(),
+            "configure exactly one of authorized_keys or access_policy"
+        );
+        config.authorized_keys = config
+            .authorized_keys
+            .map(|path| daemon::resolve(&base, &path))
+            .transpose()
+            .context("invalid authorized_keys")?;
+        config.access_policy = config
+            .access_policy
+            .map(|path| daemon::resolve(&base, &path))
+            .transpose()
+            .context("invalid access_policy")?;
         config.shared = config
             .shared
             .map(|path| daemon::resolve(&base, &path))
@@ -132,9 +153,13 @@ impl MasterFile {
                 "project {id} needs a shared directory for its artifacts"
             );
         }
-        let authority = Authority::from_keys(ids, &read_access(&config.authorized_keys)?).context(
-            "invalid authorized_keys (expected one unique ssh-ed25519 public key per line)",
-        )?;
+        let authority = match config.access_source() {
+            AccessSource::Keys(path) => Authority::from_keys(ids, &read_access(&path)?).context(
+                "invalid authorized_keys (expected one unique ssh-ed25519 public key per line)",
+            )?,
+            AccessSource::Policy(path) => Authority::new(ids, &read_access_policy(&path)?)
+                .context("invalid access_policy (expected principals with unique IDs, key_sha256/public_key, and project grants)")?,
+        };
         Ok((config, authority))
     }
 
@@ -242,6 +267,14 @@ impl Config {
         }
     }
 
+    pub fn access_source(&self) -> AccessSource {
+        match (&self.authorized_keys, &self.access_policy) {
+            (Some(path), None) => AccessSource::Keys(path.clone()),
+            (None, Some(path)) => AccessSource::Policy(path.clone()),
+            _ => unreachable!("validated during MasterFile::load"),
+        }
+    }
+
     pub fn seeds(&self) -> BTreeMap<String, Vec<Artifact>> {
         self.projects
             .iter()
@@ -257,6 +290,10 @@ impl Config {
 
 pub(super) fn read_access(path: &Path) -> Result<Vec<u8>> {
     read_operator_file(path, "authorized_keys")
+}
+
+pub(super) fn read_access_policy(path: &Path) -> Result<Vec<u8>> {
+    read_operator_file(path, "access_policy")
 }
 
 fn read_operator_file(path: &Path, field: &str) -> Result<Vec<u8>> {

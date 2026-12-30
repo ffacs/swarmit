@@ -240,3 +240,66 @@ async fn check_json_emits_structured_success_and_error_objects() {
             .contains("authorized_keys")
     );
 }
+
+#[tokio::test]
+async fn access_policy_supports_per_project_roles_with_public_key_or_fingerprint() {
+    let home = Home::new();
+    let policy_path = home.config().join("access.json");
+    let owner_pub = support::key("owner").public_key().to_openssh().unwrap();
+    let policy = json!({
+        "principals": [
+            {
+                "id": "owner",
+                "public_key": owner_pub,
+                "grants": [{"project_id": "survey", "role": "admin"}]
+            },
+            {
+                "id": "reader",
+                "key_sha256": support::credential("member").sha256(),
+                "grants": [{"project_id": "survey", "role": "member"}]
+            },
+            {
+                "id": "runner",
+                "key_sha256": support::credential("worker").sha256(),
+                "grants": [{"project_id": "survey", "role": "slave"}]
+            }
+        ]
+    });
+    fs::write(&policy_path, policy.to_string()).unwrap();
+
+    // Configuring both authorized_keys and access_policy is rejected.
+    let mut both = home.settings();
+    both["access_policy"] = json!("access.json");
+    failure(
+        &mut home.command("check", &both),
+        "exactly one of authorized_keys or access_policy",
+    )
+    .await;
+
+    // Configuring neither is rejected.
+    let mut neither = home.settings();
+    neither.as_object_mut().unwrap().remove("authorized_keys");
+    failure(
+        &mut home.command("check", &neither),
+        "exactly one of authorized_keys or access_policy",
+    )
+    .await;
+
+    // Valid access_policy passes check.
+    let mut cfg = neither;
+    cfg["access_policy"] = json!("access.json");
+    let ok = json(&mut home.command("check", &cfg)).await;
+    assert_eq!(ok["valid"], true);
+
+    // Specifying both key_sha256 and public_key on one principal is rejected.
+    let invalid = json!({
+        "principals": [{
+            "id": "bad",
+            "public_key": owner_pub,
+            "key_sha256": support::credential("owner").sha256(),
+            "grants": [{"project_id": "survey", "role": "admin"}]
+        }]
+    });
+    fs::write(&policy_path, invalid.to_string()).unwrap();
+    failure(&mut home.command("check", &cfg), "invalid access_policy").await;
+}
