@@ -122,7 +122,15 @@
             <button id="locate" disabled>定位</button>
           </form>
           <div class="row labels" id="labels" aria-hidden="true"><span>任务名称 / ID</span><span>状态</span><span>前置任务</span></div>
-          <div id="direction" class="note" hidden>前置任务 → 后续任务 · 选择节点查看详情</div>
+          <div id="direction" class="note" hidden>
+            <span>前置任务 → 后续任务</span>
+            <div class="graph-tools" role="group" aria-label="依赖图视图">
+              <button id="neighbors" aria-pressed="false">仅看相邻任务</button>
+              <button id="zoom-out" aria-label="缩小">−</button>
+              <button id="zoom-reset" title="恢复原始大小并居中" aria-label="恢复原始大小并居中">100%</button>
+              <button id="zoom-in" aria-label="放大">+</button>
+            </div>
+          </div>
           <div id="rows"></div>
           <nav id="pages" aria-label="历史记录分页" hidden>
             <button id="previous">上一页</button>

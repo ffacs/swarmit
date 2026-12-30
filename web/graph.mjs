@@ -76,12 +76,24 @@ export function nodeCaption({ name, task_id: id }) {
   return caption;
 }
 
+export function neighborhood(view, task) {
+  const ids = new Set([...task.depends_on, task.task_id, ...(view.successors.get(task.task_id) ?? [])]);
+  return Array.from(ids, id => view.byId.get(id)).filter(Boolean);
+}
+
 export function drawGraph(tasks, label, select) {
   const graph = layout(tasks);
   const canvas = svg("svg", {
     class: "dag", width: graph.width, height: graph.height,
+    viewBox: `0 0 ${graph.width} ${graph.height}`,
     role: "group", "aria-label": "任务依赖图，箭头从前置任务指向后续任务",
   });
+  function zoom(percent) {
+    const scale = Math.max(25, Math.min(200, percent));
+    canvas.setAttribute("width", graph.width * scale / 100);
+    canvas.setAttribute("height", graph.height * scale / 100);
+    return scale;
+  }
   const defs = svg("defs", {});
   for (const id of ["edge", "active-edge"]) {
     const marker = svg("marker", { id, markerWidth: 6, markerHeight: 6, refX: 5, refY: 3, orient: "auto" });
@@ -145,5 +157,5 @@ export function drawGraph(tasks, label, select) {
     canvas.append(node);
   }
   update(tasks);
-  return { canvas, buttons, update, highlight };
+  return { canvas, buttons, update, highlight, zoom };
 }

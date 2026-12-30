@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { drawGraph, layout, nodeCaption } from "../../web/graph.mjs";
+import { drawGraph, layout, neighborhood, nodeCaption } from "../../web/graph.mjs";
 import { matchingTasks } from "../../web/project.mjs";
 
 const task = (task_id, ...depends_on) => ({ task_id, depends_on });
@@ -70,6 +70,14 @@ test("incremental updates preserve SVG nodes, selection and current click target
   const graph = drawGraph(nodes, t => t.status, t => { selected = t; });
   const first = graph.buttons.get("a"), second = graph.buttons.get("b");
   const paths = graph.canvas.children.filter(c => c.tag === "path");
+  const { width, height, viewBox } = graph.canvas.attrs;
+  assert.equal(graph.zoom(250), 200);
+  assert.equal(graph.canvas.attrs.width, width * 2);
+  assert.equal(graph.zoom(0), 25);
+  assert.equal(graph.canvas.attrs.height, height / 4);
+  assert.equal(graph.canvas.attrs.viewBox, viewBox);
+  graph.zoom(100);
+  assert.equal(graph.canvas.attrs.width, width);
   graph.highlight("a");
   assert.deepEqual(paths.map(p => p.classes.has("active")), [true, false]);
   first.setAttribute("aria-pressed", "true");
@@ -85,4 +93,17 @@ test("incremental updates preserve SVG nodes, selection and current click target
   assert.equal(selected, done);
   graph.highlight("c");
   assert.deepEqual(paths.map(p => p.classes.has("active")), [false, true]);
+});
+
+test("a neighborhood shows only direct parents and children and can move through a join", () => {
+  const nodes = [task("start"), task("a", "start"), task("b", "start"), task("join", "a", "b"), task("end", "join")];
+  const view = {
+    byId: new Map(nodes.map(t => [t.task_id, t])),
+    successors: new Map([["start", ["a", "b"]], ["a", ["join"]], ["b", ["join"]], ["join", ["end"]]]),
+  };
+  const left = neighborhood(view, nodes[1]);
+  assert.deepEqual(left.map(t => t.task_id), ["start", "a", "join"]);
+  assert.equal(layout(left).edges.length, 2);
+  assert.deepEqual(neighborhood(view, nodes[3]).map(t => t.task_id), ["a", "b", "join", "end"]);
+  assert.deepEqual(neighborhood(view, nodes[4]).map(t => t.task_id), ["join", "end"]);
 });

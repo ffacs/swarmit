@@ -233,6 +233,12 @@ select { margin-left: auto; font-size: 13px; }
 #locate { border-left: 1px solid var(--line); padding-left: 14px; color: var(--teal); font-weight: 600; }
 #locate:disabled { cursor: default; color: var(--muted); }
 #direction { padding: 10px 22px; background: #f7f9fb; border-bottom: 1px solid var(--line); }
+#direction:not([hidden]), .graph-tools { display: flex; align-items: center; gap: 6px; }
+#direction:not([hidden]) { flex-wrap: wrap; justify-content: space-between; }
+.graph-tools button { border-radius: 5px; min-width: 30px; padding: 4px 7px; border: 1px solid var(--line); background: white; }
+.graph-tools button[aria-pressed="true"] { background: var(--light); border-color: var(--teal); color: var(--teal); }
+.graph-tools button:disabled { cursor: default; }
+#zoom-reset { min-width: 56px; font-variant-numeric: tabular-nums; }
 #labels[hidden] { display: none; }
 #pages:not([hidden]) {
   display: flex;

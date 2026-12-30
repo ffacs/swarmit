@@ -1,5 +1,5 @@
 import { ProjectApi } from "./api.mjs";
-import { drawGraph } from "./graph.mjs";
+import { drawGraph, neighborhood } from "./graph.mjs";
 import { blockedTasks, elapsed, issueText, readAttempts, readDashboard, readHistoryPage, searchPosition, state } from "./project.mjs";
 
 const byId = id => document.getElementById(id);
@@ -17,7 +17,7 @@ const errors = {
 };
 const message = error => errors[error.code] || "无法同步项目，请检查与 Master 的连接。";
 let api, view, selected, timer;
-let mode = "current";
+let mode = "current", zoom = 100, nearby = false;
 let historyPage, historyTimer, historyRequest, diagram;
 const taskRows = new Map();
 
@@ -44,6 +44,8 @@ function disconnect(error) {
   api = view = selected = diagram = undefined;
   taskRows.clear();
   mode = "current";
+  zoom = 100;
+  nearby = false;
   byId("workspace").replaceChildren();
   byId("login").hidden = false;
   byId("login-error").textContent = error ? message(error) : "";
@@ -77,6 +79,13 @@ function openDashboard() {
       showTasks(tab, selected);
     };
   }
+  byId("neighbors").onclick = () => {
+    nearby = !nearby;
+    showTasks("graph", selected);
+  };
+  byId("zoom-in").onclick = () => scaleGraph(zoom + 25);
+  byId("zoom-out").onclick = () => scaleGraph(zoom - 25);
+  byId("zoom-reset").onclick = () => scaleGraph(100);
   byId("filter").onchange = () => showTasks("current", selected);
   byId("previous").onclick = () => loadPage(historyPage.page - 1);
   byId("next").onclick = () => loadPage(historyPage.page + 1);
@@ -210,6 +219,31 @@ function search() {
   byId("locate").textContent = total > 1 && index >= 0 ? "下一项" : "定位";
 }
 
+function centerNode(node) {
+  if (!node) return;
+  const rows = byId("rows");
+  const box = rows.getBoundingClientRect(), rect = node.getBoundingClientRect();
+  rows.scrollLeft += rect.left - box.left + (rect.width - box.width) / 2;
+  rows.scrollTop += rect.top - box.top + (rect.height - box.height) / 2;
+}
+
+function scaleGraph(percent) {
+  if (!diagram) return;
+  zoom = diagram.zoom(percent);
+  byId("zoom-reset").textContent = zoom + "%";
+  byId("zoom-in").disabled = zoom === 200;
+  byId("zoom-out").disabled = zoom === 25;
+  centerNode(diagram.buttons.get(selected));
+}
+
+function chooseNode(task, row) {
+  if (nearby && task.task_id !== selected) {
+    showTasks("graph", task.task_id);
+    if (byId("back").offsetWidth) byId("info").focus();
+    else diagram.buttons.get(selected).focus({ preventScroll: true });
+  } else selectTask(task, row, true);
+}
+
 function dependencyCount(task) {
   const pending = task.unfinished.length;
   return pending ? `等待 ${pending} 项` : `${task.depends_on.length} 项`;
@@ -251,7 +285,7 @@ function showTasks(tab, target, pageNumber = 0) {
   const filter = byId("filter");
   filter.hidden = tab !== "current";
   byId("labels").hidden = graph;
-  byId("direction").hidden = !graph;
+  byId("direction").hidden = !graph || !view.current.length;
   const rows = byId("rows");
   rows.classList.toggle("diagram", graph);
   const page = pageFor(queryText());
@@ -269,9 +303,11 @@ function showTasks(tab, target, pageNumber = 0) {
   }
   const tasks = past ? page.tasks : view.current;
   if (graph && tasks.length) {
-    diagram = drawGraph(tasks, taskLabel, selectTask);
+    const task = view.byId.get(target) || tasks.find(t => t.status === "FAILED") || tasks[0];
+    byId("neighbors").setAttribute("aria-pressed", String(nearby));
+    diagram = drawGraph(nearby ? neighborhood(view, task) : tasks, taskLabel, chooseNode);
     rows.replaceChildren(diagram.canvas);
-    const task = tasks.find(t => t.task_id === target) || tasks.find(t => t.status === "FAILED") || tasks[0];
+    scaleGraph(zoom);
     selectTask(task, diagram.buttons.get(task.task_id));
     return;
   }
@@ -349,13 +385,8 @@ function selectTask(task, row, clicked = false) {
   byId("rows").querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
   row.setAttribute("aria-pressed", "true");
   if (mode === "graph") {
-    const rows = byId("rows");
     diagram.highlight(selected);
-    if (!clicked) {
-      const box = rows.getBoundingClientRect(), node = row.getBoundingClientRect();
-      rows.scrollLeft += node.left - box.left + (node.width - box.width) / 2;
-      rows.scrollTop += node.top - box.top + (node.height - box.height) / 2;
-    }
+    if (!clicked) centerNode(row);
   }
   if (clicked && byId("back").offsetWidth) byId("info").focus();
 }
