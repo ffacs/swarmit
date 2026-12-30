@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ProjectApi } from "../../web/api.mjs";
-import { issueText, readProject, state } from "../../web/project.mjs";
+import { blockedTasks, issueText, readProject, state } from "../../web/project.mjs";
 
 const failed = {
   task_id: "pick", status: "FAILED", node_version: "9007199254740993", depends_on: ["prepare"],
@@ -64,6 +64,45 @@ test("copying a failure uses live successors without repeating the failure list 
   const demoted = await readProject(api, next);
   assert.equal(demoted.failures.size, 0);
   assert.deepEqual(methods, ["GetProjectStatus", "ListFailedTasks", "GetProjectStatus", "GetProjectStatus"]);
+});
+
+test("a failure lists each affected task once with all its direct prerequisites", async () => {
+  const count = { task_id: "count", status: "DONE", depends_on: ["prepare"] };
+  const other = { task_id: "other", status: "PENDING", depends_on: [], unfinished: [] };
+  const write = { ...waiting, depends_on: ["pick", "count"] };
+  const review = {
+    ...waiting, task_id: "review", depends_on: ["pick", "write"], unfinished: ["pick", "write"],
+  };
+  const merge = {
+    ...waiting, task_id: "merge", depends_on: ["write", "review", "count"], unfinished: ["write", "review"],
+  };
+  const publish = { ...waiting, task_id: "publish", depends_on: ["merge"], unfinished: ["merge"] };
+  const history = [
+    { task_id: "old", status: "DELETED", depends_on: ["write"] },
+    { task_id: "parent", status: "REPLACED", depends_on: ["pick"] },
+  ];
+  const tasks = [failed, count, write, review, merge, publish, other, ...history];
+  const { api } = session(status(tasks), details(record));
+  const view = await readProject(api);
+  assert.deepEqual(blockedTasks(view, failed), { direct: [write, review], indirect: [merge, publish] });
+  assert.deepEqual(issueText(view, failed).split("\n").filter(line => line.includes("阻塞：")), [
+    "直接阻塞：write（前置任务：pick、count）",
+    "直接阻塞：review（前置任务：pick、write）",
+    "间接阻塞：merge（前置任务：write、review、count）",
+    "间接阻塞：publish（前置任务：merge）",
+  ]);
+});
+
+test("a refreshed failure drops all former descendants when it becomes a leaf", async () => {
+  const publish = { ...waiting, task_id: "publish", depends_on: ["write"], unfinished: ["write"] };
+  const { api } = session(status([failed, waiting, publish]), details(record), status([failed], "admin", "2"));
+  const first = await readProject(api);
+  assert.deepEqual(blockedTasks(first, failed), { direct: [waiting], indirect: [publish] });
+  const next = await readProject(api, first);
+  assert.deepEqual(blockedTasks(next, failed), { direct: [], indirect: [] });
+  const text = issueText(next, failed);
+  assert.match(text, /^直接阻塞：无$/m);
+  assert.doesNotMatch(text, /write|publish|间接阻塞/);
 });
 
 test("a newer failed version never displays the previous reason even if the two reads race", async () => {

@@ -58,7 +58,9 @@ Suppose the survey export leaves out which responses are cleared for quotation. 
 
 For temporary errors, the Master retries automatically. If those attempts run out, the task appears on the same list.
 
-Select the failed task to see which tasks it blocks. Project administrators can also see the failure reason and the Worker's question. Choose **复制问题信息** to copy these details, the task ID, its version and the relevant dependencies. Paste them into your conversation with your own agent. For example, you might tell it that only `r42` and `r57` from export `r1` are approved for quotation.
+Select the failed task to see every task it blocks. Each task appears once with all its prerequisites. In the survey, `pick` directly blocks `writer`. The dashboard lists both `pick` and `count` as prerequisites of `writer`, even if `count` has finished. Any tasks waiting on `writer` would appear in the indirectly blocked group.
+
+Project administrators can also see the failure reason and the Worker's question. Choose **复制问题信息** to copy these details, the failed task's ID, version and prerequisites, and the full list of blocked tasks with their dependencies. Paste them into your conversation with your own agent. For example, you might tell it that only `r42` and `r57` from export `r1` are approved for quotation.
 
 If you agree to [revise the task](DESIGN.md#42-human-intervention), your agent can use an administrator token to replace it. Only `PENDING` or `FAILED` tasks with no active successors can be deleted. Suppose you reviewed version 3 of `pick`.
 

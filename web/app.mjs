@@ -1,5 +1,5 @@
 import { ProjectApi } from "./api.mjs";
-import { issueText, readProject, state } from "./project.mjs";
+import { blockedTasks, issueText, readProject, state } from "./project.mjs";
 
 const byId = id => document.getElementById(id);
 const labels = {
@@ -152,17 +152,30 @@ function follow(id) {
   byId("rows").querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest" });
 }
 
+function taskLink(id, name) {
+  const link = element("button", "", "link");
+  if (name) link.append(element("span", name));
+  link.append(element("code", id));
+  link.onclick = () => follow(id);
+  return link;
+}
+
 function links(title, ids, names = []) {
   const group = element("section", "", "links");
   group.append(element("h3", title));
   if (!ids.length) group.append(element("span", "无", "note"));
-  ids.forEach((id, index) => {
-    const link = element("button", "", "link");
-    if (names[index]) link.append(element("span", names[index]));
-    link.append(element("code", id));
-    link.onclick = () => follow(id);
+  ids.forEach((id, index) => group.append(taskLink(id, names[index])));
+  return group;
+}
+
+function blockedLinks(title, tasks) {
+  const group = element("section", "", "links");
+  group.append(element("h3", `${title}（${tasks.length}）`));
+  for (const task of tasks) {
+    const link = taskLink(task.task_id);
+    link.append(element("span", `前置任务：${task.depends_on.join("、")}`, "note"));
     group.append(link);
-  });
+  }
   return group;
 }
 
@@ -185,9 +198,12 @@ function selectTask(task, row, clicked = false) {
   }
   if (task.unfinished.length) detail.append(links("正在等待", task.unfinished));
   detail.append(links("全部前置任务", task.depends_on));
-  if (!history) {
-    const title = task.status === "FAILED" ? "直接阻塞的任务" : "直接后续任务";
-    detail.append(links(title, view.successors.get(task.task_id) || []));
+  if (task.status === "FAILED") {
+    const { direct, indirect } = blockedTasks(view, task);
+    detail.append(blockedLinks("直接阻塞的任务", direct));
+    if (indirect.length) detail.append(blockedLinks("间接阻塞的任务", indirect));
+  } else if (!history) {
+    detail.append(links("直接后续任务", view.successors.get(task.task_id) || []));
   }
   if (clicked && byId("back").offsetWidth) byId("info").focus();
 }

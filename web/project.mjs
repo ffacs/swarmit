@@ -68,14 +68,33 @@ export async function readProject(api, previous) {
   return view;
 }
 
+export function blockedTasks(view, task) {
+  const blocked = new Set(view.successors.get(task.task_id));
+  // Set iteration visits newly added successors once, even when branches merge.
+  for (const id of blocked) {
+    for (const next of view.successors.get(id) || []) blocked.add(next);
+  }
+  const direct = [], indirect = [];
+  for (const child of view.current) {
+    if (!blocked.has(child.task_id)) continue;
+    if (child.depends_on.includes(task.task_id)) direct.push(child);
+    else indirect.push(child);
+  }
+  return { direct, indirect };
+}
+
 export function issueText(view, task) {
   const { failure } = view.failures.get(task.task_id);
+  const { direct, indirect } = blockedTasks(view, task);
+  const describe = child => `${child.task_id}（前置任务：${child.depends_on.join("、")}）`;
   return [
     `Swarmit 项目：${view.status.project_id}`,
     `失败任务：${task.task_id}（版本 ${task.node_version}）`,
     `前置任务：${task.depends_on.join("、") || "无"}`,
-    `直接阻塞：${view.successors.get(task.task_id)?.join("、") || "无"}`,
     `失败原因：${failure.reason}`,
     failure.help_request && `Worker 提问：${failure.help_request}`,
+    !direct.length && "直接阻塞：无",
+    ...direct.map(child => `直接阻塞：${describe(child)}`),
+    ...indirect.map(child => `间接阻塞：${describe(child)}`),
   ].filter(Boolean).join("\n");
 }
