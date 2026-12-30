@@ -1,5 +1,9 @@
 PRAGMA foreign_keys = ON;
 PRAGMA locking_mode = EXCLUSIVE;
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -65536;
 BEGIN EXCLUSIVE;
 
 CREATE TABLE IF NOT EXISTS master_clock (
@@ -38,6 +42,8 @@ CREATE INDEX IF NOT EXISTS current_tasks ON tasks(project_id,creation_order)
     WHERE status NOT IN ('DELETED','REPLACED');
 CREATE INDEX IF NOT EXISTS historical_tasks ON tasks(project_id,creation_order)
     WHERE status IN ('DELETED','REPLACED');
+CREATE INDEX IF NOT EXISTS failed_tasks ON tasks(project_id,creation_order)
+    WHERE status='FAILED';
 
 CREATE TABLE IF NOT EXISTS task_names (
     project_id TEXT NOT NULL,

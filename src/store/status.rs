@@ -93,11 +93,12 @@ impl TaskDetails {
 /// Shared by live status and fresh empty-queue polls. A ready or blocked
 /// PENDING task is unfinished, even when no active attempt exists.
 pub(super) fn complete(db: &Connection, project: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM maintenance_runs WHERE project_id=?1 AND result IS NULL)
+    Ok(db
+        .prepare_cached(
+            "SELECT NOT EXISTS(SELECT 1 FROM maintenance_runs WHERE project_id=?1 AND result IS NULL)
          AND NOT EXISTS(SELECT 1 FROM tasks WHERE project_id=?1 AND status NOT IN ('DONE','DELETED','REPLACED'))",
-        [project], |r|r.get(0),
-    )?)
+        )?
+        .query_row([project], |r| r.get(0))?)
 }
 
 impl Store {
@@ -129,11 +130,8 @@ pub(super) fn snapshot(
     tasks: Vec<TaskStatus>,
 ) -> Result<ProjectStatus> {
     let graph_version = db
-        .query_row(
-            "SELECT graph_version FROM projects WHERE project_id=?1",
-            [project],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT graph_version FROM projects WHERE project_id=?1")?
+        .query_row([project], |r| r.get(0))
         .optional()?
         .unwrap_or(0);
     let mut pending_decisions = Vec::new();
@@ -156,8 +154,72 @@ pub(super) fn snapshot(
     })
 }
 
+fn col_str<'a>(row: &'a rusqlite::Row<'_>, col: usize) -> rusqlite::Result<&'a str> {
+    row.get_ref(col)?.as_str().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
 pub(super) fn tasks(db: &Connection, project: &str) -> Result<Vec<TaskStatus>> {
     selected_tasks(db, project, None)
+}
+
+/// Scan only active (`current_tasks` partial index) rows directly without a
+/// `json_group_array` / `json_each` round-trip, temp sort, or empty
+/// `replacements` scan.
+pub(super) fn current_tasks(db: &Connection, project: &str) -> Result<Vec<TaskStatus>> {
+    let mut rows = db.prepare_cached(
+        "SELECT t.task_id,t.node_version,t.status,
+            CASE WHEN t.status='FAILED' THEN COALESCE((
+                SELECT a.help_request IS NOT NULL FROM attempts a
+                WHERE a.project_id=t.project_id AND a.task_id=t.task_id ORDER BY a.node_version DESC LIMIT 1
+            ),0) ELSE 0 END,
+            n.name FROM tasks t LEFT JOIN task_names n USING(project_id,task_id)
+         WHERE t.project_id=?1 AND t.status NOT IN ('DELETED','REPLACED')
+         ORDER BY t.creation_order",
+    )?;
+    let mut tasks = rows
+        .query_map([project], |r| {
+            Ok(TaskStatus {
+                task_id: r.get(0)?,
+                node_version: r.get(1)?,
+                status: r.get(2)?,
+                needs_answer: r.get(3)?,
+                name: r.get(4)?,
+                depends_on: Vec::new(),
+                unfinished: Vec::new(),
+                replacements: BTreeMap::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if tasks.is_empty() {
+        return Ok(tasks);
+    }
+    let index: HashMap<String, usize> = tasks
+        .iter()
+        .enumerate()
+        .map(|(i, task)| (task.task_id.clone(), i))
+        .collect();
+    let mut edges = db.prepare_cached(
+        "SELECT e.task_id,e.depends_on,p.status FROM dependencies e
+         JOIN tasks c ON c.project_id=e.project_id AND c.task_id=e.task_id
+         JOIN tasks p ON p.project_id=e.project_id AND p.task_id=e.depends_on
+         WHERE e.project_id=?1
+           AND c.status NOT IN ('DELETED','REPLACED')
+           AND p.status NOT IN ('DELETED','REPLACED')
+         ORDER BY e.task_id,e.depends_on",
+    )?;
+    let mut rows = edges.query([project])?;
+    while let Some(r) = rows.next()? {
+        let idx = index[col_str(r, 0)?];
+        let task = &mut tasks[idx];
+        let dep: String = r.get(1)?;
+        if task.status == Status::Pending && r.get::<_, Status>(2)? != Status::Done {
+            task.unfinished.push(dep.clone());
+        }
+        task.depends_on.push(dep);
+    }
+    Ok(tasks)
 }
 
 // Restrict all three indexed lookups to the same set. An unchanged poll
@@ -180,11 +242,15 @@ pub(super) fn selected_tasks(
     };
     let args = || rusqlite::params_from_iter(std::iter::once(project).chain(ids));
     let mut rows = query(
-        "SELECT t.task_id,t.node_version,t.status,t.status='FAILED' AND COALESCE((
-            SELECT a.help_request IS NOT NULL FROM attempts a
-            WHERE a.project_id=t.project_id AND a.task_id=t.task_id ORDER BY a.node_version DESC LIMIT 1
-         ),0),n.name FROM tasks t LEFT JOIN task_names n USING(project_id,task_id)
-         WHERE t.project_id=?1", "t.task_id", "ORDER BY t.creation_order",
+        "SELECT t.task_id,t.node_version,t.status,
+            CASE WHEN t.status='FAILED' THEN COALESCE((
+                SELECT a.help_request IS NOT NULL FROM attempts a
+                WHERE a.project_id=t.project_id AND a.task_id=t.task_id ORDER BY a.node_version DESC LIMIT 1
+            ),0) ELSE 0 END,
+            n.name FROM tasks t LEFT JOIN task_names n USING(project_id,task_id)
+         WHERE t.project_id=?1",
+        "t.task_id",
+        "ORDER BY t.creation_order",
     )?;
     let mut tasks = rows
         .query_map(args(), |r| {
@@ -200,9 +266,13 @@ pub(super) fn selected_tasks(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut index: HashMap<_, _> = tasks
-        .iter_mut()
-        .map(|task| (task.task_id.clone(), task))
+    if tasks.is_empty() {
+        return Ok(tasks);
+    }
+    let index: HashMap<String, usize> = tasks
+        .iter()
+        .enumerate()
+        .map(|(i, task)| (task.task_id.clone(), i))
         .collect();
     let mut edges = query(
         "SELECT e.task_id,e.depends_on,p.status FROM dependencies e
@@ -213,9 +283,8 @@ pub(super) fn selected_tasks(
     )?;
     let mut rows = edges.query(args())?;
     while let Some(r) = rows.next()? {
-        let task = index
-            .get_mut(&r.get::<_, String>(0)?)
-            .expect("edge target exists");
+        let idx = index[col_str(r, 0)?];
+        let task = &mut tasks[idx];
         let dep: String = r.get(1)?;
         if task.status == Status::Pending && r.get::<_, Status>(2)? != Status::Done {
             task.unfinished.push(dep.clone());
@@ -229,11 +298,8 @@ pub(super) fn selected_tasks(
     )?;
     let mut rows = replacements.query(args())?;
     while let Some(r) = rows.next()? {
-        let task = index
-            .get_mut(&r.get::<_, String>(0)?)
-            .expect("replacement parent exists");
-        task.replacements.insert(r.get(1)?, r.get(2)?);
+        let idx = index[col_str(r, 0)?];
+        tasks[idx].replacements.insert(r.get(1)?, r.get(2)?);
     }
-    drop(index);
     Ok(tasks)
 }

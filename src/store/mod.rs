@@ -357,6 +357,7 @@ impl Store {
             return Err(Error::InvalidPolicy);
         }
         let mut db = Connection::open(path)?;
+        db.set_prepared_statement_cache_capacity(128);
         db.execute_batch(include_str!("schema.sql"))?;
         // SQLite is in exclusive locking mode. Validate restored heads,
         // active pins and new seeds together before registering anything.
@@ -529,12 +530,13 @@ impl Store {
         check(&tx)?;
         let key = [call.project, call.caller, method, call.request_id];
         let receipt = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT fingerprint, result FROM receipts
              WHERE project_id=?1 AND caller_id=?2 AND method=?3 AND request_id=?4",
-                key,
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
-            )
+            )?
+            .query_row(key, |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
             .optional()?;
         if let Some((stored, result)) = receipt {
             if stored != fingerprint.as_slice() {
@@ -576,18 +578,18 @@ impl Store {
         };
         let changed = sp.total_changes() != before;
         sp.commit()?;
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO receipts(project_id, caller_id, method, request_id, fingerprint, result)
              VALUES (?1,?2,?3,?4,?5,?6)",
-            params![
-                call.project,
-                call.caller,
-                method,
-                call.request_id,
-                fingerprint.as_slice(),
-                serde_json::to_vec(&outcome)?
-            ],
-        )?;
+        )?
+        .execute(params![
+            call.project,
+            call.caller,
+            method,
+            call.request_id,
+            fingerprint.as_slice(),
+            serde_json::to_vec(&outcome)?
+        ])?;
         tx.commit()?;
         self.observed_at = now;
         if let Some(publish) = publish {
@@ -619,18 +621,20 @@ impl Store {
 // the Master has observed its deadline. Persist this outside the savepoint so
 // a LEASE_LOST rejection records the observation along with its receipt.
 fn observe_time(db: &Connection, now: i64) -> Result<i64> {
-    Ok(db.query_row(
-        "INSERT INTO master_clock(singleton,observed_at) VALUES (1,?1)
+    Ok(db
+        .prepare_cached(
+            "INSERT INTO master_clock(singleton,observed_at) VALUES (1,?1)
          ON CONFLICT(singleton) DO UPDATE SET observed_at=max(observed_at,?1)
          RETURNING observed_at",
-        [now],
-        |r| r.get(0),
-    )?)
+        )?
+        .query_row([now], |r| r.get(0))?)
 }
 
 fn load_schedule(db: &Connection, project: &str) -> Result<Schedule> {
-    let mut tasks =
-        db.prepare("SELECT task_id, creation_order, status FROM tasks WHERE project_id=?1")?;
+    let mut tasks = db.prepare_cached(
+        "SELECT task_id, creation_order, status FROM tasks
+         WHERE project_id=?1 AND status NOT IN ('DELETED','REPLACED')",
+    )?;
     let rows = tasks
         .query_map([project], |r| {
             Ok(Task {
@@ -641,7 +645,7 @@ fn load_schedule(db: &Connection, project: &str) -> Result<Schedule> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut edges =
-        db.prepare("SELECT task_id, depends_on FROM dependencies WHERE project_id=?1")?;
+        db.prepare_cached("SELECT task_id, depends_on FROM current_edges WHERE project_id=?1")?;
     let links = edges
         .query_map([project], |r| {
             Ok(Dependency {

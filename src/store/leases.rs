@@ -171,12 +171,14 @@ impl Store {
     /// refresh with no expired attempts performs only reads.
     pub(super) fn reclaim_due(&mut self, project: &str) -> Result<i64> {
         let now = (self.clock)().max(self.observed_at);
-        if !self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM attempts WHERE project_id=?1
+        if !self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM attempts WHERE project_id=?1
              AND ended_at IS NULL AND expires_at<=?2)",
-            params![project, now],
-            |r| r.get::<_, bool>(0),
-        )? {
+            )?
+            .query_row(params![project, now], |r| r.get::<_, bool>(0))?
+        {
             return Ok(now);
         }
         let tx = self.db.transaction()?;
@@ -423,23 +425,29 @@ impl Store {
 
     pub fn renew_lease(&mut self, call: Call<'_>, binding: &Binding) -> Result<Renewal> {
         let duration = self.policy.duration_ms;
+        let mut renewed = None;
         self.write(call, Role::Slave, "RenewLease", binding, |db, _, now| {
             let current = live_expiry(db, call, binding, now)?;
             let deadline = current.max(now.checked_add(duration).ok_or(Error::InvalidPolicy)?);
-            db.execute(
+            db.prepare_cached(
                 "UPDATE attempts SET expires_at=?3 WHERE project_id=?1 AND lease_id=?2",
-                params![call.project, binding.lease_id, deadline],
-            )?;
-            db.execute(
+            )?
+            .execute(params![call.project, binding.lease_id, deadline])?;
+            db.prepare_cached(
                 "INSERT INTO lease_heartbeats(project_id,lease_id,last_heartbeat_at) VALUES (?1,?2,?3)
                  ON CONFLICT(project_id,lease_id) DO UPDATE SET last_heartbeat_at=excluded.last_heartbeat_at",
-                params![call.project, binding.lease_id, now],
-            )?;
+            )?
+            .execute(params![call.project, binding.lease_id, now])?;
+            renewed = Some(deadline);
             Ok(((), |_: &mut Schedule| {}))
         })?;
+        let expires_at = match renewed {
+            Some(deadline) => deadline,
+            None => live_expiry(&self.db, call, binding, self.observed_at)?,
+        };
         Ok(Renewal {
             lease_id: binding.lease_id.clone(),
-            expires_at: live_expiry(&self.db, call, binding, self.observed_at)?,
+            expires_at,
         })
     }
 }
@@ -450,11 +458,13 @@ pub(super) fn live_expiry(
     binding: &Binding,
     now: i64,
 ) -> Result<i64> {
-    db.query_row(
+    db.prepare_cached(
         "SELECT a.expires_at FROM attempts a JOIN tasks t USING (project_id, task_id)
          WHERE a.project_id=?1 AND a.task_id=?2 AND a.lease_id=?3 AND a.holder=?4
          AND a.ended_at IS NULL AND a.expires_at>?5
          AND t.status='RUNNING' AND t.node_version=a.node_version",
+    )?
+    .query_row(
         params![
             call.project,
             binding.task_id,

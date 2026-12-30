@@ -417,6 +417,12 @@ fn cleanup_inputs(db: &Connection, project: &str, consumer: Option<&str>) -> Res
             [project,id],
         )?;
     } else {
+        let has_refs: bool = db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM input_refs WHERE project_id=?1)")?
+            .query_row([project], |r| r.get(0))?;
+        if !has_refs {
+            return Ok(());
+        }
         db.execute(
             "DELETE FROM input_refs WHERE project_id=?1 AND consumer_id IN (
                 SELECT task_id FROM tasks WHERE project_id=?1 AND status='DONE'

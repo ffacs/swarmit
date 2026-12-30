@@ -171,20 +171,17 @@ impl Store {
     ) -> Result<Dashboard> {
         let db = self.db.transaction()?;
         let (epoch, revision): (String, u64) = match db
-            .query_row(
-                "SELECT epoch,revision FROM dashboard_projects WHERE project_id=?1",
-                [project],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .prepare_cached("SELECT epoch,revision FROM dashboard_projects WHERE project_id=?1")?
+            .query_row([project], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?
         {
             Some(position) => position,
             None => {
                 let epoch = uuid::Uuid::new_v4().to_string();
-                db.execute(
+                db.prepare_cached(
                     "INSERT INTO dashboard_projects(project_id,epoch) VALUES (?1,?2)",
-                    [project, &epoch],
-                )?;
+                )?
+                .execute([project, &epoch])?;
                 (epoch, 0)
             }
         };
@@ -194,36 +191,28 @@ impl Store {
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|v| *v <= revision);
         let tasks = match start {
-            None if current_only => {
-                let ids: String = db.query_row(
-                    "SELECT json_group_array(task_id) FROM tasks
-                     WHERE project_id=?1 AND status NOT IN ('DELETED','REPLACED')",
-                    [project],
-                    |r| r.get(0),
-                )?;
-                status::selected_tasks(&db, project, Some(&ids))?
-            }
+            None if current_only => status::current_tasks(&db, project)?,
             None => status::tasks(&db, project)?,
             Some(v) if v == revision => Vec::new(),
             Some(v) => {
                 // Finishing a parent changes its children's unfinished list
                 // without bumping their versions. Retirement also removes
                 // historical prerequisites from the public projection.
-                let ids: String = db.query_row(
-                    "WITH changed AS (
-                       SELECT task_id FROM dashboard_changes WHERE project_id=?1 AND revision>?2
-                     )
-                     SELECT json_group_array(task_id) FROM (
-                       SELECT task_id FROM changed
-                       UNION SELECT e.task_id FROM changed c
-                       CROSS JOIN tasks t CROSS JOIN dependencies e
-                       WHERE t.project_id=?1 AND t.task_id=c.task_id
-                       AND t.status IN ('DONE','DELETED','REPLACED')
-                       AND e.project_id=?1 AND e.depends_on=t.task_id
-                     )",
-                    params![project, v],
-                    |r| r.get(0),
-                )?;
+                let ids: String = db
+                    .prepare_cached(
+                        "WITH changed AS (
+                           SELECT task_id FROM dashboard_changes WHERE project_id=?1 AND revision>?2
+                         )
+                         SELECT json_group_array(task_id) FROM (
+                           SELECT task_id FROM changed
+                           UNION SELECT e.task_id FROM changed c
+                           CROSS JOIN tasks t CROSS JOIN dependencies e
+                           WHERE t.project_id=?1 AND t.task_id=c.task_id
+                           AND t.status IN ('DONE','DELETED','REPLACED')
+                           AND e.project_id=?1 AND e.depends_on=t.task_id
+                         )",
+                    )?
+                    .query_row(params![project, v], |r| r.get(0))?;
                 status::selected_tasks(&db, project, Some(&ids))?
             }
         };

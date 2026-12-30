@@ -69,11 +69,11 @@ pub struct TaskCancelled {
 }
 
 pub(super) fn bump_graph(db: &Connection, project: &str) -> Result<()> {
-    db.execute(
+    db.prepare_cached(
         "INSERT INTO projects(project_id, graph_version) VALUES (?1,1)
          ON CONFLICT(project_id) DO UPDATE SET graph_version=graph_version+1",
-        [project],
-    )?;
+    )?
+    .execute([project])?;
     Ok(())
 }
 
@@ -96,11 +96,10 @@ pub(super) fn check_scope(db: &Connection, project: &str, grants: &[Grant]) -> R
         }
         if !kinds.contains_key(&grant.id) {
             let kind = db
-                .query_row(
+                .prepare_cached(
                     "SELECT kind FROM current_artifacts WHERE project_id=?1 AND artifact_id=?2",
-                    [project, &grant.id],
-                    |r| r.get::<_, ArtifactKind>(0),
-                )
+                )?
+                .query_row([project, &grant.id], |r| r.get::<_, ArtifactKind>(0))
                 .optional()?
                 .ok_or(Rejection::InvalidScope)?;
             kinds.insert(&grant.id, kind);
