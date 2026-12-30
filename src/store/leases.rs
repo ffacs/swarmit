@@ -180,6 +180,7 @@ impl Store {
         for update in expired {
             update.publish(project, schedule);
         }
+        self.maintenance_inputs.remove(project);
         self.notify_waiters(project, None);
         self.try_cleanup_uploads(project);
         Ok(now)

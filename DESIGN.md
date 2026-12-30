@@ -116,6 +116,8 @@ For the [survey brief](#survey-brief), the agent adds `prepare`, then uses its I
 
 **Only the maintenance timer starts the Maintainer.** Project creation, task additions, claims, deliveries and an empty queue do not trigger it. Each run examines the whole project.
 
+The Master reuses an unchanged review snapshot between ticks. Graph changes, new executions, lease expiry and artifact changes invalidate it after commit. Renewals and transfers do not change the review input. The Master keeps at most one snapshot per project and skips caching when its inline payloads, outputs and failure messages exceed 8 MiB.
+
 The Maintainer looks for missing, duplicate or obsolete tasks, unnecessary or missing dependencies and successors blocked by failures. It may propose removing a dependency if the input is obsolete. A prerequisite's failure alone never justifies removing its edge. Only the Worker holding the lease can split a task.
 
 The Master submits each maintenance proposal as one batch. If the graph version or a decision prerequisite has changed, it discards the whole proposal and waits for the next maintenance period. Ready work remains claimable throughout the review.

@@ -61,6 +61,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let snapshot = register(&tx, project, seeds, false)?;
         tx.commit()?;
+        self.maintenance_inputs.remove(project);
         self.schedules.entry(project.to_owned()).or_default();
         Ok(snapshot)
     }

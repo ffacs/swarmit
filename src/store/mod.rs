@@ -207,6 +207,7 @@ pub struct Store {
     schedules: HashMap<String, Schedule>,
     dispatch_changes: HashMap<String, leases::Waiters>,
     maintenance_timers: HashMap<String, std::sync::Weak<()>>,
+    maintenance_inputs: HashMap<String, std::sync::Arc<MaintenanceInput>>,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
     observed_at: i64,
     policy: LeasePolicy,
@@ -443,6 +444,7 @@ impl Store {
             schedules,
             dispatch_changes: HashMap::new(),
             maintenance_timers: HashMap::new(),
+            maintenance_inputs: HashMap::new(),
             policy,
             clock: Box::new(clock),
             observed_at,
@@ -554,6 +556,7 @@ impl Store {
                 method,
                 "RenewLease" | "UploadAttachment" | "DownloadAttachment"
             ) {
+                self.maintenance_inputs.remove(call.project);
                 self.notify_waiters(call.project, (method == "ClaimTask").then_some(call.caller));
             }
         }

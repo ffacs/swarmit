@@ -1,13 +1,14 @@
 //! A timer reserves one review. Only the writer knows which immutable
 //! snapshot belongs to that invocation. It runs no agent inside a transaction.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::*;
 
 #[derive(Debug)]
 pub struct MaintenanceJob {
     invocation_id: String,
-    input: MaintenanceInput,
+    input: Arc<MaintenanceInput>,
 }
 
 impl MaintenanceJob {
@@ -95,38 +96,15 @@ impl Store {
         {
             return Ok(None);
         }
-        let mut attempts = tx.prepare(
-            "SELECT a.task_id,a.node_version,a.attempt_no,a.outcome,a.reason,a.help_request,
-                    a.ended_at,d.delivery_id,s.snapshot_id,i.snapshot_id
-             FROM attempts a LEFT JOIN deliveries d USING(project_id,lease_id)
-             LEFT JOIN attempt_snapshots s USING(project_id,lease_id)
-             LEFT JOIN integrated_deliveries i ON i.project_id=a.project_id AND i.delivery_id=d.delivery_id
-             WHERE a.project_id=?1 ORDER BY a.task_id,a.node_version",
-        )?;
-        let executions = attempts
-            .query_map([project], |r| {
-                Ok(Execution {
-                    task_id: r.get(0)?,
-                    node_version: r.get(1)?,
-                    attempt_no: r.get(2)?,
-                    outcome: r.get(3)?,
-                    reason: r.get(4)?,
-                    help_request: r.get(5)?,
-                    ended_at: r.get(6)?,
-                    delivery_id: r.get(7)?,
-                    snapshot_id: r.get(8)?,
-                    integrated_revision: r.get(9)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        drop(attempts);
-        let input = MaintenanceInput {
-            project_id: project.into(),
-            graph: GraphView::capture(&tx, project)?,
-            task_history: status::tasks(&tx, project)?,
-            executions,
+        let input = match self.maintenance_inputs.get(project) {
+            Some(input) => input.clone(),
+            None => Arc::new(MaintenanceInput::capture(&tx, project)?),
         };
         tx.commit()?;
+        if !self.maintenance_inputs.contains_key(project) && input.cacheable() {
+            self.maintenance_inputs
+                .insert(project.into(), input.clone());
+        }
         self.notify_waiters(project, None);
         Ok(Some(MaintenanceJob {
             invocation_id,
@@ -185,6 +163,9 @@ impl Store {
         )?;
         tx.commit()?;
         self.observed_at = now;
+        if !expired.is_empty() || publication.is_some() {
+            self.maintenance_inputs.remove(project);
+        }
         let schedule = self
             .schedules
             .get_mut(project)
@@ -198,6 +179,58 @@ impl Store {
         self.notify_waiters(project, None);
         self.try_cleanup_uploads(project);
         Ok(result)
+    }
+}
+
+impl MaintenanceInput {
+    // Keep at most one unchanged snapshot per project. Avoid retaining
+    // large inline results or failure logs between reviews.
+    fn cacheable(&self) -> bool {
+        const MAX_INLINE: usize = 8 * 1024 * 1024;
+        let task_bytes = self
+            .graph
+            .tasks
+            .values()
+            .map(|t| t.payload.len() + t.outputs.as_ref().map_or(0, Vec::len));
+        let failure_bytes = self.executions.iter().map(|e| {
+            e.reason.as_ref().map_or(0, String::len)
+                + e.help_request.as_ref().map_or(0, String::len)
+        });
+        task_bytes.chain(failure_bytes).sum::<usize>() <= MAX_INLINE
+    }
+
+    fn capture(tx: &Connection, project: &str) -> Result<Self> {
+        let mut attempts = tx.prepare(
+            "SELECT a.task_id,a.node_version,a.attempt_no,a.outcome,a.reason,a.help_request,
+                    a.ended_at,d.delivery_id,s.snapshot_id,i.snapshot_id
+             FROM attempts a LEFT JOIN deliveries d USING(project_id,lease_id)
+             LEFT JOIN attempt_snapshots s USING(project_id,lease_id)
+             LEFT JOIN integrated_deliveries i ON i.project_id=a.project_id AND i.delivery_id=d.delivery_id
+             WHERE a.project_id=?1 ORDER BY a.task_id,a.node_version",
+        )?;
+        let executions = attempts
+            .query_map([project], |r| {
+                Ok(Execution {
+                    task_id: r.get(0)?,
+                    node_version: r.get(1)?,
+                    attempt_no: r.get(2)?,
+                    outcome: r.get(3)?,
+                    reason: r.get(4)?,
+                    help_request: r.get(5)?,
+                    ended_at: r.get(6)?,
+                    delivery_id: r.get(7)?,
+                    snapshot_id: r.get(8)?,
+                    integrated_revision: r.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(attempts);
+        Ok(Self {
+            project_id: project.into(),
+            graph: GraphView::capture(tx, project)?,
+            task_history: status::tasks(tx, project)?,
+            executions,
+        })
     }
 }
 

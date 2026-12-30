@@ -434,3 +434,37 @@ fn ordered_edits_cannot_create_tombstones_or_edit_as_yet_undeclared_endpoints() 
         MaintenanceResult::Applied { .. }
     ));
 }
+
+#[test]
+fn reviews_reuse_an_unchanged_snapshot_but_see_claims_expiry_and_graph_edits() {
+    let clock = Clock::default();
+    let mut s = clock.open(":memory:");
+    let task = add(&mut s, "task", b"true", &[]);
+    let initial = review(&mut s);
+    apply(&mut s, &initial, vec![]);
+    let idle = review(&mut s);
+    assert!(std::ptr::eq(initial.input(), idle.input()));
+    let assignment = claim(&mut s, "one", "take");
+    apply(&mut s, &idle, vec![]);
+    let running = review(&mut s);
+    assert_eq!(running.input().graph.tasks[&task].status, Status::Running);
+    assert_eq!(running.input().executions.len(), 1);
+    s.renew_lease(slave("one", "renew"), &assignment.binding)
+        .unwrap();
+    apply(&mut s, &running, vec![]);
+    let renewed = review(&mut s);
+    assert!(std::ptr::eq(running.input(), renewed.input()));
+    clock.set(101);
+    apply(&mut s, &renewed, vec![]);
+    let expired = review(&mut s);
+    assert_eq!(
+        expired.input().executions[0].outcome.as_deref(),
+        Some("EXPIRED")
+    );
+    assert_eq!(expired.input().graph.tasks[&task].status, Status::Pending);
+    apply(&mut s, &expired, vec![new_node("other", &[])]);
+    let edited = review(&mut s);
+    assert_eq!(edited.input().graph.tasks.len(), 2);
+    assert_eq!(edited.input().task_history.len(), 2);
+    apply(&mut s, &edited, vec![]);
+}
