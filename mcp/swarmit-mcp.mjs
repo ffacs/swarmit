@@ -21,6 +21,7 @@ Options:
   --download-root <dir>    Restrict swarmit_task_download targets to this directory
                            (env: SWARMIT_DOWNLOAD_ROOT)
   --timeout-ms <ms>        Per-command timeout in ms (env: SWARMIT_MCP_TIMEOUT_MS, default: 60000)
+  --no-persistent          Disable persistent \`swarmit session\` connection reuse (env: SWARMIT_MCP_PERSISTENT=0)
   --read-only              Expose only read-only tools (disables add/rebuild/delete/download)
   -h, --help               Show this help message
 `;
@@ -60,6 +61,7 @@ export function parseCliArgs(argv, env = process.env) {
     timeoutMs: env.SWARMIT_MCP_TIMEOUT_MS
       ? parsePositiveInt(env.SWARMIT_MCP_TIMEOUT_MS, "SWARMIT_MCP_TIMEOUT_MS", 1)
       : 60_000,
+    persistent: env.SWARMIT_MCP_PERSISTENT !== "0" && env.SWARMIT_MCP_PERSISTENT !== "false",
     readOnly: false,
     help: false,
   };
@@ -108,6 +110,9 @@ export function parseCliArgs(argv, env = process.env) {
       case "--timeout-ms":
         options.timeoutMs = parsePositiveInt(requireValue(arg, i), "--timeout-ms", 1);
         i += 1;
+        break;
+      case "--no-persistent":
+        options.persistent = false;
         break;
       case "--read-only":
         options.readOnly = true;

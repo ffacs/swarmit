@@ -931,3 +931,113 @@ test("runSwarmitCli escalates to SIGKILL when a timed-out child ignores SIGTERM"
   const elapsed = Date.now() - started;
   assert.ok(elapsed < 3000, `expected fast SIGKILL escalation, took ${elapsed}ms`);
 });
+
+test("MCP server supports persistent session runner and emits progress notifications on swarmit_wait", async () => {
+  const { createMcpServer } = await import("../../mcp/lib/server.mjs");
+  const { createSessionRunner } = await import("../../mcp/lib/tools.mjs");
+  const { PassThrough } = await import("node:stream");
+
+  // 1. Verify createSessionRunner talks NDJSON with a mock session binary and reuses 1 PID.
+  const tmp = realpathSync(mkdtempSync(path.join(os.tmpdir(), "swarmit-session-")));
+  try {
+    const sessionBin = path.join(tmp, "fake-session");
+    writeFileSync(
+      sessionBin,
+      `#!${process.execPath}
+const readline = require("node:readline");
+if (process.argv[2] !== "session") {
+  process.stdout.write(JSON.stringify({ fallback: true, argv: process.argv.slice(2) }) + "\\n");
+  process.exit(0);
+}
+process.stdout.write('{"ready":true}\\n');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.cancel !== undefined) return;
+  process.stdout.write(JSON.stringify({
+    id: msg.id,
+    exit_code: 0,
+    stdout: JSON.stringify({ pid: process.pid, argv: msg.argv, stdin: msg.stdin || null }) + "\\n",
+    stderr: "",
+  }) + "\\n");
+});
+`,
+      { mode: 0o755 },
+    );
+    const runner = createSessionRunner({ bin: sessionBin });
+    try {
+      const r1 = await runner({ bin: sessionBin, argv: ["status", "--json"] });
+      const r2 = await runner({ bin: sessionBin, argv: ["project", "list", "--json"] });
+      const p1 = JSON.parse(r1.stdout);
+      const p2 = JSON.parse(r2.stdout);
+      assert.equal(p1.pid, p2.pid, "expected persistent session to reuse one process");
+      assert.equal(runner.isPersistentActive(), true);
+    } finally {
+      runner.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 2. Verify swarmit_wait emits notifications/progress and chains slices above 300s.
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const messages = [];
+  let buf = "";
+  output.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    let nl;
+    while ((nl = buf.indexOf("\n")) !== -1) {
+      messages.push(JSON.parse(buf.slice(0, nl)));
+      buf = buf.slice(nl + 1);
+    }
+  });
+  let calls = 0;
+  const mockRunner = async ({ argv }) => {
+    calls += 1;
+    assert.ok(argv.includes("--wait"));
+    if (calls === 1) {
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: JSON.stringify({ changed: false, timed_out: true, cursor: "c1" }),
+        stderr: "",
+      };
+    }
+    return {
+      exitCode: 0,
+      signal: null,
+      stdout: JSON.stringify({ changed: true, timed_out: false, cursor: "c2" }),
+      stderr: "",
+    };
+  };
+  const server = createMcpServer({
+    config: { swarmitBin: "swarmit", timeoutMs: 60_000, persistent: false },
+    input,
+    output,
+    runner: mockRunner,
+  });
+  const done = server.start();
+  input.write(
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "swarmit_wait",
+        arguments: { timeout_ms: 600_000 },
+        _meta: { progressToken: "tok-1" },
+      },
+    })}\n`,
+  );
+  input.end();
+  await done;
+
+  assert.equal(calls, 2);
+  const progressNotes = messages.filter((m) => m.method === "notifications/progress");
+  assert.ok(progressNotes.length >= 2);
+  assert.equal(progressNotes[0].params.progressToken, "tok-1");
+  const finalReply = messages.find((m) => m.id === 1);
+  assert.equal(finalReply.result.isError, false);
+  assert.equal(JSON.parse(finalReply.result.content[0].text).cursor, "c2");
+});

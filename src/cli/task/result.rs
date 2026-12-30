@@ -69,12 +69,9 @@ impl ResultArgs {
     pub async fn run(self) -> Result<()> {
         let session = self.task.project.open()?;
         let result = fetch_result(&session, &self.task.task_id, &session.request_id).await?;
-        show_result(
-            &mut io::stdout().lock(),
-            &result,
-            self.max_output_bytes,
-            session.json,
-        )
+        crate::cli::session::with_stdout(|out| {
+            show_result(out, &result, self.max_output_bytes, session.json)
+        })
     }
 }
 
@@ -87,55 +84,55 @@ impl ResultsBatchArgs {
             let outcome = fetch_result(&session, task_id, &req_id).await;
             entries.push((task_id.clone(), outcome));
         }
-        let mut out = io::stdout().lock();
-        if session.json {
-            out.write_all(b"{\"results\":[")?;
-            for (idx, (task_id, outcome)) in entries.iter().enumerate() {
-                if idx > 0 {
-                    out.write_all(b",")?;
+        crate::cli::session::with_stdout(|out| {
+            if session.json {
+                out.write_all(b"{\"results\":[")?;
+                for (idx, (task_id, outcome)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        out.write_all(b",")?;
+                    }
+                    match outcome {
+                        Ok(result) => {
+                            let encoded = encode_result_json(result, self.max_output_bytes)?;
+                            write!(
+                                out,
+                                "{{\"task_id\":{},\"ok\":true,\"result\":",
+                                serde_json::to_string(task_id)?
+                            )?;
+                            out.write_all(&encoded)?;
+                            out.write_all(b"}")?;
+                        }
+                        Err(error) => {
+                            let err_val = crate::cli::connect::format_json_error(error);
+                            serde_json::to_writer(
+                                &mut *out,
+                                &serde_json::json!({
+                                    "task_id": task_id,
+                                    "ok": false,
+                                    "error": err_val["error"],
+                                }),
+                            )?;
+                        }
+                    }
                 }
+                out.write_all(b"]}\n")?;
+                return Ok(());
+            }
+            for (task_id, outcome) in &entries {
                 match outcome {
-                    Ok(result) => {
-                        let encoded = encode_result_json(result, self.max_output_bytes)?;
-                        write!(
-                            out,
-                            "{{\"task_id\":{},\"ok\":true,\"result\":",
-                            serde_json::to_string(task_id)?
-                        )?;
-                        out.write_all(&encoded)?;
-                        out.write_all(b"}")?;
-                    }
+                    Ok(result) => show_result(out, result, self.max_output_bytes, false)?,
                     Err(error) => {
-                        let err_val = crate::cli::connect::format_json_error(error);
-                        serde_json::to_writer(
-                            &mut out,
-                            &serde_json::json!({
-                                "task_id": task_id,
-                                "ok": false,
-                                "error": err_val["error"],
-                            }),
+                        writeln!(
+                            out,
+                            "{}  ERROR  {}",
+                            text(task_id),
+                            text(&format!("{error:#}"))
                         )?;
                     }
                 }
             }
-            out.write_all(b"]}\n")?;
-            out.flush()?;
-            return Ok(());
-        }
-        for (task_id, outcome) in &entries {
-            match outcome {
-                Ok(result) => show_result(&mut out, result, self.max_output_bytes, false)?,
-                Err(error) => {
-                    writeln!(
-                        out,
-                        "{}  ERROR  {}",
-                        text(task_id),
-                        text(&format!("{error:#}"))
-                    )?;
-                }
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -156,42 +153,43 @@ impl ReadAttachment {
             })?;
         let preview =
             receive_preview(&session, &self.task_id, target, self.max_bytes as usize).await?;
-        let mut out = io::stdout().lock();
-        if session.json {
-            return json(
-                &mut out,
-                serde_json::json!({
-                    "task_id": self.task_id,
-                    "attachment": target,
-                    "encoding": preview.encoding,
-                    "truncated": preview.truncated,
-                    "bytes_returned": preview.bytes_returned,
-                    "content": preview.content,
-                }),
-            );
-        }
-        if let Some(content) = preview.content {
-            out.write_all(content.as_bytes())?;
-            if !content.ends_with('\n') {
-                writeln!(out)?;
+        crate::cli::session::with_stdout(|out| {
+            if session.json {
+                return json(
+                    out,
+                    serde_json::json!({
+                        "task_id": self.task_id,
+                        "attachment": target,
+                        "encoding": preview.encoding,
+                        "truncated": preview.truncated,
+                        "bytes_returned": preview.bytes_returned,
+                        "content": preview.content,
+                    }),
+                );
             }
-            if preview.truncated {
+            if let Some(content) = preview.content {
+                out.write_all(content.as_bytes())?;
+                if !content.ends_with('\n') {
+                    writeln!(out)?;
+                }
+                if preview.truncated {
+                    writeln!(
+                        out,
+                        "[truncated: returned {} of {} bytes]",
+                        preview.bytes_returned, target.size_bytes
+                    )?;
+                }
+            } else {
                 writeln!(
                     out,
-                    "[truncated: returned {} of {} bytes]",
-                    preview.bytes_returned, target.size_bytes
+                    "Binary attachment {} ({} bytes, SHA-256 {}); use `swarmit task download` to save locally.",
+                    text(&target.name),
+                    target.size_bytes,
+                    target.sha256
                 )?;
             }
-        } else {
-            writeln!(
-                out,
-                "Binary attachment {} ({} bytes, SHA-256 {}); use `swarmit task download` to save locally.",
-                text(&target.name),
-                target.size_bytes,
-                target.sha256
-            )?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -295,26 +293,29 @@ impl Task {
         let session = self.project.open()?;
         let Some(dir) = output else {
             let result = fetch_result(&session, &self.task_id, &session.request_id).await?;
-            return show_result(&mut io::stdout().lock(), &result, None, session.json);
+            return crate::cli::session::with_stdout(|out| {
+                show_result(out, &result, None, session.json)
+            });
         };
         let attachments = fetch_attachments(&session, &self.task_id, &session.request_id).await?;
         download(&session, &dir, &self.task_id, &attachments).await?;
-        let mut out = io::stdout().lock();
-        if session.json {
-            return json(
-                &mut out,
-                serde_json::json!({
-                    "task_id": self.task_id, "attachments": attachments
-                }),
-            );
-        }
-        writeln!(
-            out,
-            "Downloaded {} attachment(s) to {}",
-            attachments.len(),
-            text(&dir.to_string_lossy())
-        )?;
-        Ok(())
+        crate::cli::session::with_stdout(|out| {
+            if session.json {
+                return json(
+                    out,
+                    serde_json::json!({
+                        "task_id": self.task_id, "attachments": attachments
+                    }),
+                );
+            }
+            writeln!(
+                out,
+                "Downloaded {} attachment(s) to {}",
+                attachments.len(),
+                text(&dir.to_string_lossy())
+            )?;
+            Ok(())
+        })
     }
 }
 

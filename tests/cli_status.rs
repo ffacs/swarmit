@@ -357,3 +357,91 @@ async fn activity_and_task_history_expose_slaves_and_all_attempts() {
     live.close().await;
     thread.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn persistent_cli_session_reuses_ssh_connection_and_handles_stdin_and_errors() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (master, _, _, thread) = support::setup(|| Store::open(":memory:")).await;
+    let live = grpc::Running::start(master).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut cmd = client(dir.path(), &live.endpoint, "owner");
+    cmd.arg("session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    let ready: serde_json::Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(ready["ready"], true);
+
+    // 1. Add a task piping JSON payload over stdin.
+    stdin
+        .write_all(
+            br#"{"id":1,"argv":["task","add","--payload-file","-","--name","From Session","--json"],"stdin":"{\"n\":42}"}
+"#,
+        )
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    let r1: serde_json::Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(r1["id"], 1);
+    assert_eq!(r1["exit_code"], 0);
+    let added: serde_json::Value = serde_json::from_str(r1["stdout"].as_str().unwrap()).unwrap();
+    let task_id = added["task_id"].as_str().unwrap().to_owned();
+
+    // 2. Query status and projects over the same persistent session.
+    stdin
+        .write_all(
+            br#"{"id":2,"argv":["status","--current-only","--json"]}
+{"id":3,"argv":["project","list","--json"]}
+"#,
+        )
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    let mut replies = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let msg: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        replies.insert(msg["id"].as_i64().unwrap(), msg);
+    }
+    assert_eq!(replies[&2]["exit_code"], 0);
+    let st: serde_json::Value =
+        serde_json::from_str(replies[&2]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(st["tasks"][0]["task_id"], task_id);
+
+    assert_eq!(replies[&3]["exit_code"], 0);
+    let proj: serde_json::Value =
+        serde_json::from_str(replies[&3]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(proj["projects"][0]["project_id"], "survey");
+
+    // 3. Structured JSON error returned cleanly without killing session.
+    stdin
+        .write_all(
+            br#"{"id":4,"argv":["task","show","missing-id","--json"]}
+"#,
+        )
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    let r4: serde_json::Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(r4["id"], 4);
+    assert_eq!(r4["exit_code"], 1);
+    let err: serde_json::Value = serde_json::from_str(r4["stderr"].as_str().unwrap()).unwrap();
+    assert_eq!(err["error"]["code"], "MISSING_TASK");
+
+    drop(stdin);
+    let status = child.wait().await.unwrap();
+    assert!(status.success());
+
+    live.close().await;
+    thread.shutdown().await.unwrap();
+}

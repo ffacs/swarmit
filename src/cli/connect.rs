@@ -1,10 +1,5 @@
 //! The SSH transport authenticates the selected Master and CLI key.
-use std::{
-    borrow::Cow,
-    error::Error,
-    io::{self, Write},
-    time::Duration,
-};
+use std::{borrow::Cow, error::Error, io::Write, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use clap::Args;
@@ -144,10 +139,7 @@ impl Session {
     ) -> Result<()> {
         let result = async {
             let reply = self.request(body, method).await?;
-            let mut out = io::stdout().lock();
-            render(&mut out, reply, self.json)?;
-            out.flush()?;
-            Ok::<(), anyhow::Error>(())
+            super::session::with_stdout(|out| render(out, reply, self.json))
         }
         .await;
         result.with_context(|| RequestContext {
@@ -178,10 +170,7 @@ impl Session {
                 .await
                 .map_err(diagnostic)?
                 .body;
-            let mut out = io::stdout().lock();
-            render(&mut out, reply, self.json)?;
-            out.flush()?;
-            Ok::<(), anyhow::Error>(())
+            super::session::with_stdout(|out| render(out, reply, self.json))
         }
         .await;
         result.with_context(|| RequestContext {

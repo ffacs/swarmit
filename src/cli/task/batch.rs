@@ -283,42 +283,43 @@ async fn dry_run_batch(
     }
 
     let valid = issues.is_empty();
-    let mut out = std::io::stdout().lock();
-    if session.wants_json() {
-        return json(
-            &mut out,
-            serde_json::json!({
-                "dry_run": true,
-                "valid": valid,
-                "graph_version": status.graph_version,
-                "task_count": body.tasks.len(),
-                "encoded_bytes": encoded_bytes,
-                "topological_order": if order.len() == n { Some(order) } else { None },
-                "issues": issues,
-            }),
-        );
-    }
-    if valid {
-        writeln!(
-            out,
-            "Dry run valid  tasks {}  graph version {}  {} bytes",
-            body.tasks.len(),
-            status.graph_version,
-            encoded_bytes
-        )?;
-    } else {
-        writeln!(out, "Dry run found {} issue(s):", issues.len())?;
-        for issue in &issues {
+    crate::cli::session::with_stdout(|out| {
+        if session.wants_json() {
+            return json(
+                out,
+                serde_json::json!({
+                    "dry_run": true,
+                    "valid": valid,
+                    "graph_version": status.graph_version,
+                    "task_count": body.tasks.len(),
+                    "encoded_bytes": encoded_bytes,
+                    "topological_order": if order.len() == n { Some(order) } else { None },
+                    "issues": issues,
+                }),
+            );
+        }
+        if valid {
             writeln!(
                 out,
-                "  {}  {}  {}",
-                issue["code"].as_str().unwrap_or(""),
-                issue["location"].as_str().unwrap_or(""),
-                issue["message"].as_str().unwrap_or("")
+                "Dry run valid  tasks {}  graph version {}  {} bytes",
+                body.tasks.len(),
+                status.graph_version,
+                encoded_bytes
             )?;
+        } else {
+            writeln!(out, "Dry run found {} issue(s):", issues.len())?;
+            for issue in &issues {
+                writeln!(
+                    out,
+                    "  {}  {}  {}",
+                    issue["code"].as_str().unwrap_or(""),
+                    issue["location"].as_str().unwrap_or(""),
+                    issue["message"].as_str().unwrap_or("")
+                )?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 impl Batch {

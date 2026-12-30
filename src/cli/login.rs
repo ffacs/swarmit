@@ -7,9 +7,11 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 use swarmit::{
     ConfigObject,
@@ -114,10 +116,53 @@ pub(super) fn saved_target(
     Ok((saved.target()?, project))
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct PoolKey {
+    socket: String,
+    host_key: String,
+    identity: PathBuf,
+    response_bytes: u32,
+}
+
+static SESSION_CLIENTS: OnceLock<Mutex<HashMap<PoolKey, Client>>> = OnceLock::new();
+
 impl Options {
     pub fn open(self, project: Option<String>) -> Result<(Client, String)> {
-        let (target, project) = saved_target(self.master.as_deref(), project)?;
+        let saved =
+            Saved::load(&root()?)?.context("no saved login, run swarmit login --project <id>")?;
+        if let Some(master) = self.master.as_deref() {
+            ensure!(
+                socket(master)? == socket(&saved.master)?,
+                "a different Master requires swarmit login"
+            );
+        }
+        let project = project.unwrap_or_else(|| saved.project.clone());
+        ensure!(!project.trim().is_empty(), "project must not be blank");
         let limit = ResponseLimit::new(self.response_bytes).context("invalid response bytes")?;
+        if super::session::is_active() {
+            let key = PoolKey {
+                socket: socket(&saved.master)?,
+                host_key: saved.host_key.clone(),
+                identity: saved.identity.clone(),
+                response_bytes: self.response_bytes,
+            };
+            let pool = SESSION_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Some(client) = pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned()
+            {
+                return Ok((client, project));
+            }
+            let target = saved.target()?;
+            let client = Client::new(target.channel(), limit);
+            pool.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, client.clone());
+            return Ok((client, project));
+        }
+        let target = saved.target()?;
         Ok((Client::new(target.channel(), limit), project))
     }
 }

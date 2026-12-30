@@ -6,6 +6,7 @@ mod logging;
 mod login;
 mod master;
 mod project;
+mod session;
 mod slave;
 mod status;
 mod task;
@@ -36,6 +37,8 @@ enum Command {
     /// Discover configured projects accessible to the saved login.
     #[command(subcommand)]
     Project(project::Command),
+    /// Run a persistent NDJSON command session reusing authenticated SSH+gRPC connections.
+    Session,
     /// Run one enrolled Slave and wait for assignments from the Master until stopped.
     Slave(slave::Slave),
     /// Read live task progress for one project.
@@ -56,7 +59,7 @@ impl Command {
             Self::Task(t) => t.wants_json(),
             Self::Artifact(a) => a.wants_json(),
             Self::Project(p) => p.wants_json(),
-            Self::Master(_) | Self::Slave(_) | Self::Web(_) => false,
+            Self::Master(_) | Self::Session | Self::Slave(_) | Self::Web(_) => false,
         }
     }
 }
@@ -75,6 +78,9 @@ pub fn run() -> Result<std::process::ExitCode> {
         Command::Master(command) => command.run(),
         Command::Project(command) => tokio::runtime::Runtime::new()?
             .block_on(command.run())
+            .map(|()| std::process::ExitCode::SUCCESS),
+        Command::Session => tokio::runtime::Runtime::new()?
+            .block_on(session::run())
             .map(|()| std::process::ExitCode::SUCCESS),
         Command::Artifact(command) => tokio::runtime::Runtime::new()?.block_on(command.run()),
         Command::Web(command) => tokio::runtime::Runtime::new()?
@@ -100,6 +106,36 @@ pub fn run() -> Result<std::process::ExitCode> {
     }
 }
 
+pub(super) async fn execute_session_argv(argv: &[String]) -> (i32, String) {
+    let args = std::iter::once("swarmit").chain(argv.iter().map(String::as_str));
+    let parsed = match Cli::try_parse_from(args) {
+        Ok(cli) => cli.command,
+        Err(err) => return (2, err.to_string()),
+    };
+    let machine = parsed.wants_json();
+    let result: Result<()> = match parsed {
+        Command::Status(command) => command.run().await,
+        Command::Task(command) => command.run().await,
+        Command::Project(command) => command.run().await,
+        Command::Artifact(command) => match command.run().await {
+            Ok(code) if code == std::process::ExitCode::SUCCESS => Ok(()),
+            Ok(_) => Err(anyhow::anyhow!("artifact command failed")),
+            Err(err) => Err(err),
+        },
+        _ => Err(anyhow::anyhow!(
+            "subcommand is not supported inside a persistent session"
+        )),
+    };
+    match result {
+        Ok(()) => (0, String::new()),
+        Err(error) if machine => {
+            let payload = connect::format_json_error(&error);
+            (1, format!("{payload}\n"))
+        }
+        Err(error) => (1, format!("swarmit: {error:#}\n")),
+    }
+}
+
 fn request_file(path: &std::path::Path, field: &str) -> Result<Vec<u8>> {
     use std::{
         fs::File,
@@ -107,6 +143,16 @@ fn request_file(path: &std::path::Path, field: &str) -> Result<Vec<u8>> {
         path::Path,
     };
     use swarmit::service::MAX_REQUEST_BYTES;
+
+    if path == Path::new("-")
+        && let Some(bytes) = session::stdin_override()
+    {
+        ensure!(
+            bytes.len() <= MAX_REQUEST_BYTES,
+            "{field} exceeds the {MAX_REQUEST_BYTES} byte gRPC limit"
+        );
+        return Ok(bytes);
+    }
 
     let input: Box<dyn Read> = if path == Path::new("-") {
         Box::new(io::stdin().lock())

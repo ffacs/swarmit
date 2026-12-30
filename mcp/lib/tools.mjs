@@ -2,6 +2,7 @@
 import { spawn } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
+import { createInterface } from "node:readline";
 
 export class ValidationError extends Error {
   constructor(message) {
@@ -418,8 +419,8 @@ export const TOOL_DEFINITIONS = [
         timeout_ms: {
           type: "integer",
           minimum: 0,
-          maximum: 300000,
-          description: "Maximum wait duration in milliseconds (default 30000, max 300000).",
+          maximum: 1800000,
+          description: "Maximum wait duration in milliseconds (default 30000, max 1800000; waits above 300000ms automatically chain backend WaitForStatus slices and emit MCP progress notifications).",
         },
         request_id: REQUEST_ID_PROP,
       },
@@ -1305,15 +1306,23 @@ export function buildCliInvocation(toolName, rawArgs, config) {
           typeof args.timeout_ms !== "number" ||
           !Number.isSafeInteger(args.timeout_ms) ||
           args.timeout_ms < 0 ||
-          args.timeout_ms > 300_000
+          args.timeout_ms > 1_800_000
         ) {
-          throw new ValidationError("timeout_ms must be an integer between 0 and 300000");
+          throw new ValidationError("timeout_ms must be an integer between 0 and 1800000");
         }
         waitTimeoutMs = args.timeout_ms;
-        argv.push("--timeout-ms", String(waitTimeoutMs));
+      }
+      const sliceTimeoutMs = Math.min(waitTimeoutMs, 300_000);
+      if (args.timeout_ms !== undefined) {
+        argv.push("--timeout-ms", String(sliceTimeoutMs));
       }
       argv.push(...common);
-      return { argv, stdin: undefined, minTimeoutMs: waitTimeoutMs + 10_000 };
+      return {
+        argv,
+        stdin: undefined,
+        minTimeoutMs: sliceTimeoutMs + 10_000,
+        waitTotalMs: waitTimeoutMs,
+      };
     }
 
     case "swarmit_metrics":
@@ -1987,14 +1996,362 @@ export function formatCliError({ exitCode, signal, stdout, stderr, requestId }) 
   return JSON.stringify({ error: errorObj });
 }
 
-export async function callTool(toolName, rawArgs, config, { signal, runner = runSwarmitCli } = {}) {
-  const { argv, stdin, minTimeoutMs } = buildCliInvocation(toolName, rawArgs, config);
+export function createSessionRunner({ bin = "swarmit", env = process.env } = {}) {
+  let child = null;
+  let rl = null;
+  let readyPromise = null;
+  let unsupported = false;
+  let closed = false;
+  let nextId = 1;
+  const pending = new Map();
+
+  function failAllPending(error) {
+    for (const entry of pending.values()) {
+      entry.cleanup();
+      entry.reject(error);
+    }
+    pending.clear();
+  }
+
+  function resetProcess() {
+    if (rl) {
+      rl.close();
+      rl = null;
+    }
+    if (child) {
+      const proc = child;
+      child = null;
+      try {
+        proc.stdin.end();
+      } catch {
+        // Ignore.
+      }
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        // Ignore.
+      }
+    }
+    readyPromise = null;
+  }
+
+  function ensureStarted() {
+    if (closed) {
+      return Promise.reject(new Error("Session runner is closed"));
+    }
+    if (unsupported) {
+      return Promise.resolve(false);
+    }
+    if (readyPromise) {
+      return readyPromise;
+    }
+    readyPromise = new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!ok) {
+          unsupported = true;
+          resetProcess();
+        }
+        resolve(ok);
+      };
+
+      const proc = spawn(bin, ["session"], {
+        shell: false,
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      child = proc;
+
+      const timer = setTimeout(() => finish(false), 2000);
+      timer.unref();
+
+      const lineReader = createInterface({
+        input: proc.stdout,
+        crlfDelay: Infinity,
+        terminal: false,
+      });
+      rl = lineReader;
+
+      proc.stdin.on("error", () => {});
+      proc.stderr.resume();
+
+      proc.on("error", () => {
+        finish(false);
+        failAllPending(new Error(`Failed to start ${bin}`));
+      });
+
+      proc.on("close", () => {
+        if (!settled) {
+          finish(false);
+        } else {
+          resetProcess();
+          failAllPending(new Error(`${bin} session exited unexpectedly`));
+        }
+      });
+
+      lineReader.on("line", (line) => {
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          if (!settled) finish(false);
+          return;
+        }
+        if (!settled) {
+          if (msg && msg.ready === true) {
+            finish(true);
+          } else {
+            finish(false);
+          }
+          return;
+        }
+        if (msg && Object.prototype.hasOwnProperty.call(msg, "id") && pending.has(msg.id)) {
+          const entry = pending.get(msg.id);
+          pending.delete(msg.id);
+          entry.cleanup();
+          entry.resolve({
+            exitCode: typeof msg.exit_code === "number" ? msg.exit_code : 1,
+            signal: null,
+            stdout: typeof msg.stdout === "string" ? msg.stdout : "",
+            stderr: typeof msg.stderr === "string" ? msg.stderr : "",
+          });
+        }
+      });
+    });
+    return readyPromise;
+  }
+
+  async function run({ bin: callBin, argv, stdin, timeoutMs = 60_000, signal, env: callEnv }) {
+    if (signal?.aborted) {
+      throw new Error("Request cancelled");
+    }
+    const useSession =
+      !closed && !unsupported && (callBin ?? bin) === bin && (await ensureStarted());
+    if (!useSession || !child) {
+      return runSwarmitCli({
+        bin: callBin ?? bin,
+        argv,
+        stdin,
+        timeoutMs,
+        signal,
+        env: callEnv ?? env,
+      });
+    }
+
+    const reqId = nextId++;
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      const sendCancel = () => {
+        if (child && !child.killed) {
+          try {
+            child.stdin.write(`${JSON.stringify({ cancel: reqId })}\n`);
+          } catch {
+            // Ignore.
+          }
+        }
+      };
+
+      const onAbort = () => {
+        if (!pending.has(reqId)) return;
+        pending.delete(reqId);
+        cleanup();
+        sendCancel();
+        reject(new Error("Request cancelled"));
+      };
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!pending.has(reqId)) return;
+          pending.delete(reqId);
+          cleanup();
+          sendCancel();
+          reject(new Error(`${bin} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
+
+      pending.set(reqId, { resolve, reject, cleanup });
+      try {
+        const frame = { id: reqId, argv };
+        if (stdin !== undefined) frame.stdin = stdin;
+        child.stdin.write(`${JSON.stringify(frame)}\n`);
+      } catch (error) {
+        pending.delete(reqId);
+        cleanup();
+        reject(error);
+      }
+    });
+  }
+
+  run.close = () => {
+    closed = true;
+    resetProcess();
+    failAllPending(new Error("Session runner closed"));
+  };
+  run.isPersistentActive = () => !unsupported && child !== null;
+  return run;
+}
+
+export async function callTool(
+  toolName,
+  rawArgs,
+  config,
+  { signal, runner = runSwarmitCli, onProgress } = {},
+) {
+  const invocation = buildCliInvocation(toolName, rawArgs, config);
+  const { argv, stdin, minTimeoutMs, waitTotalMs } = invocation;
   const configuredTimeout = config.timeoutMs ?? 60_000;
   const effectiveTimeout =
     minTimeoutMs !== undefined && configuredTimeout > 0
       ? Math.max(configuredTimeout, minTimeoutMs)
       : configuredTimeout;
   const requestedId = isPlainObject(rawArgs) ? rawArgs.request_id : undefined;
+
+  if (toolName === "swarmit_wait" && (waitTotalMs > 300_000 || typeof onProgress === "function")) {
+    const startedAt = Date.now();
+    const totalMs = waitTotalMs ?? 30_000;
+    let remainingMs = totalMs;
+    let currentArgs = isPlainObject(rawArgs) ? { ...rawArgs } : {};
+    let slice = 0;
+
+    let heartbeat = null;
+    if (typeof onProgress === "function") {
+      heartbeat = setInterval(() => {
+        const elapsed = Date.now() - startedAt;
+        onProgress({
+          progress: Math.min(elapsed, totalMs),
+          total: totalMs,
+          message: `Waiting for Swarmit project update (${Math.round(elapsed / 1000)}s elapsed)...`,
+        });
+      }, 15_000);
+      heartbeat.unref();
+    }
+
+    try {
+      while (true) {
+        const sliceMs = Math.min(remainingMs, 300_000);
+        const sliceInv = buildCliInvocation(
+          toolName,
+          { ...currentArgs, timeout_ms: sliceMs },
+          config,
+        );
+        const sliceTimeout =
+          sliceInv.minTimeoutMs !== undefined && configuredTimeout > 0
+            ? Math.max(configuredTimeout, sliceInv.minTimeoutMs)
+            : configuredTimeout;
+        const result = await runner({
+          bin: config.swarmitBin || "swarmit",
+          argv: sliceInv.argv,
+          stdin: sliceInv.stdin,
+          timeoutMs: sliceTimeout,
+          signal,
+          env: config.env ?? process.env,
+        });
+        slice += 1;
+
+        if (result.exitCode !== 0) {
+          const errorText = formatCliError({
+            exitCode: result.exitCode,
+            signal: result.signal,
+            stdout: result.stdout,
+            stderr: result.stderr,
+            requestId: requestedId,
+          });
+          return {
+            isError: true,
+            content: [{ type: "text", text: errorText }],
+            structuredContent: JSON.parse(errorText),
+          };
+        }
+
+        const text = result.stdout.trim() || "{}";
+        let parsed = null;
+        try {
+          const candidate = JSON.parse(text);
+          if (isPlainObject(candidate)) parsed = candidate;
+        } catch {
+          // Non-object output.
+        }
+
+        const elapsed = Date.now() - startedAt;
+        remainingMs = totalMs - elapsed;
+
+        const shouldContinue =
+          parsed &&
+          parsed.timed_out === true &&
+          parsed.changed !== true &&
+          remainingMs > 500 &&
+          !signal?.aborted;
+
+        if (typeof onProgress === "function") {
+          onProgress({
+            progress: shouldContinue ? Math.min(elapsed, totalMs) : totalMs,
+            total: totalMs,
+            message: shouldContinue
+              ? `Wait slice ${slice} timed out without changes; continuing...`
+              : "Wait condition satisfied",
+          });
+        }
+
+        if (!shouldContinue) {
+          const response = {
+            isError: false,
+            content: [{ type: "text", text }],
+          };
+          if (parsed) response.structuredContent = parsed;
+          return response;
+        }
+
+        if (typeof parsed.cursor === "string" && parsed.cursor.length > 0 && !currentArgs.since_cursor) {
+          currentArgs = { ...currentArgs, since_cursor: parsed.cursor };
+        }
+        // Each chained slice needs a fresh request_id so it doesn't replay the prior wait receipt.
+        delete currentArgs.request_id;
+      }
+    } catch (error) {
+      if (signal?.aborted) {
+        throw error;
+      }
+      const isTimeout = /timed out/i.test(error?.message || "");
+      if (isTimeout) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                error: {
+                  code: "TIMEOUT",
+                  retryable: true,
+                  replay_same_request_id: true,
+                  ...(requestedId ? { request_id: requestedId } : {}),
+                  message: error.message,
+                },
+              }),
+            },
+          ],
+        };
+      }
+      throw error;
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
+    }
+  }
 
   let result;
   try {

@@ -140,6 +140,7 @@ variables:
 - `--response-bytes <n>` (`SWARMIT_RESPONSE_BYTES`)
 - `--download-root <dir>` (`SWARMIT_DOWNLOAD_ROOT`)
 - `--timeout-ms <ms>` (`SWARMIT_MCP_TIMEOUT_MS`, default `60000`)
+- `--no-persistent` (`SWARMIT_MCP_PERSISTENT=0`, disables persistent `swarmit session` SSH+gRPC reuse)
 - `--read-only`
 
 ## Companion Skill

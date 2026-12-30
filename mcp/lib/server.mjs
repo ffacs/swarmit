@@ -1,6 +1,12 @@
 // Zero-dependency MCP (Model Context Protocol) JSON-RPC 2.0 stdio server.
 import { createInterface } from "node:readline";
-import { ConfigError, ValidationError, callTool, listTools } from "./tools.mjs";
+import {
+  ConfigError,
+  ValidationError,
+  callTool,
+  createSessionRunner,
+  listTools,
+} from "./tools.mjs";
 
 export const SUPPORTED_PROTOCOL_VERSIONS = [
   "2025-06-18",
@@ -164,11 +170,19 @@ function makeError(id, code, message, data) {
 }
 
 export function createMcpServer({
-  config,
+  config = {},
   input = process.stdin,
   output = process.stdout,
   runner,
 } = {}) {
+  const ownSessionRunner =
+    !runner && config.persistent !== false
+      ? createSessionRunner({
+          bin: config.swarmitBin || "swarmit",
+          env: config.env ?? process.env,
+        })
+      : null;
+  const activeRunner = runner || ownSessionRunner || undefined;
   const inFlight = new Map();
   let initialized = false;
   let negotiatedVersion = DEFAULT_PROTOCOL_VERSION;
@@ -301,10 +315,26 @@ export function createMcpServer({
 
           const controller = new AbortController();
           inFlight.set(id, controller);
+          const progressToken = params?._meta?.progressToken;
+          const onProgress =
+            progressToken !== undefined
+              ? ({ progress, total, message }) => {
+                  if (controller.signal.aborted) return;
+                  const payload = { progressToken, progress };
+                  if (total !== undefined) payload.total = total;
+                  if (message !== undefined) payload.message = message;
+                  send({
+                    jsonrpc: "2.0",
+                    method: "notifications/progress",
+                    params: payload,
+                  });
+                }
+              : undefined;
           try {
             const result = await callTool(params.name, params.arguments, config, {
               signal: controller.signal,
-              runner,
+              runner: activeRunner,
+              onProgress,
             });
             if (!controller.signal.aborted) {
               if (negotiatedVersion < "2025-06-18" && Object.prototype.hasOwnProperty.call(result, "structuredContent")) {
@@ -406,6 +436,7 @@ export function createMcpServer({
       rl.on("close", async () => {
         activeReadline = null;
         await Promise.allSettled(pending);
+        if (ownSessionRunner) ownSessionRunner.close();
         closed = true;
         resolve();
       });
@@ -418,6 +449,7 @@ export function createMcpServer({
       controller.abort();
     }
     inFlight.clear();
+    if (ownSessionRunner) ownSessionRunner.close();
     if (activeReadline) {
       activeReadline.close();
       activeReadline = null;
